@@ -37,3 +37,8 @@ jobs:
         # Fails if resolving would change the lockfile, which catches a lock
         # that was left behind by a manifest edit.
         run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Verify fuzz Cargo.lock matches Cargo.toml
+        # core/fuzz is a separate workspace with its own lockfile.
+        working-directory: core/fuzz
+        run: cargo metadata --locked --format-version 1 > /dev/null
