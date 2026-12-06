@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<title>Squint - details</title>
+<meta name="description" content="A free Mac app that shrinks photos from the Finder right-click menu and keeps their color profile and HDR, while taking the location out.">
+<link rel="canonical" href="https://squint.thebenmeadows.com/details.html">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Squint - details">
+<meta property="og:description" content="A free Mac app that shrinks photos from the Finder right-click menu and keeps their color profile and HDR, while taking the location out.">
+<meta property="og:url" content="https://squint.thebenmeadows.com/details.html">
+<meta property="og:image" content="https://squint.thebenmeadows.com/media/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="media/icon.svg" type="image/svg+xml">
+<link rel="preload" href="media/publicsans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="site.css">
+</head>
+<body class="details">
+<header class="top"><a class="wordmark" href="./">Squint</a><nav aria-label="Site"><a href="./">Overview</a><a href="#questions">Questions</a><a href="https://github.com/mdws-org/squint">Source</a></nav></header>
+<main>
+<section class="hero">
+  <h1>The details</h1>
+  <p class="lede">How the quality target works, when Squint refuses a file, how to check its claims, and what it does with your data.</p>
+</section>
+<section class="quality" id="quality">
+  <h2>A quality setting for each image</h2>
+  <p>Most optimizers ask for one quality number and apply it to every image. A flat screenshot and a noisy photo do not tolerate the same setting, so one number wastes bytes on the first and damages the second. Shrink to a Quality Target scores each attempt against the original with SSIMULACRA2 and keeps the smallest file it finds that still meets the target. Plain Shrink skips the search and encodes once, which is why it is fast.</p>
+  <figure class="scale" role="img" aria-label="The target scale: 70 is general web quality, 80 is high and the default, 90 is visually lossless.">
+    <svg viewBox="0 0 600 84" aria-hidden="true">
+      <line class="scale-rule" x1="20" y1="30" x2="580" y2="30"/>
+      <g class="scale-ticks">
+        <line x1="20" y1="24" x2="20" y2="36"/><line x1="76" y1="26" x2="76" y2="34"/><line x1="132" y1="26" x2="132" y2="34"/>
+        <line x1="188" y1="18" x2="188" y2="42"/><line x1="244" y1="26" x2="244" y2="34"/><line x1="300" y1="26" x2="300" y2="34"/>
+        <line x1="356" y1="18" x2="356" y2="42"/><line x1="412" y1="26" x2="412" y2="34"/><line x1="468" y1="26" x2="468" y2="34"/>
+        <line x1="524" y1="18" x2="524" y2="42"/><line x1="580" y1="24" x2="580" y2="36"/>
+      </g>
+      <circle class="scale-mark" cx="356" cy="30" r="7"/>
+      <g class="scale-num"><text x="188" y="12">70</text><text x="356" y="12">80</text><text x="524" y="12">90</text></g>
+      <g class="scale-label"><text x="188" y="66">general web</text><text x="356" y="66">high, the default</text><text x="524" y="66">visually lossless</text></g>
+    </svg>
+  </figure>
+  </section>
+<section class="refusals" id="refusals">
+  <h2>When it says no</h2>
+  <ul class="rows">
+    <li>It never replaces a file with a bigger one. The row says &ldquo;already optimal&rdquo; and the file is left alone. A conversion that would come out larger is not written.</li>
+    <li>A file it cannot read all the way through is refused, not half stripped. The original is untouched.</li>
+    <li>A digitally signed PDF is refused, because stripping it would break the signature.</li>
+    <li>Shrink to a Quality Target needs room to compare pictures. One too large to search in this Mac's memory (about 14 megapixels on 8 GB) is encoded once at the fixed quality, and the row says so. A picture under 113 pixels on its short side is refused, because the score is not reliable that small.</li>
+    <li>A camera raw that would stop developing once its camera data was gone is left as it was.</li>
+  </ul>
+</section>
+<section class="verify" id="verify">
+  <h2>Check it yourself</h2>
+  <p>The location, camera, date and color profile claims can be checked with ExifTool on a file Squint has written.</p>
+  <pre class="scroller" tabindex="0"><code>brew install exiftool
+exiftool -s -s -s -GPSLatitude -Model -DateTimeOriginal photo.jpg
+exiftool -s -s -s -ICC_Profile:ProfileDescription photo.jpg</code></pre>
+  <p>The second command prints nothing after Remove Location Data. The third still prints <code>Display P3</code> for a photo that started with that profile. The full method, its output, and how the pixels and the HDR gain map were checked are in <a href="https://github.com/mdws-org/squint/blob/main/docs/VERIFY.md">docs/VERIFY.md</a>.</p>
+</section>
+<section class="questions" id="questions">
+  <h2>Questions</h2>
+  <dl class="faq">
+    <div><dt>The entries are not in my right-click menu.</dt><dd>Open Squint once. The entries are registered by the app itself and do not appear until it has run. They also show only when every selected file is a type that entry accepts, so a selection that includes a folder or a type the entry does not take hides it.</dd></div>
+    <div><dt>Why can't I shrink a HEIC?</dt><dd>Shrink and Shrink to a Quality Target replace the file, Squint writes JPEG, and a JPEG must not overwrite a <code>.heic</code>. Use Shrink for Email, Shrink for Social or Convert to AVIF, which write a copy, or Remove Location Data, which keeps the HEIC.</dd></div>
+    <div><dt>Get Info still shows the location.</dt><dd>Finder caches that panel. Close the Get Info window and open it again.</dd></div>
+    <div><dt>Is there an Intel build?</dt><dd>No. Squint needs an Apple silicon Mac running macOS 14 or later.</dd></div>
+    <div><dt>What is not built yet?</dt><dd>Lossy WebP output. Optimizing a GIF or a TIFF (they can only have their metadata removed). Optimizing an SVG as a drawing (it is rasterized to a JPEG copy). The <a href="https://github.com/mdws-org/squint#readme">README</a> keeps the full list.</dd></div>
+  </dl>
+</section>
+<section class="privacy" id="privacy">
+  <h2>Privacy and security</h2>
+  <p>Squint works on files on your Mac and never uploads them. There is no account and no analytics code in it. The download checks GitHub for updates after asking once, and the Mac App Store edition makes no network connections.</p>
+  <p>Every parser is fuzzed on each change to the engine. No independent security audit has been performed.</p>
+  <p class="links"><a href="https://github.com/mdws-org/squint/blob/main/PRIVACY.md">Privacy policy</a><a href="https://github.com/mdws-org/squint/blob/main/SECURITY.md">Security</a><a href="https://github.com/mdws-org/squint">Source code</a><a href="https://github.com/mdws-org/squint/releases">Version history</a><a href="https://github.com/mdws-org/squint/issues">Report a bug</a></p>
+</section>
+</main>
+<footer class="colophon"><p>GPL-3.0-or-later. &copy; 2026 <a href="https://thebenmeadows.com/">Benjamin Meadows</a>.</p></footer>
+<script src="compare.js" defer></script>
+</body>
+</html>
