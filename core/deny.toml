@@ -8,6 +8,9 @@
 # RustSec advisory database. Anything it reports fails the build.
 # Add entries here only with a comment explaining why the risk is accepted.
 ignore = []
+# An unmaintained crate anywhere in the tree fails the build, not only a
+# direct dependency (the cargo-deny default since 0.22).
+unmaintained = "all"
 
 [bans]
 # Duplicate versions of a crate are noisy in this tree and are not a
