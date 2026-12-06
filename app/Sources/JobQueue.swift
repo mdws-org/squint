@@ -68,7 +68,13 @@ final class JobQueue: ObservableObject {
 
     func add(_ urls: [URL], preset: Preset, target: Double? = nil) {
         let requested = target ?? self.target
-        jobs.append(contentsOf: urls.map { Job(url: $0, preset: preset, target: requested) })
+        // A file already waiting or being worked on is not queued again. The
+        // same file dropped twice, or sent from Finder while it sits in the
+        // window's queue, would otherwise be read and replaced by two jobs at
+        // once. A file whose job has finished may be queued again.
+        var seen = Set(jobs.filter { $0.state == .waiting || $0.state == .working }.map { Self.key(for: $0.url) })
+        let fresh = urls.filter { seen.insert(Self.key(for: $0)).inserted }
+        jobs.append(contentsOf: fresh.map { Job(url: $0, preset: preset, target: requested) })
 
         // Claimed here, synchronously, rather than inside the task. `run` is
         // enqueued and not executed, so two calls landing before it starts would
@@ -77,6 +83,12 @@ final class JobQueue: ObservableObject {
         guard !isRunning else { return }
         isRunning = true
         Task { await run() }
+    }
+
+    /// One path for one file however its URL spells it: `..`, `.` and symbolic
+    /// links resolved.
+    private static func key(for url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
     func clear() {
@@ -195,10 +207,12 @@ final class JobQueue: ObservableObject {
                     )
                 }
                 if landsOnSource {
-                    guard try Stamp(url) == readAt else {
+                    let replaced = try Writer.replaceInPlace(url, with: result.data) {
+                        try Stamp(url) == readAt
+                    }
+                    guard replaced else {
                         return .failed("the file changed while Squint was working on it, so nothing was written")
                     }
-                    try Writer.replaceInPlace(url, with: result.data)
                 } else {
                     // A derived copy: the original is not touched, and a copy
                     // from an earlier run of the same preset is replaced.
