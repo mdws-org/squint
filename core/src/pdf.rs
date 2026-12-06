@@ -1030,7 +1030,8 @@ fn refresh_file_id(doc: &mut Document) {
 /// inside a document, the way a JPEG Strip does, leaving each scan byte for
 /// byte. A scanner or img2pdf stores a photograph as its whole JPEG file, GPS
 /// and camera serial included; ReportLab and qpdf wrap it in ASCII or Flate
-/// first. Outer filters are undone and the stripped JPEG is stored bare.
+/// first. Outer filters are undone and the stripped JPEG is stored bare, or
+/// under Flate when it was found compressed and Flate makes it smaller.
 ///
 /// JPEG 2000 pictures lose their XML, UUID and other non-picture boxes and
 /// their codestream comments the same way. JBIG2 pictures lose their comment
@@ -1076,8 +1077,12 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
     Ok(write_plans(doc, globals, rewrites))
 }
 
-/// Store each globals stream that loses segments unfiltered, and each picture
-/// that loses metadata under its last filter alone. Returns how many.
+/// Store each globals stream that loses segments, and each picture that
+/// loses metadata, with its other filters undone. One found under a filter
+/// that compresses is stored under Flate when Flate makes it smaller, so it
+/// is not written out larger than it was found; otherwise a globals stream
+/// is stored unfiltered and a picture under its last filter alone. Returns
+/// how many.
 fn write_plans(doc: &mut Document, globals: BTreeMap<ObjectId, Globals>, pictures: Vec<(Picture, Vec<u8>)>) -> usize {
     let mut written = 0;
     for (id, plan) in globals {
@@ -1086,6 +1091,10 @@ fn write_plans(doc: &mut Document, globals: BTreeMap<ObjectId, Globals>, picture
         }
         if let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut) {
             stream.set_plain_content(plan.kept);
+            if plan.compressed {
+                // Leaves the stream unfiltered when Flate would not shrink it.
+                let _ = stream.compress();
+            }
             written += 1;
         }
     }
@@ -1093,17 +1102,39 @@ fn write_plans(doc: &mut Document, globals: BTreeMap<ObjectId, Globals>, picture
         let (Ok(stream), Some(last)) = (doc.get_object_mut(picture.id).and_then(Object::as_stream_mut), picture.filters.last()) else {
             continue;
         };
-        stream.dict.set("Filter", Object::Name(last.clone()));
-        match picture.params {
+        let smaller = if picture.filters.iter().any(|f| compresses(f)) { deflated(&clean) } else { None };
+        let (filter, params, content) = match smaller {
+            Some(smaller) => (
+                Object::Array(vec![Object::Name(b"FlateDecode".to_vec()), Object::Name(last.clone())]),
+                picture.params.map(|params| Object::Array(vec![Object::Null, params])),
+                smaller,
+            ),
+            None => (Object::Name(last.clone()), picture.params, clean),
+        };
+        stream.dict.set("Filter", filter);
+        match params {
             Some(params) => stream.dict.set("DecodeParms", params),
             None => {
                 stream.dict.remove(b"DecodeParms");
             }
         }
-        stream.set_content(clean);
+        stream.set_content(content);
         written += 1;
     }
     written
+}
+
+/// `content` under Flate, when that makes it smaller.
+fn deflated(content: &[u8]) -> Option<Vec<u8>> {
+    let mut stream = lopdf::Stream::new(lopdf::Dictionary::new(), content.to_vec());
+    stream.compress().ok()?;
+    stream.dict.has(b"Filter").then_some(stream.content)
+}
+
+/// Filters that store their input in fewer bytes, as against those that
+/// only re-encode it as text.
+fn compresses(filter: &[u8]) -> bool {
+    matches!(filter, b"FlateDecode" | b"Fl" | b"LZWDecode" | b"LZW" | b"RunLengthDecode" | b"RL")
 }
 
 /// `Err` from `error` when `strict`, so Strip refuses what the other modes
@@ -1130,6 +1161,35 @@ fn globals_in_use() -> Error {
     Error::Decode(
         "a JBIG2 globals stream inside this PDF holds comments that something else in the file still uses, so its metadata cannot be removed".into(),
     )
+}
+
+/// Why a JBIG2 stream cannot be shown clean, by kind, so a refusal names
+/// the kind and nothing the stream holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Jbig2Refusal {
+    /// The bytes do not walk as one segment after another (`strip_jbig2`).
+    Unwalkable,
+    /// A region whose data length is the unknown-length value, which only
+    /// decoding can end (`jbig2_segment`).
+    UnknownLength,
+    /// A segment of a type that is neither drawn from nor a comment, or of
+    /// a fixed-length type at another length (`jbig2_keeps`).
+    UnknownSegment,
+    /// A kept segment refers to a comment that is removed.
+    RefersToComment,
+}
+
+impl Jbig2Refusal {
+    /// The refusal for a JBIG2 `stream` ("picture" or "globals stream").
+    fn refusal(self, stream: &str) -> Error {
+        let why = match self {
+            Self::Unwalkable => "is not a sequence of segments squint can walk",
+            Self::UnknownLength => "holds a region of unknown length, which only decoding can end",
+            Self::UnknownSegment => "holds a segment squint does not know",
+            Self::RefersToComment => "has a segment that refers to a comment",
+        };
+        Error::Decode(format!("a JBIG2 {stream} inside this PDF {why}, so its metadata cannot be shown to be removed"))
+    }
 }
 
 /// What a walk over every stream finds before anything is decided: the
@@ -1372,11 +1432,13 @@ fn referenced_elsewhere(doc: &Document, globals: &BTreeSet<ObjectId>) -> BTreeSe
 }
 
 /// A globals stream's segments once its comments are gone, the numbers of
-/// the segments it loses, and whether it loses any.
+/// the segments it loses, whether it loses any, and whether it was found
+/// under a filter that compresses.
 struct Globals {
     kept: Vec<u8>,
     removed: BTreeSet<u32>,
     changed: bool,
+    compressed: bool,
 }
 
 /// Each globals stream in `named` as `strip_jbig2` leaves it. One that does
@@ -1385,29 +1447,31 @@ struct Globals {
 fn plan_globals(doc: &Document, named: &BTreeSet<ObjectId>, strict: bool) -> Result<BTreeMap<ObjectId, Globals>, Error> {
     let mut plans = BTreeMap::new();
     for &id in named {
-        let plan = globals_content(doc, id).and_then(|bytes| {
-            let (kept, removed) = strip_jbig2(&bytes, &BTreeSet::new())?;
-            Some(Globals { changed: kept != bytes, kept, removed })
+        let plan = globals_content(doc, id).ok_or_else(unreadable_picture).and_then(|(bytes, compressed)| {
+            let (kept, removed) = strip_jbig2(&bytes, &BTreeSet::new()).map_err(|why| why.refusal("globals stream"))?;
+            Ok(Globals { changed: kept != bytes, kept, removed, compressed })
         });
         match plan {
-            Some(plan) => {
+            Ok(plan) => {
                 plans.insert(id, plan);
             }
-            None => refuse_if(strict, unreadable_picture)?,
+            Err(e) => refuse_if(strict, || e)?,
         }
     }
     Ok(plans)
 }
 
-/// The decoded bytes of a globals stream, its own filters undone.
-fn globals_content(doc: &Document, id: ObjectId) -> Option<Vec<u8>> {
+/// The decoded bytes of a globals stream, its own filters undone, and
+/// whether one of those filters compresses.
+fn globals_content(doc: &Document, id: ObjectId) -> Option<(Vec<u8>, bool)> {
     let stream = doc.get_object(id).and_then(Object::as_stream).ok()?;
     if !stream.dict.has(b"Filter") {
-        return Some(stream.content.clone());
+        return Some((stream.content.clone(), false));
     }
     let filters = filter_names(doc, &stream.dict)?;
     let params = filter_params(doc, &stream.dict, filters.len())?;
-    undo_outer(doc, &stream.content, &filters, &params)
+    let compressed = filters.iter().any(|f| compresses(f));
+    undo_outer(doc, &stream.content, &filters, &params).map(|bytes| (bytes, compressed))
 }
 
 /// What a picture is stored as once its metadata is gone: `Ok(None)` when it
@@ -1419,14 +1483,13 @@ fn plan_picture(doc: &Document, picture: &Picture, globals: &BTreeMap<ObjectId, 
     let bytes = undo_outer(doc, &stream.content, outer, &picture.outer_params).ok_or_else(unreadable_picture)?;
     let none = BTreeSet::new();
     let clean = match last.as_slice() {
-        b"DCTDecode" => crate::strip_jpeg_file(&bytes, 1)?.map(|(clean, _)| clean),
-        b"JPXDecode" => strip_jpx(&bytes),
+        b"DCTDecode" => crate::strip_jpeg_file(&bytes, 1)?.map(|(clean, _)| clean).ok_or_else(unreadable_picture)?,
+        b"JPXDecode" => strip_jpx(&bytes).ok_or_else(unreadable_picture)?,
         _ => {
             let gone = picture.globals.and_then(|g| globals.get(&g)).map_or(&none, |g| &g.removed);
-            strip_jbig2(&bytes, gone).map(|(kept, _)| kept)
+            strip_jbig2(&bytes, gone).map_err(|why| why.refusal("picture"))?.0
         }
-    }
-    .ok_or_else(unreadable_picture)?;
+    };
     Ok((clean != bytes).then_some(clean))
 }
 
@@ -1470,14 +1533,14 @@ fn big_endian(bytes: &[u8]) -> u32 {
 /// the removed segments.
 ///
 /// `gone` holds segments already removed from the globals stream this one
-/// draws on. `None`, so the picture is refused, when a header does not parse
+/// draws on. `Err`, so the stream is refused, when a header does not parse
 /// (`jbig2_segment`), segment numbers go down, data runs past the end, bytes
 /// follow the last segment, a segment follows end of file, a segment is of a
 /// type that is neither drawn from nor a comment, or a kept segment refers
 /// to a removed one. A segment refers only to smaller numbers and numbers do
 /// not go down, so a removed segment it refers to in this stream has already
 /// been seen when its header is read.
-fn strip_jbig2(data: &[u8], gone: &BTreeSet<u32>) -> Option<(Vec<u8>, BTreeSet<u32>)> {
+fn strip_jbig2(data: &[u8], gone: &BTreeSet<u32>) -> Result<(Vec<u8>, BTreeSet<u32>), Jbig2Refusal> {
     const END_OF_FILE: u8 = 51;
     let mut out = Vec::with_capacity(data.len());
     let mut removed = BTreeSet::new();
@@ -1487,12 +1550,12 @@ fn strip_jbig2(data: &[u8], gone: &BTreeSet<u32>) -> Option<(Vec<u8>, BTreeSet<u
         let segment = jbig2_segment(data, i)?;
         let end = segment.data.end;
         if segment.number < previous || (segment.kind == END_OF_FILE && end != data.len()) {
-            return None;
+            return Err(Jbig2Refusal::Unwalkable);
         }
         previous = segment.number;
-        if jbig2_keeps(&segment, data)? {
+        if jbig2_keeps(&segment, data).ok_or(Jbig2Refusal::UnknownSegment)? {
             if segment.referred(data).any(|n| removed.contains(&n) || gone.contains(&n)) {
-                return None;
+                return Err(Jbig2Refusal::RefersToComment);
             }
             out.extend_from_slice(&data[i..end]);
         } else {
@@ -1500,7 +1563,7 @@ fn strip_jbig2(data: &[u8], gone: &BTreeSet<u32>) -> Option<(Vec<u8>, BTreeSet<u
         }
         i = end;
     }
-    Some((out, removed))
+    Ok((out, removed))
 }
 
 /// Whether a segment is kept (`true`) or removed as a comment (`false`).
@@ -1524,15 +1587,22 @@ fn jbig2_keeps(segment: &Jbig2Segment, data: &[u8]) -> Option<bool> {
     }
 }
 
-/// The segment whose header starts at `at` (T.88 7.2), or `None` when the
-/// header does not fit, the short-form referred-to count is 5 or 6, a
-/// referred-to number is not smaller than the segment's own (T.88 7.2.5),
-/// the data length is the unknown-length value 0xFFFFFFFF, or the data runs
-/// past the end of `data`. An unknown length is ended by decoding the
-/// region, and pdfium and jbig2dec end it at different places, so where the
-/// next segment starts cannot be known without decoding. Nothing is
-/// allocated: the referred-to numbers are read where they lie.
-fn jbig2_segment(data: &[u8], at: usize) -> Option<Jbig2Segment> {
+/// The segment whose header starts at `at` (T.88 7.2). `UnknownLength` when
+/// the data length is the unknown-length value 0xFFFFFFFF, and `Unwalkable`
+/// when the header does not fit, the short-form referred-to count is 5 or
+/// 6, a referred-to number is not smaller than the segment's own (T.88
+/// 7.2.5), or the data runs past the end of `data`. An unknown length is
+/// ended by decoding the region, and pdfium and jbig2dec end it at different
+/// places, so where the next segment starts cannot be known without
+/// decoding. Nothing is allocated: the referred-to numbers are read where
+/// they lie.
+fn jbig2_segment(data: &[u8], at: usize) -> Result<Jbig2Segment, Jbig2Refusal> {
+    jbig2_header(data, at).ok_or(Jbig2Refusal::Unwalkable)?
+}
+
+/// `jbig2_segment`, with `None` for every header that does not walk and
+/// `Some(Err(UnknownLength))` for one of unknown length.
+fn jbig2_header(data: &[u8], at: usize) -> Option<Result<Jbig2Segment, Jbig2Refusal>> {
     let read = |from: usize, width: usize| data.get(from..from.checked_add(width)?).map(big_endian);
     let number = read(at, 4)?;
     let flags = *data.get(at + 4)?;
@@ -1558,11 +1628,11 @@ fn jbig2_segment(data: &[u8], at: usize) -> Option<Jbig2Segment> {
     let length_at = refers.end + if flags & 0x40 != 0 { 4 } else { 1 };
     let length = read(length_at, 4)?;
     if length == u32::MAX {
-        return None;
+        return Some(Err(Jbig2Refusal::UnknownLength));
     }
     let start = length_at + 4;
     let end = start.checked_add(length as usize)?;
-    (end <= data.len()).then_some(Jbig2Segment { number, kind: flags & 0x3F, refers, width, data: start..end })
+    (end <= data.len()).then_some(Ok(Jbig2Segment { number, kind: flags & 0x3F, refers, width, data: start..end }))
 }
 
 /// Filters that turn bytes into other bytes and nothing more, so another
@@ -2140,7 +2210,8 @@ mod tests {
 
     /// ReportLab and qpdf store a JPEG under an outer filter, ASCII hex or
     /// Flate before DCTDecode. The picture was skipped and kept its EXIF. The
-    /// outer filters are undone and the JPEG is stored bare.
+    /// outer filters are undone and this JPEG, which Flate does not shrink,
+    /// is stored bare.
     #[test]
     fn a_picture_under_a_filter_chain_loses_its_exif_too() {
         // Long enough that Flate shrinks it, which lopdf requires before it
