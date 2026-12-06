@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
         with:
           # cargo-deny reads core/deny.toml, beside this manifest.
           manifest-path: core/Cargo.toml
@@ -36,4 +36,9 @@ jobs:
         working-directory: core
         # Fails if resolving would change the lockfile, which catches a lock
         # that was left behind by a manifest edit.
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Verify fuzz Cargo.lock matches Cargo.toml
+        # core/fuzz is a separate workspace with its own lockfile.
+        working-directory: core/fuzz
         run: cargo metadata --locked --format-version 1 > /dev/null
