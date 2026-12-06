@@ -91,34 +91,9 @@ jobs:
         run: |
           xctestrun=$(echo build/Build/Products/Squint_*.xctestrun)
           /usr/libexec/PlistBuddy \
-            -c 'Set :TestConfigurations:0:TestTargets:0:TestHostPath __TESTROOT__/Debug/Squint.app' \
-            -c 'Set :TestConfigurations:0:TestTargets:0:TestHostBundleIdentifier net.mdws.squint' \
-            -c 'Print :TestConfigurations:0:TestTargets:0:TestHostPath' \
+            -c 'Set :SquintTests:TestHostPath __TESTROOT__/Debug/Squint.app' \
+            -c 'Set :SquintTests:TestHostBundleIdentifier net.mdws.squint' \
+            -c 'Print :SquintTests:TestHostPath' \
             "$xctestrun"
           xcodebuild test-without-building -xctestrun "$xctestrun" -destination 'platform=macOS'
         working-directory: app
-      - name: diagnose app launch (temporary)
-        if: always()
-        working-directory: app
-        run: |
-          set +e
-          APP=build/Build/Products/Debug/Squint.app
-          sw_vers; xcodebuild -version; uname -m; whoami; pwd
-          echo "== ls Products"; ls -la build/Build/Products build/Build/Products/Debug
-          echo "== find app (depth 4)"; find "$APP" -maxdepth 4 -exec ls -ld {} + | head -100
-          echo "== Info.plist"; plutil -p "$APP/Contents/Info.plist" | grep -v -E 'NS(Menu|Send|Required|Service|Message|Port|Application|Text)|public\.|com\.|org\.|default'
-          echo "== codesign -dvvv"; codesign -dvvv "$APP" 2>&1
-          echo "== codesign verify"; codesign --verify --deep --strict --verbose=4 "$APP" 2>&1
-          echo "== otool stub"; otool -L "$APP/Contents/MacOS/Squint"; otool -l "$APP/Contents/MacOS/Squint" | grep -A3 -E 'LC_RPATH|LC_BUILD_VERSION'
-          echo "== otool debug dylib"; otool -L "$APP/Contents/MacOS/Squint.debug.dylib"
-          echo "== xattr"; xattr -lr "$APP" | head -20
-          echo "== spctl"; spctl -a -vvv -t exec "$APP" 2>&1
-          echo "== lsregister"; /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -dump | grep -B2 -A12 'net.mdws.squint' | head -80
-          echo "== direct launch"; "$APP/Contents/MacOS/Squint" > /tmp/squint-out.txt 2>&1 &
-          PID=$!; sleep 8; if kill -0 $PID 2>/dev/null; then echo "still running after 8s"; kill $PID; else wait $PID; echo "exit code $?"; fi
-          cat /tmp/squint-out.txt | head -40
-          echo "== open -a"; open -W -n "$APP" --args -NSDocumentRevisionsDebugMode YES > /tmp/open-out.txt 2>&1 &
-          OPID=$!; sleep 8; cat /tmp/open-out.txt; pgrep -lf Squint.app; pkill -f Squint.app/Contents/MacOS/Squint; kill $OPID 2>/dev/null
-          echo "== log show"; log show --last 6m --style compact --predicate '(process == "launchservicesd" OR process == "amfid" OR process == "syspolicyd" OR process == "dyld" OR process == "lsd" OR process == "runningboardd" OR process == "testmanagerd") AND eventMessage CONTAINS[c] "squint"' | tail -80
-          echo "== log show all squint"; log show --last 6m --style compact --predicate 'eventMessage CONTAINS[c] "Squint.app"' | tail -60
-          echo "== xctestrun"; ls build/Build/Products; plutil -p build/Build/Products/*.xctestrun | grep -v -E '"(DYLD|OS_|SQLITE|NSUnbuffered|__XC|XCODE_|APP_DIST|LLVM|XPC|CA_|MTL)' | head -80
