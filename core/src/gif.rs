@@ -244,13 +244,24 @@ fn plain_text_cells(grid: &[u8]) -> Option<usize> {
     Some((width / cell_width) * (height / cell_height))
 }
 
-/// Whether `data` is one ICC profile and nothing else: at least the 128-byte
-/// header, the `acsp` signature where the header carries it, and a declared
-/// size equal to the bytes present.
-fn is_one_icc_profile(data: &[u8]) -> bool {
-    data.len() >= 128
-        && &data[36..40] == b"acsp"
-        && u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize == data.len()
+/// Whether `data` is one ICC profile and nothing else. See
+/// [`icc_profile_size`].
+pub(crate) fn is_one_icc_profile(data: &[u8]) -> bool {
+    icc_profile_size(data).is_some()
+}
+
+/// The size an ICC profile declares, when `data` is that one profile and
+/// nothing else: a declared size of at least the 128-byte header, the `acsp`
+/// signature where the header carries it, and the bytes present equal to the
+/// declared size or past it by at most three zero bytes. Writers pad a profile
+/// to a four-byte boundary, and three zero bytes carry nothing.
+pub(crate) fn icc_profile_size(data: &[u8]) -> Option<usize> {
+    if data.len() < 128 || &data[36..40] != b"acsp" {
+        return None;
+    }
+    let declared = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let padding = data.get(declared..)?;
+    (declared >= 128 && padding.len() <= 3 && padding.iter().all(|&b| b == 0)).then_some(declared)
 }
 
 #[cfg(test)]
@@ -400,6 +411,26 @@ mod tests {
         let source = gif_with(std::slice::from_ref(&icc), Some(0));
         let (out, _) = strip_gif(&source).expect("a well formed profile strips");
         assert!(out.windows(icc.len()).any(|w| w == icc.as_slice()), "the colour profile changed");
+    }
+
+    /// Up to three zero bytes of four-byte padding are part of the profile; a
+    /// non-zero byte or a fourth byte past the declared size is not.
+    #[test]
+    fn a_colour_profile_padded_to_four_bytes_is_kept_and_more_is_refused() {
+        let mut padded = icc_profile(301);
+        padded.extend_from_slice(&[0, 0, 0]);
+        let icc = app_extension_blocks(b"ICCRGBG1012", &[&padded[..255], &padded[255..]]);
+        let (out, _) = strip_gif(&gif_with(std::slice::from_ref(&icc), Some(0))).expect("a padded profile strips");
+        assert!(out.windows(icc.len()).any(|w| w == icc.as_slice()), "the padded colour profile changed");
+
+        let mut four = icc_profile(300);
+        four.extend_from_slice(&[0, 0, 0, 0]);
+        let mut marked = icc_profile(301);
+        marked.extend_from_slice(&[0, b'G', 0]);
+        for extra in [four, marked] {
+            let icc = app_extension_blocks(b"ICCRGBG1012", &[&extra[..255], &extra[255..]]);
+            assert!(strip_gif(&gif_with(&[icc], Some(0))).is_none(), "data past the profile's size was accepted");
+        }
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {

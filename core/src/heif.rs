@@ -551,9 +551,8 @@ const METADATA_UUIDS: [[u8; 16]; 2] = [
 ///
 /// - A top-level `uuid` box whose user type is in `METADATA_UUIDS`.
 /// - A box in the file-level `meta` whose kind is in `META_METADATA_BOXES`.
-/// - `udta` and `meta` inside the movie box and inside each of its tracks:
-///   an animated AVIF or a HEIF sequence keeps location (`©xyz`), copyright
-///   and the like there.
+/// - `udta` and `meta` anywhere inside the movie box: an animated AVIF or a
+///   HEIF sequence keeps location (`©xyz`), copyright and the like there.
 ///
 /// Returns the number of bytes zeroed.
 fn free_metadata_boxes(bytes: &[u8], out: &mut [u8]) -> usize {
@@ -576,29 +575,31 @@ fn free_metadata_boxes(bytes: &[u8], out: &mut [u8]) -> usize {
     freed
 }
 
-/// `udta` and `meta` in a movie box and in each `trak` inside it, and the
-/// creation and modification times in the movie, track and media headers.
+/// Boxes inside a movie box that hold nothing but other boxes, and so are
+/// walked into. ISO 14496-12 allows `udta` and `meta` in a track, its media,
+/// media information, sample table and edit list, not only in the movie and
+/// its tracks.
+const MOVIE_CONTAINERS: [&[u8; 4]; 7] = [b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf", b"mvex"];
+
+/// How deep `free_movie_metadata` walks. A real movie box nests five levels
+/// (moov, trak, mdia, minf, stbl); the bound stops a file of containers
+/// nested inside each other from exhausting the stack.
+const MAX_MOVIE_DEPTH: usize = 8;
+
+/// `udta` and `meta` wherever they sit in a movie box, and the creation and
+/// modification times in every movie, track and media header.
 fn free_movie_metadata(bytes: &[u8], out: &mut [u8], moov: std::ops::Range<usize>) -> usize {
+    free_movie_metadata_at(bytes, out, moov, 0)
+}
+
+fn free_movie_metadata_at(bytes: &[u8], out: &mut [u8], range: std::ops::Range<usize>, depth: usize) -> usize {
     let mut freed = 0;
-    for (kind, b) in boxes(bytes, moov) {
+    for (kind, b) in boxes(bytes, range) {
         match kind {
             b"udta" | b"meta" => freed += free_in_place(out, &b),
-            b"mvhd" => freed += zero_header_times(bytes, out, &b),
-            b"trak" => {
-                for (inner, t) in boxes(bytes, b.body()) {
-                    match inner {
-                        b"udta" | b"meta" => freed += free_in_place(out, &t),
-                        b"tkhd" => freed += zero_header_times(bytes, out, &t),
-                        b"mdia" => {
-                            for (media, m) in boxes(bytes, t.body()) {
-                                if media == b"mdhd" {
-                                    freed += zero_header_times(bytes, out, &m);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            b"mvhd" | b"tkhd" | b"mdhd" => freed += zero_header_times(bytes, out, &b),
+            container if depth < MAX_MOVIE_DEPTH && MOVIE_CONTAINERS.iter().any(|k| k[..] == *container) => {
+                freed += free_movie_metadata_at(bytes, out, b.body(), depth + 1);
             }
             _ => {}
         }
@@ -1290,6 +1291,29 @@ pub(crate) mod tests {
         assert!(wiped > 0);
         let (twice, _) = strip_heif(&out).expect("still well formed");
         assert_eq!(twice, out, "a second strip changed the file again");
+    }
+
+    /// ISO 14496-12 allows `udta` and `meta` below the track: in its media,
+    /// media information, sample table and edit list. Only the movie and track
+    /// levels were freed, so user data one level further down survived.
+    #[test]
+    fn user_data_deep_in_a_track_is_removed() {
+        let (mut heif, _) = heif_with_exif();
+        let udta = |tag: &str| bmff_box(b"udta", &bmff_box(b"\xA9xyz", format!("SQUINT-CANARY-GPS-{tag}").as_bytes()));
+        let times32 = [0xE0, 0, 0, 5, 0xE0, 0, 0, 6];
+        let mdhd = bmff_box(b"mdhd", &[&[0, 0, 0, 0][..], &times32, &[0; 12]].concat());
+        let stbl = bmff_box(b"stbl", &[bmff_box(b"stsd", &[0; 8]), udta("stbl")].concat());
+        let minf = bmff_box(b"minf", &[stbl, udta("minf")].concat());
+        let mdia = bmff_box(b"mdia", &[mdhd, minf, bmff_box(b"meta", b"\0\0\0\0SQUINT-CANARY-GPS-mdia")].concat());
+        let edts = bmff_box(b"edts", &udta("edts"));
+        let trak = bmff_box(b"trak", &[bmff_box(b"tkhd", &[0; 12]), edts, mdia].concat());
+        heif.extend(bmff_box(b"moov", &[bmff_box(b"mvhd", &[0; 12]), trak].concat()));
+
+        let (out, _) = strip_heif(&heif).expect("a well formed heif");
+        assert_eq!(out.len(), heif.len(), "nothing moves");
+        assert!(!contains(&out, b"SQUINT-CANARY-GPS"), "user data below the track survived");
+        assert!(!contains(&out, &[0xE0, 0, 0, 5]), "the media header's time survived");
+        assert!(contains(&out, b"stsd") && contains(&out, b"mdhd"), "the track structure must stay");
     }
 
     #[test]
