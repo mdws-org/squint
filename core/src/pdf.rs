@@ -2885,14 +2885,22 @@ mod tests {
         assert!(doc.objects == before, "{case}: a non-strict pass changed the file");
     }
 
-    /// Strip succeeds, no comment survives, and the picture `id` is stored
-    /// as exactly `clean` under JBIG2Decode alone.
+    /// Strip succeeds, no comment survives, and the picture `id` holds
+    /// exactly `clean` under JBIG2Decode, stored either bare or under Flate
+    /// in fewer bytes than bare.
     fn assert_stripped_to(bytes: &[u8], id: ObjectId, clean: &[u8], case: &str) -> Vec<u8> {
         let out = strip_or_refusal(bytes).unwrap_or_else(|e| panic!("{case}: {e}"));
         assert!(!has(&out.data, JB2_CANARY.as_bytes()) && !has(&out.data, &ucs2(JB2_CANARY)), "{case}: a comment survived");
         let picture = stream_in(&out.data, id);
-        assert_eq!(picture.content, clean, "{case}: the kept segments are not byte for byte");
-        assert_eq!(picture.dict.get(b"Filter").unwrap().as_name().unwrap(), b"JBIG2Decode", "{case}");
+        let filter = picture.dict.get(b"Filter").unwrap();
+        let held = if *filter == Object::Array(vec![name("FlateDecode"), name("JBIG2Decode")]) {
+            assert!(picture.content.len() < clean.len(), "{case}: stored under Flate no smaller than bare");
+            inflate(&picture.content)
+        } else {
+            assert_eq!(filter.as_name().unwrap(), b"JBIG2Decode", "{case}");
+            picture.content.clone()
+        };
+        assert_eq!(held, clean, "{case}: the kept segments are not byte for byte");
         out.data
     }
 
