@@ -32,6 +32,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: nightly
+      # cargo-fuzz has no --locked flag, and a cargo build without it rewrites
+      # a lockfile that no longer matches the manifest. This step fails on such
+      # a lock, so the fuzz build below uses exactly the versions committed in
+      # core/fuzz/Cargo.lock.
+      - name: Verify fuzz Cargo.lock matches Cargo.toml
+        working-directory: core/fuzz
+        run: cargo metadata --locked --format-version 1 > /dev/null
       # Caches the compiled dependencies in core/fuzz/target and the
       # cargo-fuzz binary in ~/.cargo/bin, one cache per fuzz target. The key
       # includes the rustc version, so a new nightly starts a fresh cache.
