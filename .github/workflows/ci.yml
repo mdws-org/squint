@@ -72,3 +72,13 @@ jobs:
         with:
           name: corpus-report
           path: corpus-report.json
+      # The cargo tests cannot reach the Swift side. SquintTests runs inside
+      # the built application, against the engine library built above.
+      - name: install xcodegen
+        run: brew install xcodegen
+      - name: generate the Xcode project
+        run: xcodegen generate
+        working-directory: app
+      - name: app tests
+        run: xcodebuild -project Squint.xcodeproj -scheme Squint -derivedDataPath build CODE_SIGNING_ALLOWED=NO test
+        working-directory: app
