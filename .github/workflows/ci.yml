@@ -90,8 +90,11 @@ jobs:
       - name: app tests
         run: |
           xctestrun=$(echo build/Build/Products/Squint_*.xctestrun)
-          plutil -replace TestConfigurations.0.TestTargets.0.TestHostPath -string '__TESTROOT__/Debug/Squint.app' "$xctestrun"
-          plutil -replace TestConfigurations.0.TestTargets.0.TestHostBundleIdentifier -string net.mdws.squint "$xctestrun"
+          /usr/libexec/PlistBuddy \
+            -c 'Set :TestConfigurations:0:TestTargets:0:TestHostPath __TESTROOT__/Debug/Squint.app' \
+            -c 'Set :TestConfigurations:0:TestTargets:0:TestHostBundleIdentifier net.mdws.squint' \
+            -c 'Print :TestConfigurations:0:TestTargets:0:TestHostPath' \
+            "$xctestrun"
           xcodebuild test-without-building -xctestrun "$xctestrun" -destination 'platform=macOS'
         working-directory: app
       - name: diagnose app launch (temporary)
@@ -118,4 +121,4 @@ jobs:
           OPID=$!; sleep 8; cat /tmp/open-out.txt; pgrep -lf Squint.app; pkill -f Squint.app/Contents/MacOS/Squint; kill $OPID 2>/dev/null
           echo "== log show"; log show --last 6m --style compact --predicate '(process == "launchservicesd" OR process == "amfid" OR process == "syspolicyd" OR process == "dyld" OR process == "lsd" OR process == "runningboardd" OR process == "testmanagerd") AND eventMessage CONTAINS[c] "squint"' | tail -80
           echo "== log show all squint"; log show --last 6m --style compact --predicate 'eventMessage CONTAINS[c] "Squint.app"' | tail -60
-          echo "== xctestrun"; ls build/Build/Products; plutil -p build/Build/Products/*.xctestrun | grep -E 'Host|Path|Bundle|Inject|AppStore' | head -40; grep -c AppStore build/Build/Products/*.xctestrun
+          echo "== xctestrun"; ls build/Build/Products; plutil -p build/Build/Products/*.xctestrun | grep -v -E '"(DYLD|OS_|SQLITE|NSUnbuffered|__XC|XCODE_|APP_DIST|LLVM|XPC|CA_|MTL)' | head -80
