@@ -14,7 +14,13 @@ enum Writer {
     /// lets the application create a file. The original's own directory is
     /// not: a sandboxed application is granted the file it was given, never
     /// the folder around it.
-    static func replaceInPlace(_ url: URL, with data: Data) throws {
+    ///
+    /// `unchanged` is asked after the new contents are on disk and immediately
+    /// before the swap, so the time between the check and the replacement is
+    /// one call rather than the whole write. When it answers false nothing is
+    /// replaced and this returns false. It narrows the gap and does not close
+    /// it: an edit saved between the check and the swap is still lost.
+    static func replaceInPlace(_ url: URL, with data: Data, ifUnchanged unchanged: () throws -> Bool) throws -> Bool {
         let directory = try FileManager.default.url(
             for: .itemReplacementDirectory,
             in: .userDomainMask,
@@ -26,10 +32,12 @@ enum Writer {
         let temporary = directory.appendingPathComponent(url.lastPathComponent)
 
         try data.write(to: temporary)
+        guard try unchanged() else { return false }
 
         // Passing no options means the original's metadata is retained.
         // Passing .usingNewMetadataOnly would discard the tags.
         _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
+        return true
     }
 
     /// Finder tags, read back so a caller can verify they survived.

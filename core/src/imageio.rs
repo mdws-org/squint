@@ -87,6 +87,8 @@ extern "C" {
     static kCFTypeDictionaryValueCallBacks: c_void;
 
     fn CFRelease(cf: CFTypeRef);
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
     fn CFDataCreate(allocator: CFTypeRef, bytes: *const u8, length: isize) -> CFDataRef;
     fn CFDataCreateMutable(allocator: CFTypeRef, capacity: isize) -> CFMutableDataRef;
     fn CFDataGetLength(theData: CFDataRef) -> isize;
@@ -702,6 +704,15 @@ fn maker_headroom(src: &Cf<c_void>, index: usize) -> Option<Cf<c_void>> {
     // SAFETY: `props` is a live dictionary and `maker_key` a framework constant.
     let maker = unsafe { lookup(props.as_ptr() as CFDictionaryRef, maker_key) };
     if maker.is_null() {
+        return None;
+    }
+    // The value comes from the file, so it is whatever type the file made it.
+    // Looking a key up in something that is not a dictionary reads memory as
+    // a dictionary's.
+    // SAFETY: `maker` is a live CF object borrowed from `props`.
+    let maker_type = unsafe { CFGetTypeID(maker) };
+    // SAFETY: takes no arguments and returns a constant.
+    if maker_type != unsafe { CFDictionaryGetTypeID() } {
         return None;
     }
     let mut names = Vec::new();

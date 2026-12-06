@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<title>Squint - image optimizer for Mac</title>
+<meta name="description" content="A free Mac app that shrinks photos from the Finder right-click menu and keeps their color profile and HDR, while taking the location out.">
+<link rel="canonical" href="https://squint.thebenmeadows.com/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Squint - image optimizer for Mac">
+<meta property="og:description" content="A free Mac app that shrinks photos from the Finder right-click menu and keeps their color profile and HDR, while taking the location out.">
+<meta property="og:url" content="https://squint.thebenmeadows.com/">
+<meta property="og:image" content="https://squint.thebenmeadows.com/media/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="media/icon.svg" type="image/svg+xml">
+<link rel="preload" href="media/publicsans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="site.css">
+</head>
+<body class="home">
+<header class="top"><a class="wordmark" href="./">Squint</a><nav aria-label="Site"><a href="details.html">Details</a><a href="https://github.com/mdws-org/squint">Source</a></nav></header>
+<main>
+<section class="hero">
+  <img class="hero-icon" src="media/icon.svg" alt="" width="96" height="96">
+  <h1>Smaller photos, same color and HDR.</h1>
+  <p class="lede">Squint is a free Mac app for shrinking photos. Right-click an image in Finder and it gets smaller<span class="nokern"> - </span>without washing out the colors, losing the HDR from your iPhone photos, or keeping your location.</p>
+  <div class="actions"><a class="button" href="https://github.com/mdws-org/squint/releases/latest">Download for Mac</a><a class="store" href="https://apps.apple.com/us/app/squint-image-optimizer/id6823994534?mt=12">or get it on the Mac App Store</a></div>
+</section>
+
+<figure class="compare media">
+  <div class="compare-stage">
+    <img class="compare-kept" src="media/kept.webp" width="1800" height="1349" alt="A dog in an orange life jacket in a kayak on a lake. Left of the divider the colors are vivid; right of it the same photo is duller.">
+    <img class="compare-dropped" src="media/dropped.webp" width="1800" height="1349" alt="" aria-hidden="true">
+    <span class="compare-line" aria-hidden="true"></span>
+    <label class="visually-hidden" for="compare-range">Divider between the two renderings, as a percentage from the left</label>
+    <input id="compare-range" type="range" min="0" max="100" step="0.1" value="40">
+  </div>
+  <div class="compare-key" aria-hidden="true"><span>Color profile kept</span><span>Profile dropped</span></div>
+</figure>
+<p class="caption"><strong>Same photo, same pixels. Drag the line.</strong> On the left the color profile is kept, as Squint writes the file. On the right the profile is removed and nothing else changed, which is what ImageOptim's strip-metadata setting does. An iPhone shoots in Display P3; without the profile a viewer reads the same numbers as sRGB and the picture goes flat.</p>
+<section class="entries" id="menu">
+  <h2>Six entries in the right-click menu</h2>
+  <p class="intro">Select files in Finder, right-click, and choose Services. The Squint window offers the same six: pick one and drop files on it. The Mac App Store edition has three of them.</p>
+  <figure class="shot"><img src="media/finder-menu.webp" width="1376" height="672" loading="lazy" alt="Finder with a JPEG selected and the Services submenu open, showing the six Squint entries."><figcaption>Finder, with a photo selected and the Services menu open.</figcaption></figure>
+  <dl class="entry-list media">
+    <div><dt>Shrink</dt><dd>Encodes once at a fixed quality and replaces the file. <span class="takes">Takes JPEG, PNG and PDF.</span></dd></div>
+    <div><dt>Shrink to a Quality Target</dt><dd>Searches for the smallest file that still meets a perceptual score, and replaces the original. <span class="takes">Takes JPEG, PNG and PDF.</span></dd></div>
+    <div><dt>Shrink for Email</dt><dd>Writes <code>name-email.jpg</code> beside the original, 2048 pixels on the long edge. <span class="takes">Takes JPEG, PNG, HEIC, AVIF, WebP and SVG.</span></dd></div>
+    <div><dt>Shrink for Social</dt><dd>Writes <code>name-social.jpg</code> beside the original, 1440 pixels on the long edge. <span class="takes">Takes JPEG, PNG, HEIC, AVIF, WebP and SVG.</span></dd></div>
+    <div><dt>Convert to AVIF</dt><dd>Writes <code>name.avif</code> beside the original, and only if it comes out smaller. <span class="takes">Takes JPEG, PNG, HEIC and WebP.</span></dd></div>
+    <div><dt>Remove Location Data</dt><dd>Takes out the GPS position, the camera and the date, and replaces the file without touching the pixels. <span class="takes">Takes JPEG, PNG, HEIC, AVIF, WebP, TIFF, GIF and PDF.</span></dd></div>
+  </dl>
+  <figure class="shot media"><img src="media/window-full.webp" width="1800" height="1180" loading="lazy" alt="The Squint window listing ten files after five of the six entries ran: photos 22 to 72 percent smaller, a PDF 96 percent smaller, two AVIF conversions with their scores, an email copy, and one file with its location and camera data removed."><figcaption>The Squint window after five of the six entries ran on ten files.</figcaption></figure>
+</section>
+<section class="kept" id="kept">
+  <h2>What stays and what goes</h2>
+  <div class="pair media">
+    <div>
+      <h3>Kept</h3>
+      <ul>
+        <li>The color profile, in every mode. A Display P3 photo stays Display P3.</li>
+        <li>The HDR gain map of an iPhone photo, in Shrink, Shrink to a Quality Target and Remove Location Data. The email and social copies leave it out, and their rows in the window say &ldquo;HDR removed&rdquo;.</li>
+        <li>Which way up the picture goes.</li>
+        <li>Finder tags and the file's creation date, when a file is replaced.</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Removed</h3>
+      <ul>
+        <li>The GPS position.</li>
+        <li>The camera make, model and settings.</li>
+        <li>The date and time the photo was taken.</li>
+        <li>Embedded thumbnails, XMP, IPTC and C2PA content credentials. An HDR photo keeps only the few values its gain map needs to render.</li>
+        <li>From a PDF: its author, the software that wrote it, its dates and any JavaScript.</li>
+      </ul>
+    </div>
+  </div>
+  <p>Three of the entries replace the file, and the date a photo was taken cannot be recovered afterwards. Keep copies until you trust it.</p>
+</section>
+<section class="measured" id="measured">
+  <h2>Measured against ImageOptim</h2>
+  <p class="intro">One 4032 x 3024 Display P3 photo from an iPhone, on an Apple M1, with ImageOptim in lossy mode at quality 74.5. SSIMULACRA2 scores how close the result looks to the original; higher is better.</p>
+  <div class="scroller media" tabindex="0" role="region" aria-label="Measurement table">
+    <table class="figures">
+      <thead><tr><th scope="col"></th><th scope="col" class="num">Bytes</th><th scope="col" class="num">SSIMULACRA2</th><th scope="col">Color profile</th><th scope="col">HDR</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Original</th><td class="num">1,465,453</td><td class="num"></td><td>Display P3</td><td>yes</td></tr>
+        <tr class="ours"><th scope="row">Squint, Shrink</th><td class="num">735,751</td><td class="num">79.14</td><td>Display P3</td><td>kept</td></tr>
+        <tr><th scope="row">ImageOptim, lossy 74.5</th><td class="num">400,965</td><td class="num">76.95</td><td>sRGB</td><td>dropped</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Squint's file is the bigger one. macOS only reads an HDR gain map next to a picture its own encoder wrote, and that encoder needs about 30% more bytes than mozjpeg for the same score. Before version 0.9, with the gain map dropped, Squint wrote 401,879 bytes for this photo: ImageOptim's size, plus 914 bytes of color profile.</p>
+</section>
+<section class="closing" id="get">
+  <h2>Get Squint</h2>
+  <div class="actions"><a class="button" href="https://github.com/mdws-org/squint/releases/latest">Download for Mac</a><a class="store" href="https://apps.apple.com/us/app/squint-image-optimizer/id6823994534?mt=12">or get it on the Mac App Store</a></div>
+  <p class="fine">Free and open source. Apple silicon, macOS 14 or later. Signed and notarized.<br>With Homebrew: <code>brew install mdws-org/tap/squint</code></p>
+  <p>How the two editions differ, results on real files, when it refuses a file, how to check its claims, and privacy are on the <a href="details.html">details page</a>.</p>
+</section>
+</main>
+<footer class="colophon"><p>GPL-3.0-or-later. &copy; 2026 <a href="https://thebenmeadows.com/">Benjamin Meadows</a>.</p></footer>
+<script src="compare.js" defer></script>
+</body>
+</html>
