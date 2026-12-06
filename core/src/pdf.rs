@@ -17,7 +17,7 @@
 //! matrix covers the same area at a lower resolution. That is what makes a
 //! resolution cap possible without rewriting a single content stream.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lopdf::{Document, Object, ObjectId};
 
@@ -1033,16 +1033,16 @@ fn refresh_file_id(doc: &mut Document) {
 /// first. Outer filters are undone and the stripped JPEG is stored bare.
 ///
 /// JPEG 2000 pictures lose their XML, UUID and other non-picture boxes and
-/// their codestream comments the same way.
+/// their codestream comments the same way, and JBIG2 pictures and the
+/// /JBIG2Globals streams they name lose their comment segments.
 ///
 /// With `strict`, which Strip asks for, a picture whose filters cannot be
-/// undone, whose JPEG or JPEG 2000 data does not walk, or which is stored in
-/// a form this cannot look inside (JBIG2, which carries comment segments, or
-/// a filter it does not know) refuses the document, because what it carries
-/// cannot be shown to be gone. Returns the number of pictures that lost
-/// metadata.
+/// undone, whose JPEG, JPEG 2000 or JBIG2 data does not walk, or which is
+/// stored under a filter this does not know refuses the document, because
+/// what it carries cannot be shown to be gone. Returns the number of pictures
+/// and globals streams that lost metadata.
 fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error> {
-    let unreadable = || Error::Decode("a picture inside this PDF could not be read, so its metadata cannot be shown to be removed".into());
+    let unreadable = unreadable_picture;
     let uninspectable = |filter: &[u8]| {
         Error::Decode(format!(
             "a picture inside this PDF is stored as {}, which squint cannot look inside, so its metadata cannot be shown to be removed",
@@ -1050,6 +1050,7 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
         ))
     };
     let mut work = Vec::new();
+    let mut named_globals = BTreeSet::new();
     for (id, object) in &doc.objects {
         let Ok(stream) = object.as_stream() else { continue };
         let is_image = stream.dict.get(b"Subtype").and_then(|o| o.as_name()).map(|n| n == b"Image").unwrap_or(false);
@@ -1065,58 +1066,65 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
         };
         match filters.last().map(Vec::as_slice) {
             None => {}
-            Some(b"DCTDecode" | b"JPXDecode") => work.push((*id, filters)),
+            Some(b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode") => match picture(doc, *id, &stream.dict, filters) {
+                Some((picture, named)) => {
+                    named_globals.extend(named);
+                    work.push(picture);
+                }
+                None if strict => return Err(unreadable()),
+                None => {}
+            },
             Some(last) if decodes_to_samples(last) => {}
             Some(last) if strict => return Err(uninspectable(last)),
             Some(_) => {}
         }
     }
 
-    let mut stripped = 0;
-    for (id, filters) in work {
-        let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut) else { continue };
+    let (mut stripped, gone) = strip_jbig2_globals(doc, &named_globals, strict)?;
+    let nothing_gone = BTreeSet::new();
+    for picture in work {
+        let Ok(stream) = doc.get_object_mut(picture.id).and_then(Object::as_stream_mut) else { continue };
+        let filters = &picture.filters;
         let outer = &filters[..filters.len() - 1];
         let jpeg = if outer.is_empty() {
             stream.content.clone()
         } else {
-            let mut wrapper = lopdf::Dictionary::new();
-            wrapper.set("Filter", Object::Array(outer.iter().map(|n| Object::Name(n.clone())).collect()));
-            if let (1, Ok(Object::Array(params))) = (outer.len(), stream.dict.get(b"DecodeParms")) {
-                if let Some(Object::Dictionary(first)) = params.first() {
-                    wrapper.set("DecodeParms", first.clone());
-                }
-            }
-            match lopdf::Stream::new(wrapper, stream.content.clone()).decompressed_content_with_limit(MAX_DECODED) {
+            let outer_params = match (outer.len(), stream.dict.get(b"DecodeParms")) {
+                (1, Ok(Object::Array(params))) => params.first().filter(|p| p.as_dict().is_ok()).cloned(),
+                _ => None,
+            };
+            match undo_filters(&stream.content, outer, outer_params) {
                 Ok(bytes) => bytes,
                 Err(_) if strict => return Err(unreadable()),
                 Err(_) => continue,
             }
         };
         let last = &filters[filters.len() - 1];
-        let clean = if last == b"JPXDecode" {
-            match strip_jpx(&jpeg) {
-                Some(clean) => clean,
-                None if strict => return Err(unreadable()),
-                None => continue,
-            }
-        } else {
+        let clean = if last == b"DCTDecode" {
             match crate::strip_jpeg_file(&jpeg, 1) {
                 Ok(Some((clean, _))) => clean,
                 Ok(None) if strict => return Err(unreadable()),
                 Err(e) if strict => return Err(e),
                 _ => continue,
             }
+        } else {
+            let kept = if last == b"JPXDecode" {
+                strip_jpx(&jpeg)
+            } else {
+                let gone = picture.globals.and_then(|g| gone.get(&g)).unwrap_or(&nothing_gone);
+                strip_jbig2(&jpeg, gone).map(|(kept, _)| kept)
+            };
+            match kept {
+                Some(clean) => clean,
+                None if strict => return Err(unreadable()),
+                None => continue,
+            }
         };
         if clean == jpeg {
             continue;
         }
-        let inner_params = match stream.dict.get(b"DecodeParms") {
-            Ok(Object::Array(params)) => params.last().filter(|p| p.as_dict().is_ok()).cloned(),
-            Ok(params @ Object::Dictionary(_)) if outer.is_empty() => Some(params.clone()),
-            _ => None,
-        };
         stream.dict.set("Filter", Object::Name(last.clone()));
-        match inner_params {
+        match picture.params {
             Some(params) => stream.dict.set("DecodeParms", params),
             None => {
                 stream.dict.remove(b"DecodeParms");
@@ -1128,9 +1136,269 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
     Ok(stripped)
 }
 
+fn unreadable_picture() -> Error {
+    Error::Decode("a picture inside this PDF could not be read, so its metadata cannot be shown to be removed".into())
+}
+
+/// A picture whose container is looked inside: the stream, its filters in
+/// decoding order, the decode parameters of its last filter, and for JBIG2
+/// the globals stream that filter draws on.
+struct Picture {
+    id: ObjectId,
+    filters: Vec<Vec<u8>>,
+    params: Option<Object>,
+    globals: Option<ObjectId>,
+}
+
+/// The picture to look inside, with every /JBIG2Globals stream its decode
+/// parameters name. `None` when one of those names something other than a
+/// stream.
+fn picture(doc: &Document, id: ObjectId, dict: &lopdf::Dictionary, filters: Vec<Vec<u8>>) -> Option<(Picture, Vec<ObjectId>)> {
+    let params = last_filter_params(doc, dict, filters.len());
+    let (named, globals) = if filters.last().map(Vec::as_slice) == Some(b"JBIG2Decode") {
+        jbig2_globals(doc, dict, params.as_ref())?
+    } else {
+        (Vec::new(), None)
+    };
+    Some((Picture { id, filters, params, globals }, named))
+}
+
+/// The decode parameters of the last of `count` filters, which stay with the
+/// picture once the filters before it are undone: the entry at that position
+/// of an array, or the dictionary when there is one filter. A reference is
+/// kept as a reference.
+fn last_filter_params(doc: &Document, dict: &lopdf::Dictionary, count: usize) -> Option<Object> {
+    let given = dict.get(b"DecodeParms").ok()?;
+    match doc.dereference(given).ok()?.1 {
+        Object::Array(params) => params
+            .get(count.checked_sub(1)?)
+            .filter(|p| matches!(p, Object::Dictionary(_) | Object::Reference(_)))
+            .cloned(),
+        Object::Dictionary(_) if count == 1 => Some(given.clone()),
+        _ => None,
+    }
+}
+
+/// `content` with `filters` undone in decoding order, each filter taking its
+/// parameters from `params` as lopdf reads them: by position from an array,
+/// or from a single dictionary.
+fn undo_filters(content: &[u8], filters: &[Vec<u8>], params: Option<Object>) -> lopdf::Result<Vec<u8>> {
+    let mut wrapper = lopdf::Dictionary::new();
+    wrapper.set("Filter", Object::Array(filters.iter().map(|n| Object::Name(n.clone())).collect()));
+    if let Some(params) = params {
+        wrapper.set("DecodeParms", params);
+    }
+    lopdf::Stream::new(wrapper, content.to_vec()).decompressed_content_with_limit(MAX_DECODED)
+}
+
 /// Decoded size allowed for one picture's outer filters, against a stream
 /// built to expand without limit.
 const MAX_DECODED: usize = 512 * 1024 * 1024;
+
+/// Every /JBIG2Globals stream named in a JBIG2 picture's decode parameters,
+/// and the one its JBIG2Decode filter draws on, given as `params` (ISO
+/// 32000-1 7.4.7, Table 12). A stream named in the parameters of another
+/// filter is never read, but it is still written out, so it is stripped too.
+/// `None` when an entry names something other than a stream.
+fn jbig2_globals(doc: &Document, dict: &lopdf::Dictionary, params: Option<&Object>) -> Option<(Vec<ObjectId>, Option<ObjectId>)> {
+    let named = |entry: &Object| -> Option<Option<ObjectId>> {
+        let Ok(entry) = doc.dereference(entry).and_then(|(_, o)| o.as_dict()) else { return Some(None) };
+        match entry.get(b"JBIG2Globals") {
+            Err(_) | Ok(Object::Null) => Some(None),
+            Ok(Object::Reference(id)) if doc.get_object(*id).and_then(Object::as_stream).is_ok() => Some(Some(*id)),
+            Ok(_) => None,
+        }
+    };
+    let entries: Vec<&Object> = match dict.get(b"DecodeParms").and_then(|p| doc.dereference(p)) {
+        Ok((_, Object::Array(list))) => list.iter().collect(),
+        Ok((_, other)) => vec![other],
+        Err(_) => Vec::new(),
+    };
+    let every = entries.into_iter().map(named).collect::<Option<Vec<_>>>()?.into_iter().flatten().collect();
+    let used = match params {
+        Some(params) => named(params)?,
+        None => None,
+    };
+    Some((every, used))
+}
+
+/// Strip each /JBIG2Globals stream in `named` as a JBIG2 picture is stripped,
+/// storing what is kept unfiltered. Returns how many streams lost segments,
+/// and for each stream the numbers of the segments it lost, which no picture
+/// drawing on it may refer to.
+fn strip_jbig2_globals(
+    doc: &mut Document,
+    named: &BTreeSet<ObjectId>,
+    strict: bool,
+) -> Result<(usize, BTreeMap<ObjectId, BTreeSet<u32>>), Error> {
+    let mut stripped = 0;
+    let mut gone = BTreeMap::new();
+    for &id in named {
+        let Some((bytes, (kept, removed))) = globals_content(doc, id).and_then(|b| strip_jbig2(&b, &BTreeSet::new()).map(|k| (b, k))) else {
+            if strict {
+                return Err(unreadable_picture());
+            }
+            continue;
+        };
+        if kept != bytes {
+            if let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut) {
+                stream.set_plain_content(kept);
+                stripped += 1;
+            }
+        }
+        gone.insert(id, removed);
+    }
+    Ok((stripped, gone))
+}
+
+/// The decoded bytes of a globals stream, its own filters undone.
+fn globals_content(doc: &Document, id: ObjectId) -> Option<Vec<u8>> {
+    let stream = doc.get_object(id).and_then(Object::as_stream).ok()?;
+    let filters = if stream.dict.has(b"Filter") { filter_names(doc, &stream.dict)? } else { Vec::new() };
+    if filters.is_empty() {
+        return Some(stream.content.clone());
+    }
+    let params = stream.dict.get(b"DecodeParms").and_then(|p| doc.dereference(p)).ok().map(|(_, p)| p.clone());
+    undo_filters(&stream.content, &filters, params).ok()
+}
+
+/// Segment types a decoder draws a page from (T.88 7.3): symbol and pattern
+/// dictionaries, text, halftone, generic and refinement regions, and code
+/// tables. Kept whole.
+const JBIG2_DRAWN: [u8; 15] = [0, 4, 6, 7, 16, 20, 22, 23, 36, 38, 39, 40, 42, 43, 53];
+
+/// Extension types of the single-byte and multi-byte coded comments (T.88
+/// 7.4.15), the segments removed.
+const JBIG2_COMMENTS: [u32; 2] = [0x2000_0000, 0x2000_0002];
+
+/// One segment of a JBIG2 stream: its number, its type, the segments it
+/// refers to, and where its data part lies. The segment itself runs from
+/// wherever its header began to the end of its data.
+struct Jbig2Segment {
+    number: u32,
+    kind: u8,
+    refers: Vec<u32>,
+    data: std::ops::Range<usize>,
+}
+
+/// A JBIG2 stream in the embedded organisation PDF uses (T.88 D.3, ISO
+/// 32000-1 7.4.7): segments one after another, each header followed by its
+/// data. Comment segments are removed and every other segment is kept byte
+/// for byte, numbers unchanged. Returns the kept bytes and the numbers of
+/// the removed segments.
+///
+/// `gone` holds segments already removed from the globals stream this one
+/// draws on. `None`, so the picture is refused, when a header does not parse,
+/// data runs past the end, bytes follow the last segment, a segment follows
+/// end of file, a segment is of a type that is neither drawn from nor a
+/// comment, or a kept segment refers to a removed one.
+fn strip_jbig2(data: &[u8], gone: &BTreeSet<u32>) -> Option<(Vec<u8>, BTreeSet<u32>)> {
+    const END_OF_FILE: u8 = 51;
+    let mut out = Vec::with_capacity(data.len());
+    let mut removed = BTreeSet::new();
+    let mut referred = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let segment = jbig2_segment(data, i)?;
+        let end = segment.data.end;
+        if segment.kind == END_OF_FILE && end != data.len() {
+            return None;
+        }
+        if jbig2_keeps(&segment, data)? {
+            out.extend_from_slice(&data[i..end]);
+            referred.extend(segment.refers);
+        } else {
+            removed.insert(segment.number);
+        }
+        i = end;
+    }
+    if referred.iter().any(|n| removed.contains(n) || gone.contains(n)) {
+        return None;
+    }
+    Some((out, removed))
+}
+
+/// Whether a segment is kept (`true`) or removed as a comment (`false`).
+/// `None` for a segment of any other type, and for a page information, end
+/// of stripe, end of page or end of file segment whose data is not the
+/// length T.88 7.4.8 to 7.4.11 give it, since bytes past that length are
+/// read by no decoder.
+fn jbig2_keeps(segment: &Jbig2Segment, data: &[u8]) -> Option<bool> {
+    let len = segment.data.len();
+    match segment.kind {
+        kind if JBIG2_DRAWN.contains(&kind) => Some(true),
+        48 => (len == 19).then_some(true),
+        50 => (len == 4).then_some(true),
+        49 | 51 => (len == 0).then_some(true),
+        62 => {
+            let extension = data.get(segment.data.clone())?.get(..4)?;
+            let extension = u32::from_be_bytes(extension.try_into().ok()?);
+            JBIG2_COMMENTS.contains(&extension).then_some(false)
+        }
+        _ => None,
+    }
+}
+
+/// The segment whose header starts at `at` (T.88 7.2), or `None` when the
+/// header does not fit, the short-form referred-to count is 5 or 6, or the
+/// data runs past the end of `data`.
+fn jbig2_segment(data: &[u8], at: usize) -> Option<Jbig2Segment> {
+    const IMMEDIATE_GENERIC_REGION: u8 = 38;
+    let read = |from: usize, width: usize| -> Option<u32> {
+        let bytes = data.get(from..from.checked_add(width)?)?;
+        Some(bytes.iter().fold(0, |n, b| (n << 8) | u32::from(*b)))
+    };
+    let number = read(at, 4)?;
+    let flags = *data.get(at + 4)?;
+    let kind = flags & 0x3F;
+    // Three bits of count with five retain bits, or in the long form 29 bits
+    // of count then one retain bit for this segment and each it refers to.
+    let (count, refs_at) = match *data.get(at + 5)? >> 5 {
+        short @ 0..=4 => (usize::from(short), at + 6),
+        7 => {
+            let count = (read(at + 5, 4)? & 0x1FFF_FFFF) as usize;
+            (count, at + 9 + (count + 8) / 8)
+        }
+        _ => return None,
+    };
+    let width = match number {
+        0..=256 => 1,
+        257..=65536 => 2,
+        _ => 4,
+    };
+    let refs_end = count.checked_mul(width)?.checked_add(refs_at)?;
+    if refs_end > data.len() {
+        return None;
+    }
+    let refers = (0..count).map(|k| read(refs_at + k * width, width)).collect::<Option<Vec<_>>>()?;
+    let length_at = refs_end + if flags & 0x40 != 0 { 4 } else { 1 };
+    let length = read(length_at, 4)?;
+    let start = length_at + 4;
+    let end = match length {
+        u32::MAX if kind == IMMEDIATE_GENERIC_REGION => start + jbig2_unknown_length(data.get(start..)?)?,
+        u32::MAX => return None,
+        n => start.checked_add(n as usize)?,
+    };
+    (end <= data.len()).then_some(Jbig2Segment { number, kind, refers, data: start..end })
+}
+
+/// The length of an immediate generic region whose header leaves it unknown
+/// (T.88 7.2.7, 7.4.6.4): its data part ends with 0xFF 0xAC and a four-byte
+/// row count. The standard looks for the marker anywhere after the region's
+/// flags; this also requires it to come after the AT pixels, and gives
+/// `None` when the two readings differ, when the region is MMR coded (whose
+/// end is 0x00 0x00), or when the flags set bits the 2000 edition reserves.
+fn jbig2_unknown_length(data: &[u8]) -> Option<usize> {
+    const FLAGS: usize = 17;
+    let flags = *data.get(FLAGS)?;
+    if flags & 0xF1 != 0 {
+        return None;
+    }
+    let coded = FLAGS + 1 + if flags & 0x06 == 0 { 8 } else { 2 };
+    let marker = FLAGS + 1 + data.get(FLAGS + 1..)?.windows(2).position(|w| w == [0xFF, 0xAC])?;
+    let end = marker + 2 + 4;
+    (marker >= coded && end <= data.len()).then_some(end)
+}
 
 /// Filters whose output is image samples and nothing else, so a picture whose
 /// last filter is one of these has no container to hold metadata. The short
@@ -2120,7 +2388,7 @@ mod tests {
     fn jbig2_pictures_lose_their_comments_and_keep_every_other_segment() {
         for case in jb2_cases() {
             let globals = case.globals.clone().map(|g| (None, g));
-            let bytes = pdf_with_jbig2(&name("JBIG2Decode"), &[case.picture.clone()], globals);
+            let bytes = pdf_with_jbig2(&name("JBIG2Decode"), std::slice::from_ref(&case.picture), globals);
             let result = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None);
             let name_ = case.name;
             match case.expect {
@@ -2152,7 +2420,7 @@ mod tests {
         assert_eq!(jbig2_streams(&out.data).0, vec![[jb2_page(1), jb2_generic(3)].concat()]);
         assert_eq!(first_image_filter(&out.data).as_name().unwrap(), b"JBIG2Decode");
 
-        let mut flate = lopdf::Stream::new(dictionary! {}, [commented.clone(), jb2_generic(5).repeat(20)].concat());
+        let mut flate = lopdf::Stream::new(dictionary! {}, [commented, jb2_generic(5).repeat(20)].concat());
         flate.compress().unwrap();
         assert!(flate.dict.has(b"Filter"), "lopdf did not compress the fixture");
         let chain = Object::Array(vec![name("FlateDecode"), name("JBIG2Decode")]);
@@ -2162,7 +2430,7 @@ mod tests {
 
         let clean = hex(&[jb2_page(1), jb2_generic(2)].concat());
         let chain = Object::Array(vec![name("ASCIIHexDecode"), name("JBIG2Decode")]);
-        let out = rewrite(&pdf_with_jbig2(&chain, &[clean.clone()], None), Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        let out = rewrite(&pdf_with_jbig2(&chain, std::slice::from_ref(&clean), None), Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(jbig2_streams(&out.data).0, vec![clean], "a clean picture was rewritten");
         assert_eq!(first_image_filter(&out.data), chain);
     }
@@ -2211,7 +2479,7 @@ mod tests {
         let chain = Object::Array(vec![name("ASCIIHexDecode"), name("JBIG2Decode")]);
         let globals = || Some((Some(name("ASCIIHexDecode")), format!("{ISO_GLOBALS_HEX} >").into_bytes()));
         let picture = format!("{ISO_PICTURE_HEX} >").into_bytes();
-        let out = rewrite(&pdf_with_jbig2(&chain, &[picture.clone()], globals()), Mode::Strip, 0.0, 0.0, 0, None)
+        let out = rewrite(&pdf_with_jbig2(&chain, std::slice::from_ref(&picture), globals()), Mode::Strip, 0.0, 0.0, 0, None)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(jbig2_streams(&out.data), (vec![picture], Some(format!("{ISO_GLOBALS_HEX} >").into_bytes())));
 
