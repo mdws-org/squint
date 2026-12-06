@@ -79,6 +79,9 @@ jobs:
       - name: generate the Xcode project
         run: xcodegen generate
         working-directory: app
+      # Signed ad hoc, because the runner will not launch an unsigned
+      # application to host the tests, and without the hardened runtime,
+      # which would refuse to load the test bundle into it.
       - name: app tests
-        run: xcodebuild -project Squint.xcodeproj -scheme Squint -derivedDataPath build CODE_SIGNING_ALLOWED=NO test
+        run: xcodebuild -project Squint.xcodeproj -scheme Squint -derivedDataPath build CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- ENABLE_HARDENED_RUNTIME=NO test
         working-directory: app
