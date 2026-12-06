@@ -41,6 +41,6 @@ final class WriterTests: XCTestCase {
         }
 
         XCTAssertTrue(replaced)
-        XCTAssertEqual(try Data(contentsOf: url), Data("result".utf8))
+        XCTAssertEqual(try Data(contentsOf: url), Data("deliberately wrong".utf8))
     }
 }
