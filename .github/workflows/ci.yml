@@ -79,16 +79,20 @@ jobs:
       - name: generate the Xcode project
         run: xcodegen generate
         working-directory: app
-      # Built and run in two steps. Both Squint and SquintStore produce a
-      # Squint.app, and `xcodebuild test` on the project looks the test host up
-      # by that name and can land on the store edition's products directory,
-      # which this scheme never builds. The .xctestrun file written by the
-      # build names the host by its path, so the run needs no lookup.
+      # Built and run in two steps. Squint and SquintStore both produce a
+      # Squint.app, and Xcode 26 picks SquintStore as the test host when it
+      # writes the .xctestrun file (Debug-AppStore/Squint.app, which this
+      # scheme never builds, and net.mdws.squint.appstore). The run step points
+      # the host back at the Squint.app the tests are embedded in.
       - name: build the app tests
         run: xcodebuild -project Squint.xcodeproj -scheme Squint -derivedDataPath build build-for-testing
         working-directory: app
       - name: app tests
-        run: xcodebuild test-without-building -xctestrun build/Build/Products/Squint_*.xctestrun
+        run: |
+          xctestrun=$(echo build/Build/Products/Squint_*.xctestrun)
+          plutil -replace TestConfigurations.0.TestTargets.0.TestHostPath -string '__TESTROOT__/Debug/Squint.app' "$xctestrun"
+          plutil -replace TestConfigurations.0.TestTargets.0.TestHostBundleIdentifier -string net.mdws.squint "$xctestrun"
+          xcodebuild test-without-building -xctestrun "$xctestrun" -destination 'platform=macOS'
         working-directory: app
       - name: diagnose app launch (temporary)
         if: always()
@@ -114,4 +118,4 @@ jobs:
           OPID=$!; sleep 8; cat /tmp/open-out.txt; pgrep -lf Squint.app; pkill -f Squint.app/Contents/MacOS/Squint; kill $OPID 2>/dev/null
           echo "== log show"; log show --last 6m --style compact --predicate '(process == "launchservicesd" OR process == "amfid" OR process == "syspolicyd" OR process == "dyld" OR process == "lsd" OR process == "runningboardd" OR process == "testmanagerd") AND eventMessage CONTAINS[c] "squint"' | tail -80
           echo "== log show all squint"; log show --last 6m --style compact --predicate 'eventMessage CONTAINS[c] "Squint.app"' | tail -60
-          echo "== xctestrun"; ls build/Build/Products; plutil -p build/Build/Products/*.xctestrun | grep -E 'Host|Path|Bundle|Inject' | head -40
+          echo "== xctestrun"; ls build/Build/Products; plutil -p build/Build/Products/*.xctestrun | grep -E 'Host|Path|Bundle|Inject|AppStore' | head -40; grep -c AppStore build/Build/Products/*.xctestrun
