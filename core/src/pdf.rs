@@ -2610,8 +2610,8 @@ mod tests {
     }
 
     /// Hex and Flate before JBIG2Decode are undone and the stripped segments
-    /// stored bare, as for JPEG; a picture with nothing to remove keeps its
-    /// filters and bytes.
+    /// stored bare after hex and under Flate again after Flate, as for JPEG;
+    /// a picture with nothing to remove keeps its filters and bytes.
     #[test]
     fn a_jbig2_picture_under_a_filter_chain_is_stripped_too() {
         let hex = |b: &[u8]| [b.iter().map(|b| format!("{b:02X}")).collect::<String>().into_bytes(), b">".to_vec()].concat();
@@ -2627,13 +2627,117 @@ mod tests {
         let chain = Object::Array(vec![name("FlateDecode"), name("JBIG2Decode")]);
         let out = rewrite(&pdf_with_jbig2(&chain, &[flate.content], None), Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
         assert!(!has(&out.data, JB2_CANARY.as_bytes()), "the comment survived under Flate");
-        assert_eq!(jbig2_streams(&out.data).0, vec![[jb2_page(1), jb2_generic(3), jb2_generic(5).repeat(20)].concat()]);
+        let stored = jbig2_streams(&out.data).0;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(inflate(&stored[0]), [jb2_page(1), jb2_generic(3), jb2_generic(5).repeat(20)].concat());
+        assert_eq!(first_image_filter(&out.data), chain);
 
         let clean = hex(&[jb2_page(1), jb2_generic(2)].concat());
         let chain = Object::Array(vec![name("ASCIIHexDecode"), name("JBIG2Decode")]);
         let out = rewrite(&pdf_with_jbig2(&chain, std::slice::from_ref(&clean), None), Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(jbig2_streams(&out.data).0, vec![clean], "a clean picture was rewritten");
         assert_eq!(first_image_filter(&out.data), chain);
+    }
+
+    /// `content` undone through Flate.
+    fn inflate(content: &[u8]) -> Vec<u8> {
+        lopdf::Stream::new(dictionary! { "Filter" => name("FlateDecode") }, content.to_vec()).decompressed_content().unwrap()
+    }
+
+    /// `content` under Flate, as lopdf compresses it.
+    fn deflated(content: &[u8]) -> Vec<u8> {
+        let mut stream = lopdf::Stream::new(dictionary! {}, content.to_vec());
+        stream.compress().unwrap();
+        assert!(stream.dict.has(b"Filter"), "lopdf did not compress the fixture");
+        stream.content
+    }
+
+    /// A picture or globals stream found under Flate is stored under Flate
+    /// again once its metadata is gone. A scanner that wraps every JPEG in
+    /// Flate had each one stored bare, and the whole file came out larger
+    /// than it arrived, so Strip kept the metadata instead.
+    #[test]
+    fn a_stream_found_under_flate_is_stored_under_flate_again() {
+        let flate_then = |last: &str| Object::Array(vec![name("FlateDecode"), name(last)]);
+
+        let scan = [&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02][..], &[0x11; 600], &[0xFF, 0xD9]].concat();
+        let exif = [&b"Exif\0\0"[..], b"GPS 33.4484N 112.0740W"].concat();
+        let jpeg = [&[0xFF, 0xD8, 0xFF, 0xE1][..], &((exif.len() + 2) as u16).to_be_bytes(), &exif, &scan[2..]].concat();
+        let (bytes, id) = pdf_with_picture(flate_then("DCTDecode"), deflated(&jpeg), |_, _| None);
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("JPEG under Flate: {e}"));
+        let picture = stream_in(&out.data, id);
+        assert_eq!(picture.dict.get(b"Filter").unwrap(), &flate_then("DCTDecode"), "JPEG under Flate");
+        assert!(!picture.dict.has(b"DecodeParms"), "JPEG under Flate");
+        assert_eq!(inflate(&picture.content), scan, "JPEG under Flate: the EXIF survived or the scan changed");
+        assert!(picture.content.len() < scan.len(), "JPEG under Flate: stored no smaller than bare");
+
+        let commented = [jb2_page(1), jb2_ascii_comment(2, 1), jb2_generic(3), jb2_generic(5).repeat(40)].concat();
+        let clean = [jb2_page(1), jb2_generic(3), jb2_generic(5).repeat(40)].concat();
+        let (bytes, id) = pdf_with_picture(flate_then("JBIG2Decode"), deflated(&commented), |_, _| None);
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("JBIG2 under Flate: {e}"));
+        assert!(!has(&out.data, JB2_CANARY.as_bytes()), "JBIG2 under Flate: the comment survived");
+        let picture = stream_in(&out.data, id);
+        assert_eq!(picture.dict.get(b"Filter").unwrap(), &flate_then("JBIG2Decode"), "JBIG2 under Flate");
+        assert_eq!(inflate(&picture.content), clean, "JBIG2 under Flate: the kept segments are not byte for byte");
+        assert!(picture.content.len() < clean.len(), "JBIG2 under Flate: stored no smaller than bare");
+
+        let segments: Vec<Vec<u8>> = (0..40).map(|n| if n == 1 { jb2_ascii_comment(1, 0) } else { jb2_symbols(n) }).collect();
+        let clean_globals: Vec<u8> = segments.iter().enumerate().filter(|&(n, _)| n != 1).flat_map(|(_, s)| s.clone()).collect();
+        let mut globals_id = None;
+        let (bytes, id) = pdf_with_picture(flate_then("JBIG2Decode"), zlib_stored(&[jb2_page(41), jb2_text(42, &[0])].concat()), |doc, _| {
+            let mut stream = lopdf::Stream::new(dictionary! {}, segments.concat());
+            stream.compress().unwrap();
+            assert!(stream.dict.has(b"Filter"), "lopdf did not compress the globals fixture");
+            let globals = doc.add_object(Object::Stream(stream));
+            globals_id = Some(globals);
+            Some(Object::Array(vec![Object::Null, globals_params(globals)]))
+        });
+        let globals_id = globals_id.unwrap();
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("globals under Flate: {e}"));
+        assert!(!has(&out.data, JB2_CANARY.as_bytes()), "globals under Flate: the comment survived");
+        let globals = stream_in(&out.data, globals_id);
+        assert_eq!(globals.dict.get(b"Filter").unwrap().as_name().unwrap(), b"FlateDecode", "globals under Flate");
+        assert!(!globals.dict.has(b"DecodeParms"), "globals under Flate");
+        assert_eq!(inflate(&globals.content), clean_globals, "globals under Flate: the kept segments are not byte for byte");
+        assert!(globals.content.len() < clean_globals.len(), "globals under Flate: stored no smaller than bare");
+        assert_eq!(globals_drawn_on(&out.data, id), Some(globals_id), "the picture no longer draws on its globals");
+    }
+
+    /// A JBIG2 refusal says which kind of thing could not be shown clean,
+    /// in words of its own, never anything the stream holds.
+    #[test]
+    fn a_jbig2_refusal_names_its_reason() {
+        let open_region = jb2_open_generic(2, 0x26, 0x00, &JB2_AT, &[0x12, 0x34, 0xFF, 0xAC, 0, 0, 0, 1]);
+        let cases: [(&str, Vec<Vec<u8>>, Option<Vec<Vec<u8>>>, &str); 5] = [
+            ("an unknown-length region", vec![jb2_page(1), open_region], None, "a JBIG2 picture inside this PDF holds a region of unknown length"),
+            (
+                "a reserved segment type",
+                vec![jb2_page(1), jb2(&jb2_header(2, &[0x36, 0x00, 0x01]), JB2_CANARY.as_bytes())],
+                None,
+                "a JBIG2 picture inside this PDF holds a segment squint does not know",
+            ),
+            (
+                "a kept segment refers to a comment",
+                vec![jb2_page(1), jb2_ascii_comment(2, 1), jb2_text(3, &[2])],
+                None,
+                "a JBIG2 picture inside this PDF has a segment that refers to a comment",
+            ),
+            ("bytes after the last segment", vec![jb2_page(1), jb2_generic(2), vec![0x0A]], None, "a JBIG2 picture inside this PDF is not a sequence of segments squint can walk"),
+            (
+                "globals that are not segments",
+                vec![jb2_page(1), jb2_generic(2)],
+                Some(vec![JB2_CANARY.as_bytes().to_vec()]),
+                "a JBIG2 globals stream inside this PDF is not a sequence of segments squint can walk",
+            ),
+        ];
+        for (case, picture, globals, reason) in cases {
+            let bytes = pdf_with_jbig2(&name("JBIG2Decode"), &[picture.concat()], globals.map(|g| (None, g.concat())));
+            let Err(error) = strip_or_refusal(&bytes) else { panic!("{case}: Strip reported success") };
+            let message = error.to_string();
+            assert!(message.contains(reason), "{case}: {message}");
+            assert!(message.contains("so its metadata cannot be"), "{case}: {message}");
+            assert!(!message.contains(JB2_CANARY), "{case}: the message quotes the stream");
+        }
     }
 
     /// One globals stream may serve several pictures (ISO 32000-1 7.4.7). Its
