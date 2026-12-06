@@ -1799,8 +1799,8 @@ mod tests {
     }
 
     /// What cannot be shown clean is refused: a comment in a tile-part
-    /// header, a box of a type nothing here knows, and a JBIG2 picture, whose
-    /// comment segments are not looked for.
+    /// header, a box of a type nothing here knows, and a JBIG2 picture whose
+    /// bytes are not a sequence of segments.
     #[test]
     fn strip_refuses_pictures_it_cannot_look_inside() {
         let tile_comment = codestream(&[], &jpx_comment(b"SQUINT-CANARY-GPS"));
@@ -1817,6 +1817,410 @@ mod tests {
     fn pictures_of_bare_samples_still_strip() {
         let bytes = pdf_with_image(name("FlateDecode"), vec![0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
         assert!(rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).is_ok());
+    }
+
+    // JBIG2 segments, written out field by field in the order T.88 7.2 lays
+    // a header out: segment number, flags (type in bits 0-5, bit 6 set for a
+    // four-byte page association), referred-to count with retain bits, the
+    // referred-to numbers, the page association. `jb2` adds the data length
+    // and the data.
+
+    fn jb2(header: &[u8], data: &[u8]) -> Vec<u8> {
+        [header, &(data.len() as u32).to_be_bytes(), data].concat()
+    }
+
+    fn jb2_header(number: u32, rest: &[u8]) -> Vec<u8> {
+        [&number.to_be_bytes()[..], rest].concat()
+    }
+
+    /// Region segment information (T.88 7.4.1) for an 8 by 1 region at 0,0.
+    const JB2_REGION: [u8; 17] = [0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    /// Generic region flags (arithmetic, template 0), its four AT pixels, and
+    /// coded data ending in the 0xFF 0xAC end marker.
+    const JB2_GENERIC_TAIL: [u8; 14] = [0x00, 0x03, 0xFF, 0xFD, 0xFF, 0x02, 0xFE, 0xFE, 0xFE, 0x12, 0x34, 0x56, 0xFF, 0xAC];
+    const JB2_CANARY: &str = "SQUINT-CANARY-GPS";
+
+    /// Page information (type 48), page 1: 8 by 1, resolution unknown.
+    fn jb2_page(n: u32) -> Vec<u8> {
+        jb2(&jb2_header(n, &[0x30, 0x00, 0x01]), &[0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0x00])
+    }
+
+    /// An immediate generic region (type 38) on page 1.
+    fn jb2_generic(n: u32) -> Vec<u8> {
+        jb2(&jb2_header(n, &[0x26, 0x00, 0x01]), &[&JB2_REGION[..], &JB2_GENERIC_TAIL].concat())
+    }
+
+    /// A symbol dictionary (type 0) with no page, as a globals stream holds.
+    fn jb2_symbols(n: u32) -> Vec<u8> {
+        jb2(&jb2_header(n, &[0x00, 0x01, 0x00]), &[0x00, 0x00, 0x03, 0xFF, 0xFD, 0xFF, 0x02, 0xFE, 0xFE, 0xFE, 0, 0, 0, 1, 0, 0, 0, 1, 0x2A, 0xE2, 0xFF, 0xAC])
+    }
+
+    /// An immediate text region (type 6) on page 1 referring to the given
+    /// one-byte segment numbers.
+    fn jb2_text(n: u32, refers: &[u8]) -> Vec<u8> {
+        let header = jb2_header(n, &[&[0x06, (refers.len() as u8) << 5][..], refers, &[0x01]].concat());
+        jb2(&header, &[&JB2_REGION[..], &[0x00, 0x00, 0, 0, 0, 1, 0x31, 0xDB, 0x51, 0xCE, 0x51, 0xFF, 0xAC]].concat())
+    }
+
+    /// An extension segment (type 62) of the given extension type on `page`.
+    fn jb2_extension(n: u32, page: u8, kind: u32, body: &[u8]) -> Vec<u8> {
+        jb2(&jb2_header(n, &[0x3E, 0x00, page]), &[&kind.to_be_bytes()[..], body].concat())
+    }
+
+    /// A single-byte coded comment (T.88 7.4.15.1): name, value, end.
+    fn jb2_ascii_comment(n: u32, page: u8) -> Vec<u8> {
+        jb2_extension(n, page, 0x2000_0000, &[b"Author\0", JB2_CANARY.as_bytes(), b"\0\0"].concat())
+    }
+
+    fn ucs2(text: &str) -> Vec<u8> {
+        text.bytes().flat_map(|b| [0, b]).collect()
+    }
+
+    /// A multi-byte coded comment (T.88 7.4.15.2), each character two bytes.
+    fn jb2_ucs2_comment(n: u32) -> Vec<u8> {
+        jb2_extension(n, 1, 0x2000_0002, &[ucs2("Author"), vec![0, 0], ucs2(JB2_CANARY), vec![0, 0, 0, 0]].concat())
+    }
+
+    /// An immediate generic region whose length field says unknown
+    /// (0xFFFFFFFF), followed by the region information, `flags`, `at` and
+    /// whatever data and row count are given.
+    fn jb2_open_generic(n: u32, kind: u8, flags: u8, at: &[u8], rest: &[u8]) -> Vec<u8> {
+        [&jb2_header(n, &[kind, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF])[..], &JB2_REGION, &[flags], at, rest].concat()
+    }
+
+    const JB2_AT: [u8; 8] = [0x03, 0xFF, 0xFD, 0xFF, 0x02, 0xFE, 0xFE, 0xFE];
+
+    /// The two header examples T.88 gives in 7.2.8, each given a two-byte
+    /// data part: segment 32 refers to three segments with one-byte numbers;
+    /// segment 564 uses the long form for nine referred-to segments with
+    /// two-byte numbers and a four-byte page association (1025).
+    fn jb2_t88_examples() -> Vec<u8> {
+        let one = [0x00, 0x00, 0x00, 0x20, 0x86, 0x6B, 0x02, 0x1E, 0x05, 0x04];
+        let two = [
+            0x00, 0x00, 0x02, 0x34, 0x40, 0xE0, 0x00, 0x00, 0x09, 0x02, 0xFD, 0x01, 0x00, 0x00, 0x02, 0x00, 0x1E, 0x00, 0x05,
+            0x02, 0x00, 0x02, 0x01, 0x02, 0x02, 0x02, 0x03, 0x02, 0x04, 0x00, 0x00, 0x04, 0x01,
+        ];
+        [jb2(&one, &[0xAA, 0xBB]), jb2(&two, &[0xCC, 0xDD])].concat()
+    }
+
+    /// Segment 600, long form with seven referred-to segments: one byte of
+    /// retain bits (this segment and seven others), two-byte numbers.
+    fn jb2_seven_refs() -> Vec<u8> {
+        let header = [
+            0x00, 0x00, 0x02, 0x58, 0x00, 0xE0, 0x00, 0x00, 0x07, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00,
+            0x05, 0x00, 0x06, 0x00, 0x07, 0x01,
+        ];
+        jb2(&header, &[0xEE])
+    }
+
+    /// Segment 65537, a comment referring to segment 564 with a four-byte
+    /// number, and segment 65538, a generic region with a four-byte page
+    /// association.
+    fn jb2_wide_numbers() -> (Vec<u8>, Vec<u8>) {
+        let comment = jb2(
+            &[0x00, 0x01, 0x00, 0x01, 0x3E, 0x20, 0x00, 0x00, 0x02, 0x34, 0x01],
+            &[&0x2000_0000u32.to_be_bytes()[..], b"Author\0", JB2_CANARY.as_bytes(), b"\0\0"].concat(),
+        );
+        let region = jb2(&[0x00, 0x01, 0x00, 0x02, 0x66, 0x00, 0x00, 0x00, 0x00, 0x01], &[&JB2_REGION[..], &JB2_GENERIC_TAIL].concat());
+        (comment, region)
+    }
+
+    enum Jb2Expect {
+        /// Strip succeeds and stores exactly these bytes for the picture and
+        /// its globals stream.
+        Stripped(Vec<u8>, Option<Vec<u8>>),
+        /// Strip succeeds and leaves both streams as they were.
+        Untouched,
+        /// Strip refuses the document.
+        Refused,
+    }
+
+    struct Jb2Case {
+        name: &'static str,
+        picture: Vec<u8>,
+        globals: Option<Vec<u8>>,
+        expect: Jb2Expect,
+    }
+
+    fn jb2_case(name: &'static str, picture: &[Vec<u8>], globals: Option<&[Vec<u8>]>, expect: Jb2Expect) -> Jb2Case {
+        Jb2Case { name, picture: picture.concat(), globals: globals.map(|g| g.concat()), expect }
+    }
+
+    /// Every JBIG2 case: what Strip keeps, removes and refuses.
+    fn jb2_cases() -> Vec<Jb2Case> {
+        use Jb2Expect::{Refused, Stripped, Untouched};
+        let (wide_comment, wide_region) = jb2_wide_numbers();
+        let open_good = jb2_open_generic(2, 0x26, 0x00, &JB2_AT, &[0x12, 0x34, 0xFF, 0xAC, 0, 0, 0, 1]);
+        let mut past_end = jb2_generic(2);
+        past_end.pop();
+        let mut short_page = jb2_page(1);
+        short_page.truncate(7);
+        vec![
+            jb2_case(
+                "an ASCII and a Unicode comment in the picture",
+                &[jb2_page(1), jb2_ascii_comment(2, 1), jb2_generic(3), jb2_ucs2_comment(4)],
+                None,
+                Stripped([jb2_page(1), jb2_generic(3)].concat(), None),
+            ),
+            jb2_case("no comment anywhere", &[jb2_page(1), jb2_generic(2)], None, Untouched),
+            jb2_case(
+                "a comment in the globals stream",
+                &[jb2_page(2), jb2_generic(3)],
+                Some(&[jb2_symbols(0), jb2_ascii_comment(1, 0)]),
+                Stripped([jb2_page(2), jb2_generic(3)].concat(), Some(jb2_symbols(0))),
+            ),
+            jb2_case("globals without a comment", &[jb2_page(1), jb2_text(2, &[0])], Some(&[jb2_symbols(0)]), Untouched),
+            jb2_case(
+                "long-form counts, two- and four-byte numbers, four-byte page",
+                &[jb2_t88_examples(), jb2_seven_refs(), wide_comment, wide_region.clone()],
+                None,
+                Stripped([jb2_t88_examples(), jb2_seven_refs(), wide_region].concat(), None),
+            ),
+            jb2_case(
+                "an unknown-length region closed by its end marker",
+                &[jb2_page(1), open_good.clone(), jb2_ascii_comment(3, 1)],
+                None,
+                Stripped([jb2_page(1), open_good].concat(), None),
+            ),
+            jb2_case(
+                "end of page and end of file kept",
+                &[jb2_page(1), jb2_generic(2), jb2_ascii_comment(3, 1), jb2(&jb2_header(4, &[0x31, 0x00, 0x01]), &[]), jb2(&jb2_header(5, &[0x33, 0x00, 0x00]), &[])],
+                None,
+                Stripped(
+                    [jb2_page(1), jb2_generic(2), jb2(&jb2_header(4, &[0x31, 0x00, 0x01]), &[]), jb2(&jb2_header(5, &[0x33, 0x00, 0x00]), &[])].concat(),
+                    None,
+                ),
+            ),
+            jb2_case("a truncated header", &[jb2_page(1), jb2_ascii_comment(2, 1), short_page], None, Refused),
+            jb2_case("a data length past the end", &[jb2_page(1), jb2_ascii_comment(3, 1), past_end], None, Refused),
+            jb2_case("a reserved segment type", &[jb2_page(1), jb2(&jb2_header(2, &[0x36, 0x00, 0x01]), b"SQUINT-CANARY-GPS")], None, Refused),
+            jb2_case("a profiles segment", &[jb2(&jb2_header(0, &[0x34, 0x00, 0x00]), &[0, 0, 0, 1, 0, 0, 0, 1]), jb2_page(1), jb2_generic(2)], None, Refused),
+            jb2_case("a kept segment refers to a removed one", &[jb2_page(1), jb2_ascii_comment(2, 1), jb2_text(3, &[2])], None, Refused),
+            jb2_case(
+                "a kept segment refers to a comment removed from the globals",
+                &[jb2_page(2), jb2_text(3, &[1])],
+                Some(&[jb2_symbols(0), jb2_ascii_comment(1, 0)]),
+                Refused,
+            ),
+            jb2_case("a necessary extension of unknown type", &[jb2_page(1), jb2_extension(2, 1, 0xA000_0004, b"SQUINT-CANARY-GPS"), jb2_generic(3)], None, Refused),
+            jb2_case("an extension of unknown type", &[jb2_page(1), jb2_extension(2, 1, 0x0000_0005, b"SQUINT-CANARY-GPS"), jb2_generic(3)], None, Refused),
+            jb2_case("a comment type marked necessary", &[jb2_page(1), jb2_extension(2, 1, 0xA000_0000, b"SQUINT-CANARY-GPS\0\0\0")], None, Refused),
+            jb2_case("bytes after the last segment", &[jb2_page(1), jb2_generic(2), vec![0x0A]], None, Refused),
+            jb2_case(
+                "an unknown-length MMR region",
+                &[jb2_page(1), jb2_open_generic(2, 0x26, 0x01, &[], &[0x26, 0xA0, 0x00, 0x00, 0, 0, 0, 1]), jb2_ascii_comment(3, 1)],
+                None,
+                Refused,
+            ),
+            jb2_case(
+                "an unknown-length region with no end marker",
+                &[jb2_page(1), jb2_open_generic(2, 0x26, 0x00, &JB2_AT, &[0x12, 0x34, 0x56])],
+                None,
+                Refused,
+            ),
+            jb2_case(
+                "an unknown-length region whose AT pixels hold the end marker",
+                &[jb2_page(1), jb2_open_generic(2, 0x26, 0x00, &[0x03, 0xFF, 0xAC, 0xFF, 0x02, 0xFE, 0xFE, 0xFE], &[0x12, 0x34, 0xFF, 0xAC, 0, 0, 0, 1])],
+                None,
+                Refused,
+            ),
+            jb2_case(
+                "an unknown length on a lossless generic region",
+                &[jb2_page(1), jb2_open_generic(2, 0x27, 0x00, &JB2_AT, &[0x12, 0x34, 0xFF, 0xAC, 0, 0, 0, 1])],
+                None,
+                Refused,
+            ),
+            jb2_case(
+                "a segment after end of file",
+                &[jb2_page(1), jb2(&jb2_header(2, &[0x33, 0x00, 0x00]), &[]), jb2_ascii_comment(3, 1)],
+                None,
+                Refused,
+            ),
+            jb2_case(
+                "a referred-to count of five in the short form",
+                &[jb2_page(1), jb2(&jb2_header(2, &[0x06, 0xA0, 0, 0, 0, 0, 0, 0x01]), &[0x00])],
+                None,
+                Refused,
+            ),
+            jb2_case("page information one byte long", &[jb2(&jb2_header(1, &[0x30, 0x00, 0x01]), &[0; 20]), jb2_generic(2)], None, Refused),
+            jb2_case("globals that are not segments", &[jb2_page(1), jb2_generic(2)], Some(&[b"SQUINT-CANARY-GPS".to_vec()]), Refused),
+        ]
+    }
+
+    /// A PDF with one page drawing each picture, every picture under `filter`
+    /// and, with `globals`, sharing one /JBIG2Globals stream stored under
+    /// `globals_filter`.
+    fn pdf_with_jbig2(filter: &Object, pictures: &[Vec<u8>], globals: Option<(Option<Object>, Vec<u8>)>) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let globals = globals.map(|(gf, content)| {
+            let mut dict = lopdf::Dictionary::new();
+            if let Some(gf) = gf {
+                dict.set("Filter", gf);
+            }
+            doc.add_object(Object::Stream(lopdf::Stream::new(dict, content)))
+        });
+        let mut xobjects = lopdf::Dictionary::new();
+        for (i, content) in pictures.iter().enumerate() {
+            let mut dict = dictionary! {
+                "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 8, "Height" => 1,
+                "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 1, "Filter" => filter.clone(),
+            };
+            if let Some(g) = globals {
+                let params = Object::Dictionary(dictionary! { "JBIG2Globals" => Object::Reference(g) });
+                match filter {
+                    Object::Array(chain) => {
+                        let mut list = vec![Object::Null; chain.len() - 1];
+                        list.push(params);
+                        dict.set("DecodeParms", Object::Array(list));
+                    }
+                    _ => dict.set("DecodeParms", params),
+                }
+            }
+            let id = doc.add_object(Object::Stream(lopdf::Stream::new(dict, content.clone())));
+            xobjects.set(format!("Im{i}"), Object::Reference(id));
+        }
+        one_page(&mut doc, dictionary! { "Resources" => dictionary! { "XObject" => xobjects } }, dictionary! { "MediaBox" => rect(612, 792) });
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// The stored bytes of each picture, in object order, and of the globals
+    /// stream they all name, checking that every stream's /Length is its byte
+    /// count and that every picture names the same globals stream.
+    fn jbig2_streams(bytes: &[u8]) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
+        let doc = Document::load_mem(bytes).unwrap();
+        let stored = |s: &lopdf::Stream| {
+            assert_eq!(s.dict.get(b"Length").unwrap().as_i64().unwrap() as usize, s.content.len(), "/Length is not the byte count");
+            s.content.clone()
+        };
+        let mut pictures = Vec::new();
+        let mut named = BTreeSet::new();
+        for object in doc.objects.values() {
+            let Ok(s) = object.as_stream() else { continue };
+            if s.dict.get(b"Subtype").and_then(|n| n.as_name()).map(|n| n == b"Image").unwrap_or(false) {
+                pictures.push(stored(s));
+                let params = match s.dict.get(b"DecodeParms") {
+                    Ok(Object::Array(list)) => list.last().cloned(),
+                    Ok(other) => Some(other.clone()),
+                    Err(_) => None,
+                };
+                named.insert(params.and_then(|p| p.as_dict().ok().and_then(|d| d.get(b"JBIG2Globals").ok()).and_then(|g| g.as_reference().ok())));
+            }
+        }
+        assert_eq!(named.len(), 1, "the pictures do not name one globals stream: {named:?}");
+        let globals = named.into_iter().next().flatten().map(|id| stored(doc.get_object(id).unwrap().as_stream().unwrap()));
+        (pictures, globals)
+    }
+
+    /// A scanned page stores its text as JBIG2, whose comment segments carry
+    /// an author, a title or anything else. Each picture was refused outright,
+    /// so a scanned document could not be stripped at all.
+    #[test]
+    fn jbig2_pictures_lose_their_comments_and_keep_every_other_segment() {
+        for case in jb2_cases() {
+            let globals = case.globals.clone().map(|g| (None, g));
+            let bytes = pdf_with_jbig2(&name("JBIG2Decode"), &[case.picture.clone()], globals);
+            let result = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None);
+            let name_ = case.name;
+            match case.expect {
+                Jb2Expect::Refused => assert!(result.is_err(), "{name_}: Strip reported success"),
+                Jb2Expect::Untouched => {
+                    let out = result.unwrap_or_else(|e| panic!("{name_}: {e}"));
+                    assert_eq!(jbig2_streams(&out.data), (vec![case.picture], case.globals), "{name_}: the streams changed");
+                }
+                Jb2Expect::Stripped(picture, globals) => {
+                    let out = result.unwrap_or_else(|e| panic!("{name_}: {e}"));
+                    assert!(!has(&out.data, JB2_CANARY.as_bytes()) && !has(&out.data, &ucs2(JB2_CANARY)), "{name_}: a comment survived");
+                    assert!(out.metadata_removed >= 1, "{name_}: nothing was counted");
+                    assert_eq!(first_image_filter(&out.data).as_name().unwrap(), b"JBIG2Decode", "{name_}");
+                    assert_eq!(jbig2_streams(&out.data), (vec![picture], globals), "{name_}: the kept segments are not byte for byte");
+                }
+            }
+        }
+    }
+
+    /// Hex and Flate before JBIG2Decode are undone and the stripped segments
+    /// stored bare, as for JPEG; a picture with nothing to remove keeps its
+    /// filters and bytes.
+    #[test]
+    fn a_jbig2_picture_under_a_filter_chain_is_stripped_too() {
+        let hex = |b: &[u8]| [b.iter().map(|b| format!("{b:02X}")).collect::<String>().into_bytes(), b">".to_vec()].concat();
+        let chain = Object::Array(vec![name("ASCIIHexDecode"), name("JBIG2Decode")]);
+        let commented = [jb2_page(1), jb2_ascii_comment(2, 1), jb2_generic(3), jb2_ucs2_comment(4)].concat();
+        let out = rewrite(&pdf_with_jbig2(&chain, &[hex(&commented)], None), Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(jbig2_streams(&out.data).0, vec![[jb2_page(1), jb2_generic(3)].concat()]);
+        assert_eq!(first_image_filter(&out.data).as_name().unwrap(), b"JBIG2Decode");
+
+        let mut flate = lopdf::Stream::new(dictionary! {}, [commented.clone(), jb2_generic(5).repeat(20)].concat());
+        flate.compress().unwrap();
+        assert!(flate.dict.has(b"Filter"), "lopdf did not compress the fixture");
+        let chain = Object::Array(vec![name("FlateDecode"), name("JBIG2Decode")]);
+        let out = rewrite(&pdf_with_jbig2(&chain, &[flate.content], None), Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!has(&out.data, JB2_CANARY.as_bytes()), "the comment survived under Flate");
+        assert_eq!(jbig2_streams(&out.data).0, vec![[jb2_page(1), jb2_generic(3), jb2_generic(5).repeat(20)].concat()]);
+
+        let clean = hex(&[jb2_page(1), jb2_generic(2)].concat());
+        let chain = Object::Array(vec![name("ASCIIHexDecode"), name("JBIG2Decode")]);
+        let out = rewrite(&pdf_with_jbig2(&chain, &[clean.clone()], None), Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(jbig2_streams(&out.data).0, vec![clean], "a clean picture was rewritten");
+        assert_eq!(first_image_filter(&out.data), chain);
+    }
+
+    /// One globals stream may serve several pictures (ISO 32000-1 7.4.7). Its
+    /// comment goes once, every picture still names it, and a picture that
+    /// refers to the removed comment refuses the document.
+    #[test]
+    fn a_globals_stream_shared_by_two_pictures_is_stripped_once() {
+        let globals = [jb2_symbols(0), jb2_ascii_comment(1, 0)].concat();
+        let picture = [jb2_page(2), jb2_text(3, &[0])].concat();
+        let bytes = pdf_with_jbig2(&name("JBIG2Decode"), &[picture.clone(), picture.clone()], Some((None, globals.clone())));
+        let out = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!has(&out.data, JB2_CANARY.as_bytes()), "the globals comment survived");
+        assert_eq!(jbig2_streams(&out.data), (vec![picture.clone(), picture.clone()], Some(jb2_symbols(0))));
+
+        let hex: Vec<u8> = [globals.iter().map(|b| format!("{b:02x}")).collect::<String>().into_bytes(), b">".to_vec()].concat();
+        let bytes = pdf_with_jbig2(&name("JBIG2Decode"), &[picture.clone(), picture.clone()], Some((Some(name("ASCIIHexDecode")), hex)));
+        let out = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(jbig2_streams(&out.data).1, Some(jb2_symbols(0)), "hex-coded globals were not stripped");
+
+        let refers_to_comment = [jb2_page(2), jb2_text(3, &[1])].concat();
+        let bytes = pdf_with_jbig2(&name("JBIG2Decode"), &[picture, refers_to_comment], Some((None, globals)));
+        assert!(rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).is_err(), "the second picture lost a segment it refers to");
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
+        digits.chunks(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap()).collect()
+    }
+
+    /// The worked example in ISO 32000-1:2008 7.4.7, as the standard prints
+    /// it: a text region drawn from a symbol dictionary in a globals stream,
+    /// both stored in hex.
+    const ISO_PICTURE_HEX: &str = "000000013000010000001300000034000000420000000000\
+        00000040000000000002062000010000001e000000340000\
+        004200000000000000000200100000000231db51ce51ffac";
+    const ISO_GLOBALS_HEX: &str = "0000000000010000000032000003fffdff02fefefe000000\
+        01000000012ae225aea9a5a538b4d9999c5c8e56ef0f872\
+        7f2b53d4e37ef795cc5506dffac";
+
+    /// The standard's own example strips without change, and with a comment
+    /// added to it strips back to the example's segments.
+    #[test]
+    fn the_iso_32000_example_strips_and_keeps_its_segments() {
+        let chain = Object::Array(vec![name("ASCIIHexDecode"), name("JBIG2Decode")]);
+        let globals = || Some((Some(name("ASCIIHexDecode")), format!("{ISO_GLOBALS_HEX} >").into_bytes()));
+        let picture = format!("{ISO_PICTURE_HEX} >").into_bytes();
+        let out = rewrite(&pdf_with_jbig2(&chain, &[picture.clone()], globals()), Mode::Strip, 0.0, 0.0, 0, None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(jbig2_streams(&out.data), (vec![picture], Some(format!("{ISO_GLOBALS_HEX} >").into_bytes())));
+
+        let comment: String = jb2_ascii_comment(3, 1).iter().map(|b| format!("{b:02x}")).collect();
+        let commented = format!("{ISO_PICTURE_HEX}{comment} >").into_bytes();
+        let out = rewrite(&pdf_with_jbig2(&chain, &[commented], globals()), Mode::Strip, 0.0, 0.0, 0, None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(jbig2_streams(&out.data), (vec![unhex(ISO_PICTURE_HEX)], Some(format!("{ISO_GLOBALS_HEX} >").into_bytes())));
+        assert_eq!(first_image_filter(&out.data).as_name().unwrap(), b"JBIG2Decode");
     }
 
     /// A filter may be named through a reference. It still names DCTDecode.
