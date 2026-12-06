@@ -20,8 +20,6 @@ pub mod imageio;
 pub use metadata::{extract_icc, extract_orientation};
 pub use source::Source;
 
-use imgref::ImgVec;
-
 /// SSIMULACRA2 misindexes its internal weight table below this size and returns
 /// scores that are not meaningful. Perceptual targeting must be refused here.
 pub const MIN_PERCEPTUAL_DIM: usize = 113;
@@ -310,8 +308,18 @@ impl Image {
         self.height = h;
     }
 
-    fn as_img(&self) -> ImgVec<[u8; 3]> {
-        ImgVec::new(self.pixels.clone(), self.width, self.height)
+    /// A borrowed sRGB view of the pixels, as the metric reads them.
+    fn as_pixel_slice(&self) -> Result<fast_ssim2::PixelSlice<'_>, Error> {
+        fast_ssim2::PixelSlice::new(
+            self.pixels.as_flattened(),
+            self.width as u32,
+            self.height as u32,
+            self.width * 3,
+            fast_ssim2::PixelDescriptor::RGB8_SRGB,
+        )
+        // Display rather than Debug: the error's Debug form carries the
+        // source path of the build machine's crate registry.
+        .map_err(|e| Error::Metric(e.to_string()))
     }
 
     /// Flat RGB bytes, as the JPEG encoder wants them.
@@ -367,7 +375,7 @@ pub fn oriented<P: Copy + Default>(
 ///
 /// The metric is asymmetric. Always pass the reference first.
 pub fn score(reference: &Image, candidate: &Image) -> Result<f64, Error> {
-    fast_ssim2::compute_ssimulacra2(reference.as_img().as_ref(), candidate.as_img().as_ref())
+    fast_ssim2::compute_ssimulacra2(&reference.as_pixel_slice()?, &candidate.as_pixel_slice()?)
         .map_err(|e| Error::Metric(format!("{e:?}")))
 }
 
@@ -1675,6 +1683,55 @@ mod tests {
         img.apply_orientation(99);
         assert_eq!((img.width, img.height), (2, 3));
         assert_eq!(at(&img, 0, 0), 0);
+    }
+
+    /// A picture wider than it is tall, so that a width and height read the
+    /// wrong way round cannot describe the same pixels.
+    fn gradient(width: usize, height: usize) -> Image {
+        let pixels = (0..width * height)
+            .map(|i| {
+                let (x, y) = (i % width, i / width);
+                [(x * 255 / width) as u8, (y * 255 / height) as u8, ((x * y) % 256) as u8]
+            })
+            .collect();
+        Image { pixels, width, height }
+    }
+
+    /// The same picture with fixed noise of up to `amplitude` added to every
+    /// channel.
+    fn with_noise(image: &Image, amplitude: u8) -> Image {
+        let mut state = 7u32;
+        let pixels = image
+            .pixels
+            .iter()
+            .map(|p| {
+                p.map(|c| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    let n = ((state >> 16) % (2 * u32::from(amplitude) + 1)) as i32 - i32::from(amplitude);
+                    (i32::from(c) + n).clamp(0, 255) as u8
+                })
+            })
+            .collect();
+        Image { pixels, width: image.width, height: image.height }
+    }
+
+    /// An identical copy scores at the top of the scale, more noise scores
+    /// lower than less, and pictures of different sizes are an error rather
+    /// than a panic.
+    #[test]
+    fn the_score_ranks_damage_and_refuses_pictures_of_different_sizes() {
+        let reference = gradient(192, 128);
+        let identical = score(&reference, &gradient(192, 128)).unwrap();
+        assert!(identical > 99.9, "an identical copy scored {identical}");
+
+        let light = score(&reference, &with_noise(&reference, 3)).unwrap();
+        let heavy = score(&reference, &with_noise(&reference, 40)).unwrap();
+        assert!(light < identical, "light noise scored {light}, identical {identical}");
+        assert!(heavy < light - 10.0, "heavy noise scored {heavy}, light {light}");
+
+        let shorter = gradient(192, 127);
+        assert!(matches!(score(&reference, &shorter), Err(Error::Metric(_))));
+        assert!(matches!(score(&shorter, &reference), Err(Error::Metric(_))));
     }
 
     /// A real PNG large enough to score, with enough colours that reducing them

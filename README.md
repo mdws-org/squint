@@ -177,7 +177,7 @@ These hold across every release.
 
 | Component | Library | License |
 |---|---|---|
-| Perceptual metric | [fast-ssim2](https://github.com/imazen/fast-ssim2) | BSD-2-Clause |
+| Perceptual metric | [fast-ssim2](https://github.com/imazen/fast-ssim2) | BSD-2-Clause AND BSD-3-Clause AND MIT |
 | PNG quantization | [libimagequant](https://github.com/ImageOptim/libimagequant) | GPL-3.0-or-later |
 | PNG optimization | [oxipng](https://github.com/shssoichiro/oxipng) | MIT |
 | JPEG encoding | [mozjpeg](https://github.com/mozilla/mozjpeg) | BSD-3-Clause |
