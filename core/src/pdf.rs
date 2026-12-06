@@ -2708,7 +2708,7 @@ mod tests {
     #[test]
     fn a_jbig2_refusal_names_its_reason() {
         let open_region = jb2_open_generic(2, 0x26, 0x00, &JB2_AT, &[0x12, 0x34, 0xFF, 0xAC, 0, 0, 0, 1]);
-        let cases: [(&str, Vec<Vec<u8>>, Option<Vec<Vec<u8>>>, &str); 5] = [
+        let cases = [
             ("an unknown-length region", vec![jb2_page(1), open_region], None, "a JBIG2 picture inside this PDF holds a region of unknown length"),
             (
                 "a reserved segment type",
