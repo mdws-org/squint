@@ -96,7 +96,8 @@ fn icc_chunk(marker: u8, payload: &[u8]) -> Option<(u8, u8, &[u8])> {
 ///
 /// `None` unless the chunks are exactly 1 to N of the N each one declares and
 /// join into one profile: the `acsp` signature, a declared size equal to the
-/// bytes present, and a tag table that fits inside them. Anything else is not
+/// bytes present or short of them by at most three zero bytes of padding, and
+/// a tag table that fits inside the declared size. Anything else is not
 /// a profile, and an APP2 segment that only opens with the tag is a place to
 /// carry other data through a Strip.
 pub fn extract_icc(jpeg: &[u8]) -> Option<Vec<u8>> {
@@ -120,11 +121,14 @@ pub fn extract_icc(jpeg: &[u8]) -> Option<Vec<u8>> {
 /// Whether `data` is one whole ICC profile: the header checks the GIF reader
 /// makes, and a tag count whose table fits inside the declared size.
 fn is_icc_profile(data: &[u8]) -> bool {
-    if !crate::gif::is_one_icc_profile(data) || data.len() < 132 {
+    let Some(size) = crate::gif::icc_profile_size(data) else {
+        return false;
+    };
+    if size < 132 {
         return false;
     }
     let tags = u32::from_be_bytes([data[128], data[129], data[130], data[131]]) as usize;
-    tags.checked_mul(12).and_then(|t| t.checked_add(132)).is_some_and(|end| end <= data.len())
+    tags.checked_mul(12).and_then(|t| t.checked_add(132)).is_some_and(|end| end <= size)
 }
 
 /// Read the EXIF orientation tag from APP1. Returns 1 (normal) when absent.

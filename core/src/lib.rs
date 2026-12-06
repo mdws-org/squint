@@ -2126,6 +2126,31 @@ mod tests {
         assert!(extract_icc(&jpeg_with_segments(&[icc_app2(1, 1, &too_many_tags)])).is_none(), "a tag table past the end was read");
     }
 
+    /// Writers pad a profile to a four-byte boundary, so up to three zero
+    /// bytes past the declared size are still the one profile. A non-zero
+    /// byte there, or four bytes of anything, is data riding along with it.
+    #[test]
+    fn a_profile_padded_to_four_bytes_survives_and_nothing_more_does() {
+        for pad in 1..=3 {
+            let mut padded = tiny_icc_profile();
+            padded.extend(std::iter::repeat_n(0u8, pad));
+            let jpeg = jpeg_with_segments(&[icc_app2(1, 1, &padded)]);
+            assert_eq!(extract_icc(&jpeg), Some(padded), "{pad} bytes of padding were refused");
+            assert_eq!(metadata::strip_jpeg(&jpeg).expect("walks cleanly"), jpeg, "a padded profile was touched");
+        }
+
+        let mut four = tiny_icc_profile();
+        four.extend_from_slice(&[0, 0, 0, 0]);
+        let mut marked = tiny_icc_profile();
+        marked.extend_from_slice(&[0, b'G', 0]);
+        for extra in [four, marked] {
+            let jpeg = jpeg_with_segments(&[icc_app2(1, 1, &extra)]);
+            assert!(extract_icc(&jpeg).is_none(), "{} bytes past the size were read", extra.len() - 132);
+            let out = metadata::strip_jpeg(&jpeg).expect("walks cleanly");
+            assert!(!has(&out, b"ICC_PROFILE"), "a profile with data past its size survived");
+        }
+    }
+
     /// A progressive JPEG may carry its EXIF between scans. The orientation
     /// was read only before the first scan while Strip removed the segment
     /// wherever it sat, so a portrait came back on its side.
