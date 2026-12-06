@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>squint</title>
+  <defs>
+    <linearGradient id="tile-b" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93a9c2"/>
+      <stop offset="100%" stop-color="#5f7896"/>
+    </linearGradient>
+    <linearGradient id="lids-b" x1="0" y1="300" x2="0" y2="720" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#223247"/>
+      <stop offset="100%" stop-color="#0e1826"/>
+    </linearGradient>
+    <clipPath id="clip-b">
+      <rect x="100" y="100" width="824" height="824" rx="185.4"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#clip-b)">
+    <rect x="100" y="100" width="824" height="824" rx="185.4" fill="url(#tile-b)"/>
+    <path d="M 258,512 C 362,412 662,412 766,512 C 662,612 362,612 258,512 Z" fill="#f6faff"/>
+    <path d="M 236,502 C 350,300 674,300 788,502 C 690,420 334,420 236,502 Z" fill="url(#lids-b)"/>
+    <path d="M 788,522 C 674,716 350,716 236,522 C 334,606 690,606 788,522 Z" fill="url(#lids-b)"/>
+  </g>
+</svg>

@@ -8,8 +8,8 @@ options:
 # Shared by both editions, so a release bumps the version once.
 settings:
   base:
-    MARKETING_VERSION: "0.9.8"
-    CURRENT_PROJECT_VERSION: "25"
+    MARKETING_VERSION: "0.9.9"
+    CURRENT_PROJECT_VERSION: "26"
     SWIFT_VERSION: "5.0"
     SWIFT_OBJC_BRIDGING_HEADER: Sources/Squint-Bridging-Header.h
     HEADER_SEARCH_PATHS: $(SRCROOT)/../core/include
@@ -224,6 +224,24 @@ targets:
           export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
           cd "$SRCROOT/../core"
           cargo build --release --locked
+    scheme:
+      testTargets:
+        - SquintTests
+
+  # Hosted in Squint: the tests run inside the application, which links the
+  # engine and Sparkle, so the bundle links neither itself.
+  SquintTests:
+    type: bundle.unit-test
+    platform: macOS
+    dependencies:
+      - target: Squint
+    sources:
+      - path: Tests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.mdws.squint.tests
+        GENERATE_INFOPLIST_FILE: YES
+        OTHER_LDFLAGS: ""
 
   # The Mac App Store edition. Sandboxed, so it offers only the treatments that
   # replace a file in place; the copies written beside an original need the

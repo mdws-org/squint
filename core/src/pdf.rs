@@ -58,6 +58,13 @@ pub struct Rewritten {
     /// Files attached to the document. No mode reads or changes them, so the
     /// caller can say so rather than present the document as clean.
     pub attachments: usize,
+    /// JavaScript actions removed. Also counted in `metadata_removed`, so a
+    /// document whose only removable content is a script is not reported as
+    /// having nothing to remove.
+    pub scripts: usize,
+    /// Quality was asked for and at least one picture had more than
+    /// `max_quality_pixels()`, so it was encoded once at the fixed quality.
+    pub quality_fallback: bool,
 }
 
 /// Files attached to the document, as a reader finds them: every filespec
@@ -121,9 +128,26 @@ fn attachment_count(doc: &Document) -> usize {
 /// The marker is allowed to sit a little way in: some writers put a byte order
 /// mark or stray whitespace first, and a file that opens everywhere else should
 /// not be refused here on a technicality.
+///
+/// A file that opens as one of the pictures squint reads is that picture, even
+/// with the marker in its first kilobyte: a JPEG comment or a PNG text chunk
+/// can hold any text, and read as a PDF the picture is refused as one lopdf
+/// cannot parse.
 pub fn is_pdf(bytes: &[u8]) -> bool {
     let window = &bytes[..bytes.len().min(1024)];
-    window.windows(5).any(|w| w == b"%PDF-")
+    window.windows(5).any(|w| w == b"%PDF-") && !is_picture(bytes)
+}
+
+/// Whether these bytes open the way one of the formats squint reads as a
+/// picture does.
+fn is_picture(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || crate::gif::is_gif(bytes)
+        || crate::webp::is_webp(bytes)
+        || crate::heif::is_isobmff_image(bytes)
+        || crate::tiff::is_tiff(bytes)
+        || crate::svg::is_svg(bytes)
 }
 
 /// Filters whose contents this module will not attempt to re-encode.
@@ -446,7 +470,9 @@ pub fn rewrite(
     drop_usage_rights(&mut doc);
     let orphaned = drop_orphaned_signatures(&mut doc, &reached, &rights);
 
+    let scripts = remove_scripts(&mut doc);
     let metadata_removed = orphaned
+        + scripts
         + strip_document_metadata(&mut doc)
         + strip_image_metadata(&mut doc, mode == Mode::Strip)?;
 
@@ -468,6 +494,8 @@ pub fn rewrite(
             images_seen: 0,
             metadata_removed,
             attachments,
+            scripts,
+            quality_fallback: false,
         });
     }
 
@@ -478,6 +506,7 @@ pub fn rewrite(
     let candidates = image_candidates(&doc);
 
     let mut images_rewritten = 0usize;
+    let mut quality_fallback = false;
     let images_seen = candidates.len();
 
     for id in candidates {
@@ -510,11 +539,12 @@ pub fn rewrite(
             }
             _ => None,
         };
-        let Some((encoded, w, h)) =
+        let Some((encoded, w, h, fell_back)) =
             encode_one(&image, mode, target, fixed_quality, max_probes, capped)
         else {
             continue;
         };
+        quality_fallback |= fell_back;
 
         // Never grow: a picture already smaller than anything this can produce
         // keeps the bytes it arrived with.
@@ -547,7 +577,15 @@ pub fn rewrite(
     doc.save_modern(&mut out)
         .map_err(|e| Error::Encode(format!("this PDF could not be written: {e}")))?;
 
-    Ok(Rewritten { data: out, images_rewritten, images_seen, metadata_removed, attachments: attachment_count(&doc) })
+    Ok(Rewritten {
+        data: out,
+        images_rewritten,
+        images_seen,
+        metadata_removed,
+        attachments: attachment_count(&doc),
+        scripts,
+        quality_fallback,
+    })
 }
 
 /// Draw a picture smaller, through the same filter every other cap here uses.
@@ -559,7 +597,8 @@ fn downscaled(picture: &Image, edge: u32) -> Option<Image> {
     Some(Image::from_rgb8(&smaller.into_raw(), w, h))
 }
 
-/// Encode one picture the way the mode asks for, with the size it came out as.
+/// Encode one picture the way the mode asks for, with the size it came out as
+/// and whether a quality search was skipped for its size.
 fn encode_one(
     image: &Image,
     mode: Mode,
@@ -567,7 +606,7 @@ fn encode_one(
     fixed_quality: f32,
     max_probes: usize,
     cap: Option<u32>,
-) -> Option<(Vec<u8>, usize, usize)> {
+) -> Option<(Vec<u8>, usize, usize, bool)> {
     let scaled;
     let image = match cap {
         Some(edge) => {
@@ -576,8 +615,9 @@ fn encode_one(
         }
         None => image,
     };
+    let too_large = image.width.saturating_mul(image.height) > crate::max_quality_pixels();
     let encoded = match mode {
-        Mode::Quality if image.shorter_side() >= crate::MIN_PERCEPTUAL_DIM => {
+        Mode::Quality if image.shorter_side() >= crate::MIN_PERCEPTUAL_DIM && !too_large => {
             // No size to beat here: the caller compares against the stream it
             // is replacing, which is a different thing from this picture alone.
             search_as(OutputFormat::Jpeg, image, target, max_probes, None, None)
@@ -586,7 +626,7 @@ fn encode_one(
         }
         _ => encode_jpeg(image, fixed_quality, None).ok()?,
     };
-    Some((encoded, image.width, image.height))
+    Some((encoded, image.width, image.height, mode == Mode::Quality && too_large))
 }
 
 /// Remove what the document says about itself.
@@ -676,12 +716,172 @@ fn strip_document_metadata(doc: &mut Document) -> usize {
     removed
 }
 
+/// Whether a dictionary is a JavaScript action: one whose /S is /JavaScript,
+/// or any that carries a /JS script, which a rendition action can as well.
+fn is_script_action(dict: &lopdf::Dictionary) -> bool {
+    dict.has(b"JS") || dict.get(b"S").and_then(Object::as_name).map(|n| n == b"JavaScript").unwrap_or(false)
+}
+
+/// Whether a value is a JavaScript action, written inline or as a reference
+/// to one of `scripts`.
+fn is_script(value: &Object, scripts: &BTreeSet<ObjectId>) -> bool {
+    match value {
+        Object::Reference(id) => scripts.contains(id),
+        Object::Dictionary(d) => is_script_action(d),
+        _ => false,
+    }
+}
+
+/// Remove every JavaScript action from the document, and return how many.
+///
+/// A script is a payload of its own in a file being shared, and the scripts a
+/// document carries commonly write the author or the tool into it. They are
+/// reached four ways: the catalog's /Names /JavaScript tree, run when the
+/// document opens; /OpenAction; an /AA dictionary of trigger actions on the
+/// catalog, a page, an annotation or a field; and an /A or /Next action on a
+/// link or an outline item. Every entry whose value is a JavaScript action is
+/// removed wherever it sits, the /JavaScript tree goes whole, an /AA left
+/// with nothing in it goes, and the action objects, their script streams and
+/// the tree's nodes are deleted, because the save writes every object whether
+/// anything refers to it or not.
+fn remove_scripts(doc: &mut Document) -> usize {
+    let mut scripts: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut doomed: BTreeSet<ObjectId> = BTreeSet::new();
+    for (id, object) in &doc.objects {
+        let dict = match object {
+            Object::Dictionary(d) => d,
+            Object::Stream(s) => &s.dict,
+            _ => continue,
+        };
+        if is_script_action(dict) {
+            scripts.insert(*id);
+            if let Ok(Object::Reference(body)) = dict.get(b"JS") {
+                doomed.insert(*body);
+            }
+        }
+    }
+    doomed.extend(remove_javascript_tree(doc));
+
+    let mut inline = 0;
+    let mut emptied: BTreeSet<ObjectId> = BTreeSet::new();
+    for (id, object) in doc.objects.iter_mut() {
+        if scripts.contains(id) {
+            continue;
+        }
+        inline += scrub_scripts(object, &scripts);
+        if matches!(object, Object::Dictionary(d) if d.is_empty()) {
+            emptied.insert(*id);
+        }
+    }
+    // An /AA held as an object of its own and emptied above.
+    for object in doc.objects.values_mut() {
+        let dict = match object {
+            Object::Dictionary(d) => d,
+            Object::Stream(s) => &mut s.dict,
+            _ => continue,
+        };
+        if matches!(dict.get(b"AA"), Ok(Object::Reference(aa)) if emptied.contains(aa)) {
+            dict.remove(b"AA");
+        }
+    }
+    for id in scripts.iter().chain(&doomed) {
+        doc.objects.remove(id);
+    }
+    scripts.len() + inline
+}
+
+/// Take the /JavaScript tree off the catalog's /Names, returning the ids of
+/// its nodes. Every value in the tree is a script, so nothing in it is kept.
+fn remove_javascript_tree(doc: &mut Document) -> BTreeSet<ObjectId> {
+    let Ok(root) = doc.trailer.get(b"Root").and_then(Object::as_reference) else { return BTreeSet::new() };
+    let names = match doc.get_object(root).and_then(Object::as_dict).and_then(|c| c.get(b"Names")) {
+        Ok(Object::Reference(id)) => Some(*id),
+        _ => None,
+    };
+    let tree = match names {
+        Some(id) => doc.get_object_mut(id).and_then(Object::as_dict_mut).ok().and_then(|n| n.remove(b"JavaScript")),
+        None => doc
+            .get_object_mut(root)
+            .and_then(Object::as_dict_mut)
+            .and_then(|c| c.get_mut(b"Names"))
+            .and_then(Object::as_dict_mut)
+            .ok()
+            .and_then(|n| n.remove(b"JavaScript")),
+    };
+    let mut nodes = BTreeSet::new();
+    let mut stack: Vec<Object> = tree.into_iter().collect();
+    while let Some(node) = stack.pop() {
+        let dict = match node {
+            Object::Reference(id) => {
+                if !nodes.insert(id) {
+                    continue;
+                }
+                match doc.get_object(id).and_then(Object::as_dict) {
+                    Ok(d) => d.clone(),
+                    Err(_) => continue,
+                }
+            }
+            Object::Dictionary(d) => d,
+            _ => continue,
+        };
+        if let Ok(Object::Array(kids)) = dict.get(b"Kids") {
+            stack.extend(kids.iter().cloned());
+        }
+    }
+    nodes
+}
+
+/// Remove script actions from one object and everything written inside it,
+/// returning how many of them were written inline. One referred to by id is
+/// counted where it is deleted.
+fn scrub_scripts(object: &mut Object, scripts: &BTreeSet<ObjectId>) -> usize {
+    match object {
+        Object::Dictionary(d) => scrub_script_entries(d, scripts),
+        Object::Stream(s) => scrub_script_entries(&mut s.dict, scripts),
+        Object::Array(items) => {
+            let inline = items.iter().filter(|o| matches!(o, Object::Dictionary(d) if is_script_action(d))).count();
+            items.retain(|o| !is_script(o, scripts));
+            inline + items.iter_mut().map(|o| scrub_scripts(o, scripts)).sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+fn scrub_script_entries(dict: &mut lopdf::Dictionary, scripts: &BTreeSet<ObjectId>) -> usize {
+    let found: Vec<(Vec<u8>, bool)> = dict
+        .iter()
+        .filter(|(_, v)| is_script(v, scripts))
+        .map(|(k, v)| (k.clone(), matches!(v, Object::Dictionary(_))))
+        .collect();
+    let mut inline = 0;
+    for (key, written_inline) in found {
+        dict.remove(&key);
+        inline += usize::from(written_inline);
+    }
+    for (_, value) in dict.iter_mut() {
+        inline += scrub_scripts(value, scripts);
+    }
+    if matches!(dict.get(b"AA"), Ok(Object::Dictionary(aa)) if aa.is_empty()) {
+        dict.remove(b"AA");
+    }
+    if matches!(dict.get(b"Next"), Ok(Object::Array(next)) if next.is_empty()) {
+        dict.remove(b"Next");
+    }
+    inline
+}
+
 /// Who wrote each comment and when, and an application's private editing
 /// data. An annotation's /T names its author and /M and /CreationDate date it;
 /// its /Contents is the comment itself and stays. /PieceInfo, on a page or the
 /// catalog, is where Illustrator, Acrobat and others keep their own data, and
 /// /LastModified dates the page. A page may hold its annotations in an array
 /// of its own, through a reference to one, or as dictionaries in the array.
+///
+/// An annotation can also be reached without being in any /Annots: as a form
+/// field's widget, through the AcroForm's /Fields and each field's /Kids; as
+/// the comment another replies to, through /IRT; and as a comment's pop-up,
+/// through /Popup. Those are scrubbed too, and whatever is reached through
+/// /Fields or /Kids keeps its /T, which there is a field's name.
 fn strip_annotations_and_piece_info(doc: &mut Document) -> usize {
     let mut removed = 0;
     let mut annotations: BTreeSet<ObjectId> = BTreeSet::new();
@@ -708,12 +908,72 @@ fn strip_annotations_and_piece_info(doc: &mut Document) -> usize {
             removed += scrub_annotation_array(items, &mut annotations);
         }
     }
+    let fields = reached_annotations(doc, &mut annotations);
     for id in annotations {
         if let Ok(annot) = doc.get_dictionary_mut(id) {
-            removed += scrub_annotation(annot);
+            removed += if fields.contains(&id) { scrub_dates(annot) } else { scrub_annotation(annot) };
         }
     }
     removed
+}
+
+/// Add to `annotations` every annotation and field reached from it through
+/// /IRT and /Popup, and from the AcroForm's /Fields through /Kids. Returns
+/// the ones reached as fields.
+fn reached_annotations(doc: &Document, annotations: &mut BTreeSet<ObjectId>) -> BTreeSet<ObjectId> {
+    let reference = |o: &Object| o.as_reference().ok();
+    let resolved = |o: &Object| -> Option<lopdf::Dictionary> {
+        match o {
+            Object::Reference(id) => doc.get_object(*id).and_then(Object::as_dict).ok().cloned(),
+            Object::Dictionary(d) => Some(d.clone()),
+            _ => None,
+        }
+    };
+    let array = |o: &Object| -> Vec<Object> {
+        match o {
+            Object::Reference(id) => doc.get_object(*id).and_then(Object::as_array).cloned().unwrap_or_default(),
+            Object::Array(items) => items.clone(),
+            _ => Vec::new(),
+        }
+    };
+    let roots = doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"AcroForm").ok())
+        .and_then(resolved)
+        .and_then(|form| form.get(b"Fields").ok().map(array))
+        .unwrap_or_default();
+
+    let mut fields = BTreeSet::new();
+    let mut stack: Vec<(ObjectId, bool)> = annotations.iter().map(|id| (*id, false)).collect();
+    stack.extend(roots.iter().filter_map(reference).map(|id| (id, true)));
+    let mut seen: BTreeSet<(ObjectId, bool)> = BTreeSet::new();
+    while let Some((id, as_field)) = stack.pop() {
+        if !seen.insert((id, as_field)) {
+            continue;
+        }
+        annotations.insert(id);
+        if as_field {
+            fields.insert(id);
+        }
+        let Ok(dict) = doc.get_dictionary(id) else { continue };
+        for key in [&b"IRT"[..], b"Popup"] {
+            if let Some(next) = dict.get(key).ok().and_then(reference) {
+                stack.push((next, false));
+            }
+        }
+        if as_field {
+            if let Ok(kids) = dict.get(b"Kids") {
+                stack.extend(array(kids).iter().filter_map(reference).map(|kid| (kid, true)));
+            }
+        }
+    }
+    fields
+}
+
+/// Remove an annotation's or a field's dates and nothing else.
+fn scrub_dates(annot: &mut lopdf::Dictionary) -> usize {
+    [&b"M"[..], b"CreationDate"].iter().map(|key| usize::from(annot.remove(key).is_some())).sum()
 }
 
 /// Scrub the annotations held in an /Annots array itself, and collect the ones
@@ -738,10 +998,7 @@ fn scrub_annotation_array(items: &mut [Object], referred: &mut BTreeSet<ObjectId
 fn scrub_annotation(annot: &mut lopdf::Dictionary) -> usize {
     let is_field = annot.has(b"FT")
         || annot.get(b"Subtype").and_then(|s| s.as_name()).map(|n| n == b"Widget").unwrap_or(false);
-    let mut removed = 0;
-    for key in [&b"M"[..], b"CreationDate"] {
-        removed += usize::from(annot.remove(key).is_some());
-    }
+    let mut removed = scrub_dates(annot);
     if !is_field {
         removed += usize::from(annot.remove(b"T").is_some());
     }
@@ -775,24 +1032,44 @@ fn refresh_file_id(doc: &mut Document) {
 /// and camera serial included; ReportLab and qpdf wrap it in ASCII or Flate
 /// first. Outer filters are undone and the stripped JPEG is stored bare.
 ///
+/// JPEG 2000 pictures lose their XML, UUID and other non-picture boxes and
+/// their codestream comments the same way.
+///
 /// With `strict`, which Strip asks for, a picture whose filters cannot be
-/// undone or whose JPEG does not walk refuses the document, because what it
-/// carries cannot be shown to be gone. Returns the number of pictures that
-/// lost metadata.
+/// undone, whose JPEG or JPEG 2000 data does not walk, or which is stored in
+/// a form this cannot look inside (JBIG2, which carries comment segments, or
+/// a filter it does not know) refuses the document, because what it carries
+/// cannot be shown to be gone. Returns the number of pictures that lost
+/// metadata.
 fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error> {
     let unreadable = || Error::Decode("a picture inside this PDF could not be read, so its metadata cannot be shown to be removed".into());
+    let uninspectable = |filter: &[u8]| {
+        Error::Decode(format!(
+            "a picture inside this PDF is stored as {}, which squint cannot look inside, so its metadata cannot be shown to be removed",
+            String::from_utf8_lossy(filter)
+        ))
+    };
     let mut work = Vec::new();
     for (id, object) in &doc.objects {
         let Ok(stream) = object.as_stream() else { continue };
         let is_image = stream.dict.get(b"Subtype").and_then(|o| o.as_name()).map(|n| n == b"Image").unwrap_or(false);
-        if !is_image {
+        if !is_image || !stream.dict.has(b"Filter") {
+            // No filter: the stream is bare samples, with nowhere to hold metadata.
             continue;
         }
-        let Some(filters) = filter_names(doc, &stream.dict) else { continue };
-        if filters.last().map(Vec::as_slice) != Some(&b"DCTDecode"[..]) {
+        let Some(filters) = filter_names(doc, &stream.dict) else {
+            if strict {
+                return Err(unreadable());
+            }
             continue;
+        };
+        match filters.last().map(Vec::as_slice) {
+            None => {}
+            Some(b"DCTDecode" | b"JPXDecode") => work.push((*id, filters)),
+            Some(last) if decodes_to_samples(last) => {}
+            Some(last) if strict => return Err(uninspectable(last)),
+            Some(_) => {}
         }
-        work.push((*id, filters));
     }
 
     let mut stripped = 0;
@@ -815,22 +1092,31 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
                 Err(_) => continue,
             }
         };
-        let clean = match crate::strip_jpeg_file(&jpeg, 1) {
-            Ok(Some((clean, _))) => clean,
-            Ok(None) if strict => return Err(unreadable()),
-            Err(e) if strict => return Err(e),
-            _ => continue,
+        let last = &filters[filters.len() - 1];
+        let clean = if last == b"JPXDecode" {
+            match strip_jpx(&jpeg) {
+                Some(clean) => clean,
+                None if strict => return Err(unreadable()),
+                None => continue,
+            }
+        } else {
+            match crate::strip_jpeg_file(&jpeg, 1) {
+                Ok(Some((clean, _))) => clean,
+                Ok(None) if strict => return Err(unreadable()),
+                Err(e) if strict => return Err(e),
+                _ => continue,
+            }
         };
         if clean == jpeg {
             continue;
         }
-        let dct_params = match stream.dict.get(b"DecodeParms") {
+        let inner_params = match stream.dict.get(b"DecodeParms") {
             Ok(Object::Array(params)) => params.last().filter(|p| p.as_dict().is_ok()).cloned(),
             Ok(params @ Object::Dictionary(_)) if outer.is_empty() => Some(params.clone()),
             _ => None,
         };
-        stream.dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
-        match dct_params {
+        stream.dict.set("Filter", Object::Name(last.clone()));
+        match inner_params {
             Some(params) => stream.dict.set("DecodeParms", params),
             None => {
                 stream.dict.remove(b"DecodeParms");
@@ -845,6 +1131,190 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
 /// Decoded size allowed for one picture's outer filters, against a stream
 /// built to expand without limit.
 const MAX_DECODED: usize = 512 * 1024 * 1024;
+
+/// Filters whose output is image samples and nothing else, so a picture whose
+/// last filter is one of these has no container to hold metadata. The short
+/// names are the inline-image abbreviations, which some writers use on
+/// streams too.
+fn decodes_to_samples(filter: &[u8]) -> bool {
+    matches!(
+        filter,
+        b"FlateDecode" | b"Fl" | b"LZWDecode" | b"LZW" | b"RunLengthDecode" | b"RL"
+            | b"ASCIIHexDecode" | b"AHx" | b"ASCII85Decode" | b"A85" | b"CCITTFaxDecode" | b"CCF"
+    )
+}
+
+/// A JPEG 2000 picture with everything that is not picture data removed:
+/// `xml `, `uuid`, `uinf`, `jp2i`, label and association boxes, and the
+/// comments in the codestream's main header. Takes the JP2/JPX file form or a
+/// bare codestream, the two forms a PDF may store.
+///
+/// `None` when the data does not walk, holds a box this does not know, or
+/// keeps a comment in a tile-part header, which cannot be removed without
+/// rewriting the lengths the codestream records for its tile parts.
+fn strip_jpx(data: &[u8]) -> Option<Vec<u8>> {
+    const SIGNATURE: &[u8] = b"\x00\x00\x00\x0cjP  \r\n\x87\n";
+    if data.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
+        return strip_codestream(data);
+    }
+    if !data.starts_with(SIGNATURE) {
+        return None;
+    }
+    let mut codestreams = 0;
+    let out = filter_jp2_boxes(data, 0, &mut codestreams)?;
+    (codestreams > 0).then_some(out)
+}
+
+/// Boxes of a JP2 or JPX file kept whole: the signature and file type, reader
+/// requirements, and what a picture's header boxes hold (size, bit depth,
+/// colour, palette, channel mapping, resolution, layer compositing).
+const JP2_KEEP: [&[u8; 4]; 14] = [
+    b"jP  ", b"ftyp", b"rreq", b"ihdr", b"bpcc", b"colr", b"pclr", b"cmap", b"cdef", b"resc", b"resd", b"cgrp",
+    b"opct", b"creg",
+];
+/// Boxes that hold only other boxes, filtered the same way: the header boxes
+/// at the top of the file, and the resolution box inside a header. A box of
+/// either kind anywhere else is refused rather than walked into, which also
+/// bounds how deep the walk goes.
+const JP2_SUPER: [&[u8; 4]; 3] = [b"jp2h", b"jpch", b"jplh"];
+/// Boxes that describe rather than draw the picture, removed: XML, UUID
+/// boxes and the URL list that names them, intellectual property, free
+/// space, and JPX labels and associations.
+const JP2_DROP: [&[u8; 4]; 8] = [b"xml ", b"uuid", b"uinf", b"jp2i", b"free", b"asoc", b"lbl ", b"nlst"];
+
+/// Rebuild the boxes in `data`, keeping, filtering, stripping or dropping each
+/// by its type. `None` for a box of any other type, or a length that does not
+/// fit.
+fn filter_jp2_boxes(data: &[u8], depth: usize, codestreams: &mut usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        let (kind, body) = jp2_box(data, i)?;
+        let next = body.end;
+        let body = &data[body];
+        let is = |set: &[&[u8; 4]]| set.contains(&kind);
+        if is(&JP2_KEEP) {
+            push_jp2_box(&mut out, kind, body);
+        } else if (depth == 0 && is(&JP2_SUPER)) || (depth == 1 && kind == b"res ") {
+            push_jp2_box(&mut out, kind, &filter_jp2_boxes(body, depth + 1, codestreams)?);
+        } else if depth == 0 && kind == b"jp2c" {
+            push_jp2_box(&mut out, kind, &strip_codestream(body)?);
+            *codestreams += 1;
+        } else if !is(&JP2_DROP) {
+            return None;
+        }
+        i = next;
+    }
+    Some(out)
+}
+
+/// The type and body of the box starting at `i`. A length of 1 means a 64-bit
+/// length follows, and 0 means the box runs to the end of `data`.
+fn jp2_box(data: &[u8], i: usize) -> Option<(&[u8; 4], std::ops::Range<usize>)> {
+    let header = data.get(i..i.checked_add(8)?)?;
+    let kind: &[u8; 4] = header[4..8].try_into().ok()?;
+    let (size, header_len) = match u32::from_be_bytes([header[0], header[1], header[2], header[3]]) {
+        0 => (data.len() - i, 8),
+        1 => {
+            let wide: [u8; 8] = data.get(i + 8..i + 16)?.try_into().ok()?;
+            (usize::try_from(u64::from_be_bytes(wide)).ok()?, 16)
+        }
+        n => (n as usize, 8),
+    };
+    let end = i.checked_add(size)?;
+    if size < header_len || end > data.len() {
+        return None;
+    }
+    Some((kind, i + header_len..end))
+}
+
+fn push_jp2_box(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+    match u32::try_from(body.len() + 8) {
+        Ok(size) => out.extend_from_slice(&size.to_be_bytes()),
+        Err(_) => {
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(&(body.len() as u64 + 16).to_be_bytes());
+            out.extend_from_slice(body);
+            return;
+        }
+    }
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+}
+
+/// A JPEG 2000 codestream with the comment segments (`FF64`) of its main
+/// header removed. Each tile part records its own length from its `SOT`
+/// marker, and nothing records where the main header ends, so the tile parts
+/// are copied as they are. Anything after the end-of-codestream marker goes.
+///
+/// `None` when the walk loses the marker boundary, when a tile-part header
+/// carries a comment, or when no end-of-codestream marker closes it.
+fn strip_codestream(cs: &[u8]) -> Option<Vec<u8>> {
+    const COM: u8 = 0x64;
+    const SOT: u8 = 0x90;
+    const SOD: u8 = 0x93;
+    if !cs.starts_with(&[0xFF, 0x4F]) {
+        return None;
+    }
+    let segment_len = |at: usize, end: usize| -> Option<usize> {
+        let len = u16::from_be_bytes([*cs.get(at + 2)?, *cs.get(at + 3)?]) as usize;
+        (len >= 2 && at + 2 + len <= end).then_some(len)
+    };
+    let mut out = vec![0xFF, 0x4F];
+    let mut i = 2;
+    // Main header: marker segments up to the first tile part.
+    loop {
+        if *cs.get(i)? != 0xFF {
+            return None;
+        }
+        let marker = *cs.get(i + 1)?;
+        if marker == SOT {
+            break;
+        }
+        let len = segment_len(i, cs.len())?;
+        if marker != COM {
+            out.extend_from_slice(&cs[i..i + 2 + len]);
+        }
+        i += 2 + len;
+    }
+    // Tile parts, each `SOT` giving its length (Psot) from its own first byte;
+    // a length of zero means the last tile part, running to the end marker.
+    while cs.get(i..i + 2) == Some(&[0xFF, SOT][..]) {
+        if segment_len(i, cs.len())? != 10 {
+            return None;
+        }
+        let psot = u32::from_be_bytes([cs[i + 6], cs[i + 7], cs[i + 8], cs[i + 9]]) as usize;
+        let end = match psot {
+            0 => cs.windows(2).rposition(|w| w == [0xFF, 0xD9])?,
+            n => i.checked_add(n)?,
+        };
+        if end < i + 12 || end > cs.len() {
+            return None;
+        }
+        let mut j = i + 12;
+        loop {
+            if *cs.get(j)? != 0xFF || j + 2 > end {
+                return None;
+            }
+            let marker = cs[j + 1];
+            if marker == SOD {
+                break;
+            }
+            if marker == COM {
+                return None;
+            }
+            j += 2 + segment_len(j, end)?;
+        }
+        out.extend_from_slice(&cs[i..end]);
+        i = end;
+    }
+    if cs.get(i..i + 2) != Some(&[0xFF, 0xD9][..]) {
+        return None;
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    Some(out)
+}
 
 /// A stream's filters in decoding order, following references, or `None` when
 /// it has none or they are not names.
@@ -1077,6 +1547,107 @@ mod tests {
         assert!(!mentions(&strip_and_reload(&mut doc), b"Ben Meadows"), "an inline annotation kept its author");
     }
 
+    fn script(source: Object) -> lopdf::Dictionary {
+        dictionary! { "S" => name("JavaScript"), "JS" => source }
+    }
+
+    /// Whether any dictionary in a document still has `key`.
+    fn any_has(doc: &Document, key: &[u8]) -> bool {
+        fn holds(o: &Object, key: &[u8]) -> bool {
+            match o {
+                Object::Array(items) => items.iter().any(|i| holds(i, key)),
+                Object::Dictionary(d) => d.has(key) || d.iter().any(|(_, v)| holds(v, key)),
+                Object::Stream(s) => s.dict.has(key) || s.dict.iter().any(|(_, v)| holds(v, key)),
+                _ => false,
+            }
+        }
+        doc.objects.values().any(|o| holds(o, key)) || doc.trailer.iter().any(|(_, v)| holds(v, key))
+    }
+
+    /// A document carrying a script in each of the places a reader runs one
+    /// from: the /JavaScript name tree, /OpenAction, the catalog's and a
+    /// page's /AA, and a link's /A with another behind it in /Next. Five
+    /// scripts, two of them inline.
+    fn scripted() -> Document {
+        let mut doc = Document::with_version("1.5");
+        let body = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, b"/* closed by Ben Meadows */".to_vec())));
+        let on_close = doc.add_object(script(Object::Reference(body)));
+        let named = doc.add_object(script(Object::string_literal("this.info.author = 'Ben Meadows';")));
+        let tree = doc.add_object(dictionary! { "Names" => Object::Array(vec![Object::string_literal("init"), Object::Reference(named)]) });
+        let then = doc.add_object(script(Object::string_literal("app.beep(0);")));
+        let link = doc.add_object(dictionary! {
+            "Type" => name("Annot"), "Subtype" => name("Link"), "Rect" => rect(10, 10),
+            "A" => dictionary! { "S" => name("URI"), "URI" => Object::string_literal("https://example.com/"),
+                "Next" => Object::Array(vec![Object::Reference(then)]) },
+        });
+        one_page(
+            &mut doc,
+            dictionary! { "Annots" => Object::Array(vec![Object::Reference(link)]),
+                "AA" => dictionary! { "O" => script(Object::string_literal("console.println('page');")) } },
+            dictionary! { "MediaBox" => rect(612, 792) },
+        );
+        let root = doc.trailer.get(b"Root").and_then(Object::as_reference).unwrap();
+        let catalog = doc.get_dictionary_mut(root).unwrap();
+        catalog.set("Names", dictionary! { "JavaScript" => Object::Reference(tree) });
+        catalog.set("OpenAction", script(Object::string_literal("app.alert('opened');")));
+        catalog.set("AA", dictionary! { "WC" => Object::Reference(on_close) });
+        doc
+    }
+
+    #[test]
+    fn every_script_goes_and_the_count_says_how_many() {
+        let mut bytes = Vec::new();
+        scripted().save_to(&mut bytes).unwrap();
+        for mode in [Mode::Strip, Mode::Fast] {
+            let out = rewrite(&bytes, mode, 80.0, 75.0, 1, None).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(out.scripts, 5, "{mode:?} counted the wrong number of scripts");
+            let after = Document::load_mem(&out.data).unwrap();
+            for key in [&b"JS"[..], b"JavaScript", b"OpenAction", b"AA", b"Next"] {
+                assert!(!any_has(&after, key), "{mode:?} left a /{}", String::from_utf8_lossy(key));
+            }
+            assert!(!mentions(&after, b"Ben Meadows"), "{mode:?} left a script's text in the file");
+            assert!(!mentions(&after, b"JavaScript"), "{mode:?} left an action naming JavaScript");
+            assert!(mentions(&after, b"https://example.com/"), "{mode:?} removed the link the script followed");
+        }
+    }
+
+    /// A widget reached only through the form's /Fields and a field's /Kids,
+    /// and a comment reached only as the one another replies to, kept their
+    /// dates, and the comment its author: only /Annots was read.
+    #[test]
+    fn annotations_reached_through_fields_kids_and_replies_lose_authors_and_dates() {
+        const DATE: &str = "D:20260101120000Z";
+        let mut doc = Document::with_version("1.5");
+        let original = doc.add_object(dictionary! {
+            "Type" => name("Annot"), "Subtype" => name("Text"), "Rect" => rect(10, 10),
+            "T" => Object::string_literal("Ben Meadows"), "M" => Object::string_literal(DATE),
+            "CreationDate" => Object::string_literal(DATE), "Contents" => Object::string_literal("original"),
+        });
+        let reply = doc.add_object(dictionary! {
+            "Type" => name("Annot"), "Subtype" => name("Text"), "Rect" => rect(10, 10),
+            "IRT" => Object::Reference(original), "Contents" => Object::string_literal("reply"),
+        });
+        let field = doc.new_object_id();
+        let widget = doc.add_object(dictionary! {
+            "Type" => name("Annot"), "Subtype" => name("Widget"), "Rect" => rect(10, 10), "Parent" => Object::Reference(field),
+            "M" => Object::string_literal(DATE), "CreationDate" => Object::string_literal(DATE),
+        });
+        doc.objects.insert(field, Object::Dictionary(dictionary! {
+            "FT" => name("Tx"), "T" => Object::string_literal("customer_name"), "Kids" => Object::Array(vec![Object::Reference(widget)]),
+        }));
+        one_page(&mut doc, dictionary! { "Annots" => Object::Array(vec![Object::Reference(reply)]) }, dictionary! { "MediaBox" => rect(612, 792) });
+        let root = doc.trailer.get(b"Root").and_then(Object::as_reference).unwrap();
+        doc.get_dictionary_mut(root)
+            .unwrap()
+            .set("AcroForm", dictionary! { "Fields" => Object::Array(vec![Object::Reference(field)]) });
+
+        let after = strip_and_reload(&mut doc);
+        assert!(!mentions(&after, b"Ben Meadows"), "the replied-to comment kept its author");
+        assert!(!mentions(&after, DATE.as_bytes()), "a date survived");
+        assert!(mentions(&after, b"customer_name"), "the field lost its name");
+        assert!(mentions(&after, b"original"), "the comment itself went");
+    }
+
     /// A form field's widget is an annotation too, and there /T is the field's
     /// name, which the form is filled, scripted and submitted by. It stays.
     #[test]
@@ -1152,6 +1723,100 @@ mod tests {
             assert_eq!(first_image_content(&out.data), SCAN_ONLY, "{outer}: the EXIF survived");
             assert_eq!(first_image_filter(&out.data).as_name().unwrap(), b"DCTDecode");
         }
+    }
+
+    fn has(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn jp2_box_bytes(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(body);
+        b
+    }
+
+    /// A JPEG 2000 codestream: SOC, a stand-in SIZ, the main-header segments
+    /// given, one tile part whose header holds `tile_header`, then EOC.
+    fn codestream(main: &[u8], tile_header: &[u8]) -> Vec<u8> {
+        let mut cs = vec![0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x06, 0, 0, 0, 0];
+        cs.extend_from_slice(main);
+        let psot = (12 + tile_header.len() + 2 + 2) as u32;
+        cs.extend_from_slice(&[0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00]);
+        cs.extend_from_slice(&psot.to_be_bytes());
+        cs.extend_from_slice(&[0x00, 0x01]);
+        cs.extend_from_slice(tile_header);
+        cs.extend_from_slice(&[0xFF, 0x93, 0x12, 0x34, 0xFF, 0xD9]);
+        cs
+    }
+
+    /// A codestream comment segment carrying `text`.
+    fn jpx_comment(text: &[u8]) -> Vec<u8> {
+        let mut c = vec![0xFF, 0x64];
+        c.extend_from_slice(&((text.len() + 4) as u16).to_be_bytes());
+        c.extend_from_slice(&[0x00, 0x01]);
+        c.extend_from_slice(text);
+        c
+    }
+
+    /// A JP2 file: signature, file type, header, the extra boxes given, then
+    /// the codestream.
+    fn jp2_with(extra: &[Vec<u8>], cs: &[u8]) -> Vec<u8> {
+        let mut f = b"\x00\x00\x00\x0cjP  \r\n\x87\n".to_vec();
+        f.extend(jp2_box_bytes(b"ftyp", b"jp2 \x00\x00\x00\x00jp2 "));
+        f.extend(jp2_box_bytes(b"jp2h", &[jp2_box_bytes(b"ihdr", &[0; 14]), jp2_box_bytes(b"colr", &[1, 0, 0, 0, 0, 0, 16])].concat()));
+        for e in extra {
+            f.extend_from_slice(e);
+        }
+        f.extend(jp2_box_bytes(b"jp2c", cs));
+        f
+    }
+
+    /// A JPEG 2000 picture carries XMP in an `xml ` box, anything at all in a
+    /// `uuid` box, and text in codestream comments. Only DCTDecode pictures
+    /// were looked inside, so Strip reported a JPX picture's location gone.
+    #[test]
+    fn strip_removes_metadata_from_jpeg_2000_pictures() {
+        let cs = codestream(&jpx_comment(b"SQUINT-CANARY-GPS comment"), &[]);
+        let jp2 = jp2_with(
+            &[
+                jp2_box_bytes(b"xml ", b"<exif:GPSLatitude>SQUINT-CANARY-GPS</exif:GPSLatitude>"),
+                jp2_box_bytes(b"uuid", &[&[0xAB; 16][..], b"SQUINT-CANARY-GPS"].concat()),
+            ],
+            &cs,
+        );
+        let expected = jp2_with(&[], &codestream(&[], &[]));
+        for content in [jp2, cs.clone()] {
+            let out = rewrite(&pdf_with_image(name("JPXDecode"), content), Mode::Strip, 0.0, 0.0, 0, None)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(!has(&out.data, b"SQUINT-CANARY-GPS"), "a JPEG 2000 picture's metadata survived");
+            assert!(out.metadata_removed >= 1);
+            assert_eq!(first_image_filter(&out.data).as_name().unwrap(), b"JPXDecode");
+        }
+        let out = rewrite(&pdf_with_image(name("JPXDecode"), jp2_with(&[jp2_box_bytes(b"xml ", b"x")], &cs)), Mode::Strip, 0.0, 0.0, 0, None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(first_image_content(&out.data), expected, "the picture boxes must be kept byte for byte");
+    }
+
+    /// What cannot be shown clean is refused: a comment in a tile-part
+    /// header, a box of a type nothing here knows, and a JBIG2 picture, whose
+    /// comment segments are not looked for.
+    #[test]
+    fn strip_refuses_pictures_it_cannot_look_inside() {
+        let tile_comment = codestream(&[], &jpx_comment(b"SQUINT-CANARY-GPS"));
+        let unknown_box = jp2_with(&[jp2_box_bytes(b"zzzz", b"SQUINT-CANARY-GPS")], &codestream(&[], &[]));
+        for (filter, content) in [("JPXDecode", tile_comment), ("JPXDecode", unknown_box), ("JBIG2Decode", b"SQUINT-CANARY-GPS".to_vec())] {
+            let bytes = pdf_with_image(name(filter), content);
+            assert!(rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).is_err(), "{filter}: Strip reported success");
+        }
+    }
+
+    /// A picture stored as bare samples, under Flate or none at all, has no
+    /// container for metadata and strips as before.
+    #[test]
+    fn pictures_of_bare_samples_still_strip() {
+        let bytes = pdf_with_image(name("FlateDecode"), vec![0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        assert!(rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).is_ok());
     }
 
     /// A filter may be named through a reference. It still names DCTDecode.
@@ -1520,6 +2185,25 @@ mod tests {
         let mut late = vec![b'x'; 4096];
         late.extend_from_slice(b"%PDF-1.7");
         assert!(!is_pdf(&late));
+    }
+
+    /// A picture whose first kilobyte holds the marker, in a JPEG comment as
+    /// ExifTool writes one or a PNG text chunk, was read as a PDF, and Strip
+    /// refused it as a document lopdf could not parse.
+    #[test]
+    fn a_picture_carrying_the_marker_is_still_a_picture() {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xFE, 0x00, 0x1A];
+        jpeg.extend_from_slice(b"%PDF-1.7 scanned by Jane");
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x07, b'f', b'r', b'a', b'm', b'e']);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x05, 0x01, 0x01, 0x00, 0x11, 0x22, 0xFF, 0xD9]);
+        assert!(!is_pdf(&jpeg), "a JPEG with the marker in a comment was read as a PDF");
+        let out = crate::optimize(&jpeg, Mode::Strip, 0.0, 0.0, None, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!out.data.windows(5).any(|w| w == b"%PDF-"), "the comment survived");
+
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&[0; 17]);
+        png.extend_from_slice(b"\0\0\0\x10tEXt%PDF-1.4 notes");
+        assert!(!is_pdf(&png), "a PNG with the marker in a text chunk was read as a PDF");
     }
 
     #[test]

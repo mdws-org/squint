@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 /// Runs jobs with a concurrency limit chosen from what the machine can hold.
 ///
@@ -67,7 +68,13 @@ final class JobQueue: ObservableObject {
 
     func add(_ urls: [URL], preset: Preset, target: Double? = nil) {
         let requested = target ?? self.target
-        jobs.append(contentsOf: urls.map { Job(url: $0, preset: preset, target: requested) })
+        // A file already waiting or being worked on is not queued again. The
+        // same file dropped twice, or sent from Finder while it sits in the
+        // window's queue, would otherwise be read and replaced by two jobs at
+        // once. A file whose job has finished may be queued again.
+        var seen = Set(jobs.filter { $0.state == .waiting || $0.state == .working }.map { Self.key(for: $0.url) })
+        let fresh = urls.filter { seen.insert(Self.key(for: $0)).inserted }
+        jobs.append(contentsOf: fresh.map { Job(url: $0, preset: preset, target: requested) })
 
         // Claimed here, synchronously, rather than inside the task. `run` is
         // enqueued and not executed, so two calls landing before it starts would
@@ -76,6 +83,12 @@ final class JobQueue: ObservableObject {
         guard !isRunning else { return }
         isRunning = true
         Task { await run() }
+    }
+
+    /// One path for one file however its URL spells it: `..`, `.` and symbolic
+    /// links resolved.
+    private static func key(for url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
     func clear() {
@@ -122,12 +135,33 @@ final class JobQueue: ObservableObject {
         }
     }
 
+    /// What a file looked like when it was read: its length, when it was last
+    /// written, and which file on the volume it is.
+    private struct Stamp: Equatable {
+        let size: Int
+        let modified: Date
+        let file: Int
+
+        init(_ url: URL) throws {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            size = (attributes[.size] as? NSNumber)?.intValue ?? -1
+            modified = attributes[.modificationDate] as? Date ?? .distantPast
+            file = (attributes[.systemFileNumber] as? NSNumber)?.intValue ?? -1
+        }
+    }
+
     /// Read, optimize, and replace. The work happens off the main actor; only the
     /// state update comes back to it.
+    ///
+    /// The file is stamped before it is read and checked again before it is
+    /// replaced. A quality search can take a minute, and an edit saved in that
+    /// time would otherwise be overwritten by a result made from the bytes
+    /// the file held before it.
     private static func process(_ job: Job, preset: Preset, target: Double) async {
         let url = await job.url
         let outcome: Job.State = await Task.detached(priority: .userInitiated) {
             do {
+                let readAt = try Stamp(url)
                 let input = try Data(contentsOf: url)
                 // Judged from the bytes, not the name: a JPEG that arrived
                 // as `.heic` is a JPEG and may be replaced in place as one,
@@ -143,13 +177,17 @@ final class JobQueue: ObservableObject {
                 if isIsobmff && preset.writesInPlace && preset.mode != .strip {
                     return .failed(besideOnly)
                 }
-                let result = try Engine.optimize(
-                    input,
-                    mode: preset.mode,
-                    format: preset.format,
-                    target: target,
-                    maxDimension: preset.maxDimension
-                )
+                // Strip is told the file's type so a camera raw can be checked
+                // to still open once stripped.
+                let result = preset.mode == .strip
+                    ? try Engine.strip(input, typeHint: UTType(filenameExtension: url.pathExtension)?.identifier)
+                    : try Engine.optimize(
+                        input,
+                        mode: preset.mode,
+                        format: preset.format,
+                        target: target,
+                        maxDimension: preset.maxDimension
+                    )
                 let destination = preset.destination(for: url, outputExtension: result.outputExtension)
                 // Compared without regard to case, because the volume very
                 // likely does not regard it either: `Photo.AVIF` converted to
@@ -169,7 +207,12 @@ final class JobQueue: ObservableObject {
                     )
                 }
                 if landsOnSource {
-                    try Writer.replaceInPlace(url, with: result.data)
+                    let replaced = try Writer.replaceInPlace(url, with: result.data) {
+                        try Stamp(url) == readAt
+                    }
+                    guard replaced else {
+                        return .failed("the file changed while Squint was working on it, so nothing was written")
+                    }
                 } else {
                     // A derived copy: the original is not touched, and a copy
                     // from an earlier run of the same preset is replaced.
@@ -182,7 +225,9 @@ final class JobQueue: ObservableObject {
                     hdr: result.hdr,
                     quantized: result.quantized,
                     outputExtension: result.outputExtension,
-                    attachments: result.attachments
+                    attachments: result.attachments,
+                    scripts: result.scripts,
+                    qualityFallback: result.qualityFallback
                 )
             } catch let failure as Engine.Failure {
                 // "Already optimal" answers a question about the original.

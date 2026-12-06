@@ -27,6 +27,7 @@
 #define SQUINT_ERR_SIGNED         15
 #define SQUINT_ERR_ATTACHMENTS    16
 #define SQUINT_ERR_PREVIEW        17
+#define SQUINT_ERR_RAW            18
 
 #define SQUINT_MODE_FAST    0
 #define SQUINT_MODE_QUALITY 1
@@ -65,6 +66,12 @@ typedef struct {
     // through as they arrived; the app says so rather than calling the
     // document clean. Zero for every other format and on failure.
     int attachments;
+    // JavaScript actions removed from a PDF, which the app reports. Zero for
+    // every other format and on failure.
+    int scripts;
+    // Non-zero when quality mode was asked for and the picture has more pixels
+    // than a search may take on, so it was encoded once at the fixed quality.
+    int quality_fallback;
 } SquintResult;
 
 // The input format is detected from the bytes. HEIC is decoded for fast and
@@ -83,6 +90,12 @@ SquintResult squint_optimize(const uint8_t *input, size_t input_len, int mode,
 SquintResult squint_optimize_as(const uint8_t *input, size_t input_len, int format,
                                 int mode, double target, float fixed_quality,
                                 int png_min_quality, int max_dimension);
+
+// Strip, naming the file's type identifier as macOS gives it for the file's
+// extension (such as "com.nikon.raw-image"), or NULL. A camera raw that macOS
+// opened before stripping and cannot open after is refused with SQUINT_ERR_RAW,
+// as is a camera raw other than a DNG that it does not open as a raw at all.
+SquintResult squint_strip_typed(const uint8_t *input, size_t input_len, const char *type_hint);
 
 void squint_result_free(SquintResult result);
 
