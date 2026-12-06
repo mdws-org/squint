@@ -37,7 +37,7 @@ compress,jpeg,png,heic,pdf,exif,metadata,gps,privacy,reduce,file size,strip,hdr,
 ## URLs
 
 - Support: https://github.com/mdws-org/squint/issues
-- Marketing: https://thebenmeadows.com/blog/squint/
+- Marketing: https://squint.thebenmeadows.com/
 - Privacy policy: https://github.com/mdws-org/squint/blob/main/PRIVACY.md
 
 ## Categories, price, rating
