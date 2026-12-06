@@ -229,7 +229,7 @@ h3 { font-size: var(--body); }
 
 .closing { justify-items: center; text-align: center; }
 
-.colophon { margin-block-start: var(--section-gap); padding-block: 1.5rem 2.5rem; border-block-start: 1px solid var(--rule); color: var(--ink-soft); font-size: var(--small); text-align: center; }
+.colophon { margin-block-start: var(--section-gap); padding-block: 1.5rem 2.5rem; border-block-start: 1px solid var(--rule); color: var(--ink); font-size: var(--small); text-align: center; }
 .colophon a { color: inherit; }
 
 /* The details page: one text column, headings start-aligned. */
