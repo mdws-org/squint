@@ -1192,7 +1192,7 @@ fn filter_jp2_boxes(data: &[u8], depth: usize, codestreams: &mut usize) -> Optio
         let (kind, body) = jp2_box(data, i)?;
         let next = body.end;
         let body = &data[body];
-        let is = |set: &[&[u8; 4]]| set.iter().any(|k| *k == kind);
+        let is = |set: &[&[u8; 4]]| set.contains(&kind);
         if is(&JP2_KEEP) {
             push_jp2_box(&mut out, kind, body);
         } else if (depth == 0 && is(&JP2_SUPER)) || (depth == 1 && kind == b"res ") {
