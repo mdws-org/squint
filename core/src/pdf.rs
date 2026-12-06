@@ -3034,8 +3034,17 @@ mod tests {
         });
         let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("globals under a predictor: {e}"));
         let stored = stream_in(&out.data, globals_id.unwrap());
-        assert_eq!(stored.content, [jb2_symbols(0), jb2_symbols(2)].concat(), "globals under a predictor");
-        assert!(!stored.dict.has(b"Filter"));
+        let clean = [jb2_symbols(0), jb2_symbols(2)].concat();
+        assert!(!stored.dict.has(b"DecodeParms"), "globals under a predictor kept parameters for bytes they no longer hold");
+        let held = match stored.dict.get(b"Filter") {
+            Ok(filter) => {
+                assert_eq!(filter.as_name().unwrap(), b"FlateDecode", "globals under a predictor");
+                assert!(stored.content.len() < clean.len(), "globals under a predictor: stored under Flate no smaller than bare");
+                inflate(&stored.content)
+            }
+            Err(_) => stored.content.clone(),
+        };
+        assert_eq!(held, clean, "globals under a predictor");
     }
 
     /// Every /JBIG2Globals a picture's parameters name is written out with
