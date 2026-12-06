@@ -247,7 +247,7 @@ fn plain_text_cells(grid: &[u8]) -> Option<usize> {
 /// Whether `data` is one ICC profile and nothing else: at least the 128-byte
 /// header, the `acsp` signature where the header carries it, and a declared
 /// size equal to the bytes present.
-fn is_one_icc_profile(data: &[u8]) -> bool {
+pub(crate) fn is_one_icc_profile(data: &[u8]) -> bool {
     data.len() >= 128
         && &data[36..40] == b"acsp"
         && u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize == data.len()

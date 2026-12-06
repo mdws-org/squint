@@ -5,10 +5,13 @@
 //! timestamps by construction, which is the behaviour we want. Two things must
 //! survive it: the colour profile, and the orientation.
 
-/// Segments of a JPEG file, as `(marker_byte, payload)`.
+/// Segments of a JPEG file, as `(marker_byte, payload)`, up to the end of image.
 ///
 /// A JPEG is `FFD8` followed by segments of `FF <marker> <len:2> <payload>`.
-/// Scan data follows `FFDA` and is not a segment, so parsing stops there.
+/// Scan data follows `FFDA` and is not a segment, so it is skipped the way
+/// `strip_jpeg` skips it. A progressive file has several scans and may carry
+/// APPn segments before any of them, so the orientation and the profile are
+/// looked for everywhere `strip_jpeg` looks.
 fn segments(jpeg: &[u8]) -> Vec<(u8, &[u8])> {
     let mut out = Vec::new();
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
@@ -24,8 +27,17 @@ fn segments(jpeg: &[u8]) -> Vec<(u8, &[u8])> {
             i += 2; // standalone, no length
             continue;
         }
-        if marker == 0xDA || marker == 0xD9 {
-            break; // start of scan, or end of image
+        if marker == 0xD9 {
+            break; // end of image
+        }
+        if marker == 0xDA {
+            match scan_end(jpeg, i) {
+                Some(next) => {
+                    i = next;
+                    continue;
+                }
+                None => break,
+            }
         }
         let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
         if len < 2 || i + 2 + len > jpeg.len() {
@@ -37,30 +49,82 @@ fn segments(jpeg: &[u8]) -> Vec<(u8, &[u8])> {
     out
 }
 
+/// Where the scan whose `FFDA` header starts at `i` ends: the index of the
+/// marker after its entropy-coded data. `None` when the header runs past the
+/// end of the file or no marker follows the data.
+///
+/// Inside entropy-coded data a literal FF is stored as FF00, restart markers
+/// FFD0 through FFD7 and the arithmetic coder's TEM, FF01, may appear, and any
+/// marker may be preceded by FF fill bytes. Everything else is a marker that
+/// ends the scan.
+fn scan_end(jpeg: &[u8], i: usize) -> Option<usize> {
+    if i + 4 > jpeg.len() {
+        return None;
+    }
+    let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
+    if len < 2 || i + 2 + len > jpeg.len() {
+        return None;
+    }
+    let mut j = i + 2 + len;
+    while j + 1 < jpeg.len() {
+        let next = jpeg[j + 1];
+        let in_scan = matches!(next, 0x00 | 0x01 | 0xFF | 0xD0..=0xD7);
+        if jpeg[j] == 0xFF && !in_scan {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+const ICC_TAG: &[u8] = b"ICC_PROFILE\0";
+
+/// One APP2 chunk of an ICC profile, as `(sequence, count, data)`, or `None`
+/// for a segment that is not one.
+fn icc_chunk(marker: u8, payload: &[u8]) -> Option<(u8, u8, &[u8])> {
+    if marker != 0xE2 || payload.len() < ICC_TAG.len() + 2 || !payload.starts_with(ICC_TAG) {
+        return None;
+    }
+    Some((payload[ICC_TAG.len()], payload[ICC_TAG.len() + 1], &payload[ICC_TAG.len() + 2..]))
+}
+
 /// Reassemble an ICC profile from its APP2 chunks.
 ///
 /// ICC profiles larger than a segment are split across numbered APP2 markers,
 /// each carrying the tag `ICC_PROFILE\0` then a 1-based sequence number and a
 /// total count. Chunks must be concatenated in sequence order, not file order.
+///
+/// `None` unless the chunks are exactly 1 to N of the N each one declares and
+/// join into one profile: the `acsp` signature, a declared size equal to the
+/// bytes present, and a tag table that fits inside them. Anything else is not
+/// a profile, and an APP2 segment that only opens with the tag is a place to
+/// carry other data through a Strip.
 pub fn extract_icc(jpeg: &[u8]) -> Option<Vec<u8>> {
-    const TAG: &[u8] = b"ICC_PROFILE\0";
-    let mut chunks: Vec<(u8, &[u8])> = Vec::new();
-    for (marker, payload) in segments(jpeg) {
-        if marker != 0xE2 || payload.len() < TAG.len() + 2 || !payload.starts_with(TAG) {
-            continue;
-        }
-        let seq = payload[TAG.len()];
-        chunks.push((seq, &payload[TAG.len() + 2..]));
-    }
-    if chunks.is_empty() {
+    let mut chunks: Vec<(u8, u8, &[u8])> =
+        segments(jpeg).into_iter().filter_map(|(marker, payload)| icc_chunk(marker, payload)).collect();
+    let count = chunks.first()?.1;
+    if count == 0 || chunks.len() != count as usize || chunks.iter().any(|c| c.1 != count) {
         return None;
     }
-    chunks.sort_by_key(|(seq, _)| *seq);
+    chunks.sort_by_key(|(seq, _, _)| *seq);
+    if chunks.iter().zip(1u8..).any(|(c, expected)| c.0 != expected) {
+        return None;
+    }
     let mut icc = Vec::new();
-    for (_, data) in chunks {
+    for (_, _, data) in chunks {
         icc.extend_from_slice(data);
     }
-    Some(icc)
+    is_icc_profile(&icc).then_some(icc)
+}
+
+/// Whether `data` is one whole ICC profile: the header checks the GIF reader
+/// makes, and a tag count whose table fits inside the declared size.
+fn is_icc_profile(data: &[u8]) -> bool {
+    if !crate::gif::is_one_icc_profile(data) || data.len() < 132 {
+        return false;
+    }
+    let tags = u32::from_be_bytes([data[128], data[129], data[130], data[131]]) as usize;
+    tags.checked_mul(12).and_then(|t| t.checked_add(132)).is_some_and(|end| end <= data.len())
 }
 
 /// Read the EXIF orientation tag from APP1. Returns 1 (normal) when absent.
@@ -193,6 +257,9 @@ pub fn strip_jpeg(jpeg: &[u8]) -> Option<Vec<u8>> {
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
         return None;
     }
+    // The profile's chunks are kept only when together they are one profile;
+    // otherwise every one of them goes.
+    let profile_is_whole = extract_icc(jpeg).is_some();
     let mut out = Vec::with_capacity(jpeg.len());
     out.extend_from_slice(&jpeg[0..2]); // SOI
 
@@ -217,31 +284,9 @@ pub fn strip_jpeg(jpeg: &[u8]) -> Option<Vec<u8>> {
             // rather than the end of file: Apple writes the Multi Picture Format
             // secondary image and its XMP past EOI.
             //
-            // Inside entropy-coded data a literal FF is stored as FF00, restart
-            // markers FFD0 through FFD7 and the arithmetic coder's TEM, FF01, may
-            // appear, and any marker may be preceded by FF fill bytes. Everything
-            // else is a marker that ends the scan.
-            if i + 4 > jpeg.len() {
-                return None;
-            }
-            let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
-            if len < 2 || i + 2 + len > jpeg.len() {
-                return None;
-            }
-            let mut j = i + 2 + len;
-            while j + 1 < jpeg.len() {
-                let next = jpeg[j + 1];
-                let in_scan = matches!(next, 0x00 | 0x01 | 0xFF | 0xD0..=0xD7);
-                if jpeg[j] == 0xFF && !in_scan {
-                    break;
-                }
-                j += 1;
-            }
-            if j + 1 >= jpeg.len() {
-                // No marker after the scan. The pixels cannot be shown to have
-                // survived, so the original is left as it is.
-                return None;
-            }
+            // No marker after the scan means the pixels cannot be shown to have
+            // survived, so the original is left as it is.
+            let j = scan_end(jpeg, i)?;
             out.extend_from_slice(&jpeg[i..j]);
             i = j;
             continue;
@@ -264,7 +309,7 @@ pub fn strip_jpeg(jpeg: &[u8]) -> Option<Vec<u8>> {
         // The profile lives in APP2 and is read from APP2, so it is kept only
         // there. Without the marker test, any segment at all that opened with
         // the tag would survive a strip.
-        let is_profile = marker == 0xE2 && payload.starts_with(b"ICC_PROFILE\0");
+        let is_profile = profile_is_whole && icc_chunk(marker, payload).is_some();
         // Adobe's APP14 says whether a four-component scan is CMYK or YCCK and
         // whether it is inverted: a version and flags, nothing identifying.
         // Without it a CMYK JPEG decodes as a colour negative. The segment is

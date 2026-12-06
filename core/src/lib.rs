@@ -2063,6 +2063,97 @@ mod tests {
         assert!(!out.windows(11).any(|w| w == b"ICC_PROFILE"));
     }
 
+    fn has(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// The smallest whole ICC profile: a 132-byte header and empty tag table,
+    /// its declared size equal to its length and `acsp` where it belongs.
+    fn tiny_icc_profile() -> Vec<u8> {
+        let mut p = vec![0u8; 132];
+        p[0..4].copy_from_slice(&132u32.to_be_bytes());
+        p[36..40].copy_from_slice(b"acsp");
+        p
+    }
+
+    /// An APP2 ICC chunk: tag, sequence number, count, data.
+    fn icc_app2(seq: u8, count: u8, data: &[u8]) -> Vec<u8> {
+        segment(0xE2, &[&b"ICC_PROFILE\0"[..], &[seq, count], data].concat())
+    }
+
+    /// A single-scan JPEG with the given segments before its scan.
+    fn jpeg_with_segments(segs: &[Vec<u8>]) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8];
+        for s in segs {
+            jpeg.extend_from_slice(s);
+        }
+        jpeg.extend(segment(0xC0, b"frame"));
+        jpeg.extend(segment(0xDA, b"\x01\x01\x00"));
+        jpeg.extend_from_slice(&[0x11, 0x22, 0xFF, 0xD9]);
+        jpeg
+    }
+
+    /// An APP2 segment that only opens with the profile tag carried whatever
+    /// followed through a Strip.
+    #[test]
+    fn an_app2_that_is_not_a_profile_does_not_survive_a_strip() {
+        let jpeg = jpeg_with_segments(&[icc_app2(1, 1, b"SQUINT-CANARY-GPS 33.4484N 112.0740W")]);
+        let out = metadata::strip_jpeg(&jpeg).expect("walks cleanly");
+        assert!(!has(&out, b"SQUINT-CANARY-GPS"), "data behind a fake profile tag survived");
+        assert!(extract_icc(&jpeg).is_none(), "a fake profile was read as one");
+    }
+
+    /// A whole profile survives byte for byte, and one extra chunk past the
+    /// count it declares takes the whole run with it.
+    #[test]
+    fn a_profile_survives_only_as_a_whole() {
+        let profile = tiny_icc_profile();
+        let (first, second) = profile.split_at(60);
+        let whole = jpeg_with_segments(&[icc_app2(2, 2, second), icc_app2(1, 2, first)]);
+        assert_eq!(extract_icc(&whole), Some(profile.clone()), "the control must read");
+        assert_eq!(metadata::strip_jpeg(&whole).expect("walks cleanly"), whole, "a real profile was touched");
+
+        let smuggled = jpeg_with_segments(&[icc_app2(1, 2, first), icc_app2(2, 2, second), icc_app2(3, 2, b"SQUINT-CANARY-GPS")]);
+        let out = metadata::strip_jpeg(&smuggled).expect("walks cleanly");
+        assert!(!has(&out, b"SQUINT-CANARY-GPS"), "a chunk past the count survived");
+        assert!(!has(&out, b"ICC_PROFILE"), "a broken run must go whole");
+
+        let mut lying = profile.clone();
+        lying[0..4].copy_from_slice(&100u32.to_be_bytes());
+        assert!(extract_icc(&jpeg_with_segments(&[icc_app2(1, 1, &lying)])).is_none(), "a size that lies was read");
+        let mut too_many_tags = profile;
+        too_many_tags[128..132].copy_from_slice(&1u32.to_be_bytes());
+        assert!(extract_icc(&jpeg_with_segments(&[icc_app2(1, 1, &too_many_tags)])).is_none(), "a tag table past the end was read");
+    }
+
+    /// A progressive JPEG may carry its EXIF between scans. The orientation
+    /// was read only before the first scan while Strip removed the segment
+    /// wherever it sat, so a portrait came back on its side.
+    #[test]
+    fn an_orientation_between_scans_survives_a_strip() {
+        // The EXIF segment `jpeg_with_orientation` builds, with a location after it.
+        let source = jpeg_with_orientation(3, 6, true);
+        let app1_len = u16::from_be_bytes([source[4], source[5]]) as usize;
+        let mut payload = source[6..4 + app1_len].to_vec();
+        payload.extend_from_slice(b"SQUINT-CANARY-GPS 33.4484N 112.0740W");
+
+        let profile = tiny_icc_profile();
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend(segment(0xC2, b"frame"));
+        jpeg.extend(segment(0xDA, b"\x01\x01\x00"));
+        jpeg.extend_from_slice(&[0x11, 0xFF, 0x00, 0x22]);
+        jpeg.extend(segment(0xE1, &payload));
+        jpeg.extend(icc_app2(1, 1, &profile));
+        jpeg.extend(segment(0xDA, b"\x01\x01\x00"));
+        jpeg.extend_from_slice(&[0x33, 0xFF, 0xD9]);
+
+        assert_eq!(extract_orientation(&jpeg), 6, "the orientation between scans was not read");
+        assert_eq!(extract_icc(&jpeg), Some(profile), "the profile between scans was not read");
+        let out = optimize(&jpeg, Mode::Strip, 0.0, 0.0, None, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!has(&out.data, b"SQUINT-CANARY-GPS"), "the location survived");
+        assert_eq!(extract_orientation(&out.data), 6, "the orientation was lost");
+    }
+
     /// Adobe's APP14 segment says how a four-component scan is to be read: CMYK
     /// or YCCK, and whether the channels are inverted. It holds a version and
     /// flags and nothing about the photographer. Dropping it with the other APPn
