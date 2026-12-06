@@ -5,10 +5,10 @@
   Permissions-Policy: camera=(), microphone=(), geolocation=()
 
 /media/*
-  Cache-Control: public, max-age=2592000
+  Cache-Control: public, max-age=86400
 
 /site.css
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=300
 
 /compare.js
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=300
