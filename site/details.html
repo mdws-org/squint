@@ -23,7 +23,32 @@
 <main>
 <section class="hero">
   <h1>The details</h1>
-  <p class="lede">How the quality target works, when Squint refuses a file, how to check its claims, and what it does with your data.</p>
+  <p class="lede">How the two editions differ, how the quality target works, when Squint refuses a file, how to check its claims, and what it does with your data.</p>
+</section>
+<section class="editions" id="editions">
+  <h2>Two editions, both free</h2>
+  <div class="scroller" tabindex="0" role="region" aria-label="The two editions compared">
+    <table class="figures">
+      <thead><tr><th scope="col"></th><th scope="col">Download or Homebrew</th><th scope="col">Mac App Store</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Menu entries</th><td>All six</td><td>Shrink, Shrink to a Quality Target, Remove Location Data</td></tr>
+        <tr><th scope="row">PNG</th><td>Color reduction, then lossless</td><td>Lossless only</td></tr>
+        <tr><th scope="row">Updates</th><td>Updates itself; asks once whether to check on a schedule</td><td>Through the App Store</td></tr>
+        <tr><th scope="row">Network</th><td>The update check and nothing else</td><td>No connections</td></tr>
+        <tr><th scope="row">App Sandbox</th><td>No</td><td>Yes</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The App Sandbox lets an app replace the file it was handed but not write a new one beside it, so the email and social copies and the AVIF conversion are only in the download.</p>
+</section>
+<section class="examples" id="examples">
+  <h2>On real files</h2>
+  <ul class="rows">
+    <li>Shrink took a 12-megapixel iPhone JPEG from 1.5 MB to 0.7 MB with its HDR kept.</li>
+    <li>Shrink took a 14 MB thirty-page scanned PDF to 3.0 MB with its text still selectable.</li>
+    <li>Shrink for Email made a 129 KB copy of a 4032 x 3024 photo, so about thirty fit in one email.</li>
+    <li>Shrink for Social made a 331 KB copy of a 5712 x 4284 photo. A Nostr client recompresses nothing, so the file you post is the file everyone downloads.</li>
+  </ul>
 </section>
 <section class="quality" id="quality">
   <h2>A quality setting for each image</h2>

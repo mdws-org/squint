@@ -44,14 +44,13 @@
   <p class="intro">Select files in Finder, right-click, and choose Services. The Squint window offers the same six: pick one and drop files on it. The Mac App Store edition has three of them.</p>
   <figure class="shot"><img src="media/finder-menu.webp" width="1376" height="672" loading="lazy" alt="Finder with a JPEG selected and the Services submenu open, showing the six Squint entries."><figcaption>Finder, with a photo selected and the Services menu open.</figcaption></figure>
   <dl class="entry-list media">
-    <div><dt>Shrink</dt><dd>Encodes once at a fixed quality and replaces the file. A 12-megapixel iPhone JPEG went from 1.5 MB to 0.7 MB with its HDR kept. A 14 MB thirty-page scanned PDF came out at 3.0 MB with its text still selectable. <span class="takes">Takes JPEG, PNG and PDF.</span></dd></div>
-    <div><dt>Shrink to a Quality Target</dt><dd>Searches for the smallest file that still meets a perceptual score, and replaces the original. The target starts at 80. <span class="takes">Takes JPEG, PNG and PDF.</span></dd></div>
-    <div><dt>Shrink for Email</dt><dd>Writes <code>name-email.jpg</code> beside the original, 2048 pixels on the long edge. A 4032 x 3024 photo came out at 129 KB, so about thirty fit in one email. <span class="takes">Takes JPEG, PNG, HEIC, AVIF, WebP and SVG.</span></dd></div>
-    <div><dt>Shrink for Social</dt><dd>Writes <code>name-social.jpg</code> beside the original at 1440 pixels. A Nostr client recompresses nothing, so the file you post is the file everyone downloads. <span class="takes">Takes JPEG, PNG, HEIC, AVIF, WebP and SVG.</span></dd></div>
-    <div><dt>Convert to AVIF</dt><dd>Writes <code>name.avif</code> beside the original at the picture's own size. If the AVIF would be larger than the original, it is not written. <span class="takes">Takes JPEG, PNG, HEIC and WebP.</span></dd></div>
-    <div><dt>Remove Location Data</dt><dd>Takes out the GPS position, the camera and the date without re-encoding, and replaces the file. The pixels are not touched. <span class="takes">Takes JPEG, PNG, HEIC, AVIF, WebP, TIFF, GIF and PDF.</span></dd></div>
+    <div><dt>Shrink</dt><dd>Encodes once at a fixed quality and replaces the file. <span class="takes">Takes JPEG, PNG and PDF.</span></dd></div>
+    <div><dt>Shrink to a Quality Target</dt><dd>Searches for the smallest file that still meets a perceptual score, and replaces the original. <span class="takes">Takes JPEG, PNG and PDF.</span></dd></div>
+    <div><dt>Shrink for Email</dt><dd>Writes <code>name-email.jpg</code> beside the original, 2048 pixels on the long edge. <span class="takes">Takes JPEG, PNG, HEIC, AVIF, WebP and SVG.</span></dd></div>
+    <div><dt>Shrink for Social</dt><dd>Writes <code>name-social.jpg</code> beside the original, 1440 pixels on the long edge. <span class="takes">Takes JPEG, PNG, HEIC, AVIF, WebP and SVG.</span></dd></div>
+    <div><dt>Convert to AVIF</dt><dd>Writes <code>name.avif</code> beside the original, and only if it comes out smaller. <span class="takes">Takes JPEG, PNG, HEIC and WebP.</span></dd></div>
+    <div><dt>Remove Location Data</dt><dd>Takes out the GPS position, the camera and the date, and replaces the file without touching the pixels. <span class="takes">Takes JPEG, PNG, HEIC, AVIF, WebP, TIFF, GIF and PDF.</span></dd></div>
   </dl>
-  <p class="formats">A HEIC straight from an iPhone can be copied for email or social, converted to AVIF, or have its location removed. It cannot be shrunk in place: Squint writes JPEG, and a JPEG must not overwrite a <code>.heic</code>.</p>
   <figure class="shot media"><img src="media/window-full.webp" width="1800" height="1180" loading="lazy" alt="The Squint window listing ten files after five of the six entries ran: photos 22 to 72 percent smaller, a PDF 96 percent smaller, two AVIF conversions with their scores, an email copy, and one file with its location and camera data removed."><figcaption>The Squint window after five of the six entries ran on ten files.</figcaption></figure>
 </section>
 <section class="kept" id="kept">
@@ -94,27 +93,11 @@
   </div>
   <p>Squint's file is the bigger one. macOS only reads an HDR gain map next to a picture its own encoder wrote, and that encoder needs about 30% more bytes than mozjpeg for the same score. Before version 0.9, with the gain map dropped, Squint wrote 401,879 bytes for this photo: ImageOptim's size, plus 914 bytes of color profile.</p>
 </section>
-<section class="editions" id="editions">
-  <h2>Two editions, both free</h2>
-  <div class="scroller media" tabindex="0" role="region" aria-label="The two editions compared">
-    <table class="figures">
-      <thead><tr><th scope="col"></th><th scope="col">Download or Homebrew</th><th scope="col">Mac App Store</th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Menu entries</th><td>All six</td><td>Shrink, Shrink to a Quality Target, Remove Location Data</td></tr>
-        <tr><th scope="row">PNG</th><td>Color reduction, then lossless</td><td>Lossless only</td></tr>
-        <tr><th scope="row">Updates</th><td>Updates itself; asks once whether to check on a schedule</td><td>Through the App Store</td></tr>
-        <tr><th scope="row">Network</th><td>The update check and nothing else</td><td>No connections</td></tr>
-        <tr><th scope="row">App Sandbox</th><td>No</td><td>Yes</td></tr>
-      </tbody>
-    </table>
-  </div>
-  <p>The App Sandbox lets an app replace the file it was handed but not write a new one beside it, so the email and social copies and the AVIF conversion are only in the download.</p>
-</section>
 <section class="closing" id="get">
   <h2>Get Squint</h2>
   <div class="actions"><a class="button" href="https://github.com/mdws-org/squint/releases/latest">Download for Mac</a><a class="store" href="https://apps.apple.com/us/app/squint-image-optimizer/id6823994534?mt=12">or get it on the Mac App Store</a></div>
   <p class="fine">Free and open source. Apple silicon, macOS 14 or later. Signed and notarized.<br>With Homebrew: <code>brew install mdws-org/tap/squint</code></p>
-  <p>When it refuses a file, how to check its claims yourself, questions, privacy and security are on the <a href="details.html">details page</a>.</p>
+  <p>How the two editions differ, results on real files, when it refuses a file, how to check its claims, and privacy are on the <a href="details.html">details page</a>.</p>
 </section>
 </main>
 <footer class="colophon"><p>GPL-3.0-or-later. &copy; 2026 <a href="https://thebenmeadows.com/">Benjamin Meadows</a>.</p></footer>
