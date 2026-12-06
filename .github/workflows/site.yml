@@ -1,0 +1,31 @@
+name: site
+
+on:
+  push:
+    branches: [main]
+    paths: ["site/**"]
+  workflow_dispatch:
+
+# The job reads nothing from the repository: Cloudflare Pages builds from its own
+# clone of main. It only asks Pages to start that build.
+permissions: {}
+
+concurrency:
+  group: site-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: ask Pages to deploy main
+    runs-on: ubuntu-latest
+    steps:
+      # PAGES_DEPLOY_HOOK is a Pages deploy hook for the squint-thebenmeadows
+      # project, bound to main. The URL is the credential, so it reaches curl
+      # through a config on stdin and never appears in a command line.
+      - name: call the deploy hook
+        env:
+          PAGES_DEPLOY_HOOK: ${{ secrets.PAGES_DEPLOY_HOOK }}
+        run: |
+          test -n "$PAGES_DEPLOY_HOOK" || { echo "PAGES_DEPLOY_HOOK is not set"; exit 1; }
+          printf 'url = "%s"\n' "$PAGES_DEPLOY_HOOK" \
+            | curl --fail --silent --show-error --request POST --output /dev/null --config -

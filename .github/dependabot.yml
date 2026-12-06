@@ -14,6 +14,16 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
 
+  # The fuzz crate is its own workspace, so the /core entry leaves
+  # core/fuzz/Cargo.lock alone.
+  - package-ecosystem: "cargo"
+    directory: "/core/fuzz"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

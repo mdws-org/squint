@@ -115,6 +115,14 @@ update to cross from an ad-hoc signature to a Developer ID one; Sparkle allows
 that when the EdDSA key is unchanged, and it did. `--prerelease` is now for a
 release that has a specific reason to be held, not the default.
 
+## The site
+
+`site/` is served at https://squint.thebenmeadows.com/ by a Cloudflare Pages project that deploys `main` with `site` as its output directory and no build step. The two pages are edited by hand, and they state facts a release can change: the menu entries and the formats each one accepts, the pixel sizes of the email and social copies, what the two editions differ in, and the measurement against ImageOptim.
+
+After publishing, read `site/index.html` and `site/details.html` against the README and correct what the release changed. `site/media/window-full.webp` is a capture of the window with its tabs and row text; retake it when either changes, on files that are free to publish.
+
+Check the result on the live site, not in the repository: fetch the changed file from squint.thebenmeadows.com and compare it with `site/`. The zone in front of Pages caches the stylesheet and script for 5 minutes and media for a day, per `site/_headers`, so a replaced image can take a day to appear.
+
 ## One-time signing setup on the build machine
 
 The Developer ID Application certificate and its private key live in `~/Library/Keychains/mdws-signing.keychain-db` on svk, not in the login keychain. The private key was generated there and is escrowed in 1Password as `squint Developer ID private key` in the Fleet vault; the certificate is issued by Apple against the CSR from that key and can be reissued from the portal if lost, but the key cannot.
