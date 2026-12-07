@@ -4363,7 +4363,7 @@ mod tests {
             let mut photo = bilevel(name("DCTDecode"));
             photo.set("ColorSpace", name("DeviceRGB"));
             photo.set("BitsPerComponent", 8);
-            vec![(form, deflated(b"0 0 1 1 re f")), (photo, jpeg_with_exif())]
+            vec![(form, zlib_stored(b"0 0 1 1 re f")), (photo, jpeg_with_exif())]
         });
         let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("a form that carries /DP and names no globals: {e}"));
         assert_eq!(stream_in(&out.data, ids[1]).content, SCAN_ONLY, "the picture beside the form kept its EXIF");
