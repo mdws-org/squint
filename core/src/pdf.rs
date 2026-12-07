@@ -74,6 +74,13 @@ pub struct Rewritten {
 /// One file is counted once, whether two filespecs name the same stream or
 /// one filespec gives it as both /F and /UF.
 fn attachment_count(doc: &Document) -> usize {
+    attached_streams(doc).0
+}
+
+/// The number of files attached to the document (`attachment_count`), and
+/// every stream an /EF the trailer reaches names. A filespec nothing reaches
+/// leaves with Strip's prune, so the streams it names are not attachments.
+fn attached_streams(doc: &Document) -> (usize, BTreeSet<ObjectId>) {
     let resolve = |o: &Object| -> Option<ObjectId> {
         match o {
             Object::Reference(id) => Some(*id),
@@ -120,7 +127,7 @@ fn attachment_count(doc: &Document) -> usize {
         }
         stack.extend(dict.iter().map(|(_, v)| v));
     }
-    files
+    (files, counted)
 }
 
 /// Whether these bytes are a PDF.
@@ -288,6 +295,30 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
         }
         _ => None,
     }
+}
+
+/// Streams whose last filter has another filter before it.
+fn under_other_filters(doc: &Document) -> BTreeSet<ObjectId> {
+    doc.objects
+        .iter()
+        .filter(|(_, o)| o.as_stream().is_ok_and(|s| filter_names(doc, &s.dict).is_some_and(|f| f.len() > 1)))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Inline-image abbreviations (ISO 32000-1 Table 93) that pdf.js reads on
+/// any image ahead of the full name: those of the entries a re-encoding
+/// sets or removes, and of /Decode and /ImageMask.
+const ABBREVIATIONS: [&[u8]; 8] = [b"BPC", b"CS", b"D", b"DP", b"F", b"H", b"IM", b"W"];
+
+/// Whether a picture re-encoded as an RGB or grey JPEG is drawn as it was:
+/// its colour space is one `colour_components` reads, and it has no
+/// /Decode, /ImageMask, /Mask or /SMaskInData, nor an abbreviation a viewer
+/// would read in place of an entry the re-encoding sets.
+fn plainly_drawn(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    let space = dict.get(b"ColorSpace").ok().and_then(|s| colour_components(doc, s));
+    let unplain: [&[u8]; 4] = [b"Decode", b"ImageMask", b"Mask", b"SMaskInData"];
+    space.is_some() && !unplain.iter().chain(&ABBREVIATIONS).any(|key| dict.has(key))
 }
 
 /// Whether a stream's /Subtype, followed through a reference, is /Image.
@@ -484,6 +515,8 @@ pub fn rewrite(
     drop_usage_rights(&mut doc);
     let orphaned = drop_orphaned_signatures(&mut doc, &reached, &rights);
 
+    // Taken before the strip below, which may store such a picture bare.
+    let wrapped = under_other_filters(&doc);
     let scripts = remove_scripts(&mut doc);
     let metadata_removed = orphaned
         + scripts
@@ -529,6 +562,13 @@ pub fn rewrite(
         let Ok(stream) = object.as_stream() else { continue };
         let filter = outermost_filter(stream);
         if filter.as_deref().map(is_untouchable_filter).unwrap_or(false) {
+            continue;
+        }
+        // A viewer reads /DP ahead of the /DecodeParms the re-encoding
+        // removes, so it would still describe bytes that are gone. A JPEG
+        // found under another filter is re-encoded only when the RGB or
+        // grey JPEG it becomes is drawn the same way (`plainly_drawn`).
+        if stream.dict.has(b"DP") || (wrapped.contains(&id) && !plainly_drawn(&doc, &stream.dict)) {
             continue;
         }
         let original_len = stream.content.len();
@@ -1408,8 +1448,9 @@ fn refresh_file_id(doc: &mut Document) {
 /// what it carries cannot be shown to be gone; so does a globals stream whose
 /// comments cannot be removed. Without `strict` such a picture is left as it
 /// is, and a globals stream is rewritten only when every JBIG2 stream naming
-/// it was looked inside and stays whole without what the globals lose, and
-/// nothing else in the file refers to it. Returns the number of pictures and
+/// it was looked inside and stays whole without what the globals lose,
+/// nothing else in the file refers to it, and it carries no /DP. Attached
+/// files are never looked inside. Returns the number of pictures and
 /// globals streams that lost metadata.
 ///
 /// Each stream is decoded once to decide what happens to it, keeping only
@@ -1432,6 +1473,7 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
         }
     }
     let mut kept_whole = referenced_elsewhere(doc, &survey.named);
+    kept_whole.extend(&survey.abbreviated);
     for (id, named) in &survey.jbig2 {
         if !looked_inside.contains(id) {
             kept_whole.extend(named);
@@ -1576,49 +1618,95 @@ fn external_data() -> Error {
     )
 }
 
+fn abbreviated_parameters() -> Error {
+    Error::Decode(
+        "a stream inside this PDF gives its decode parameters as /DP, which viewers read in place of /DecodeParms or not at all, so its metadata cannot be shown to be removed".into(),
+    )
+}
+
 /// What a walk over every stream finds before anything is decided: the
-/// pictures to look inside, every /JBIG2Globals stream named anywhere, and
-/// each stream that may decode JBIG2 with the globals streams it names: one
-/// of its filters is JBIG2Decode, its filters do not read, or its data is an
-/// external file, which is never looked inside.
+/// pictures to look inside, every /JBIG2Globals stream named anywhere, each
+/// stream that may decode JBIG2 with the globals streams it names (one of
+/// its filters is JBIG2Decode, its filters do not read, or it is never
+/// looked inside), and every stream that carries /DP.
 ///
 /// A picture is a stream whose /Subtype is /Image and which has a filter
 /// (with none it is bare samples, with nowhere to hold metadata), or any
-/// stream with a picture format among its filters or filters that do not
-/// read, whatever its dictionary calls it. A stream named as /JBIG2Globals
-/// is planned as globals only, so no stream is in two plans and none that
-/// is kept whole for its globals use is rewritten as a picture.
+/// stream that names a picture format among its filters, whatever its
+/// dictionary calls it. A stream named as /JBIG2Globals is planned as
+/// globals only, so no stream is in two plans and none that is kept whole
+/// for its globals use is rewritten as a picture.
+///
+/// Three kinds of stream are never looked inside. An attached file
+/// (`attached_streams`) is the user's own and is reported apart. A stream
+/// whose data is an external file is not in the PDF, and refuses `strict`.
+/// A stream that carries /DP, the inline-image abbreviation of /DecodeParms
+/// that pdf.js reads ahead of it on every stream, is decoded one way by one
+/// viewer and another way by the next; it refuses `strict` when it would
+/// be looked inside or names or is a globals stream.
 #[derive(Default)]
 struct Survey {
     pictures: Vec<Picture>,
     named: BTreeSet<ObjectId>,
     jbig2: Vec<(ObjectId, Vec<ObjectId>)>,
+    abbreviated: BTreeSet<ObjectId>,
 }
 
 fn survey_streams(doc: &Document, strict: bool) -> Result<Survey, Error> {
+    let (_, attached) = attached_streams(doc);
     let mut survey = Survey::default();
     for (&id, object) in &doc.objects {
         let Ok(stream) = object.as_stream() else { continue };
-        let (named, readable) = globals_named(doc, &stream.dict);
-        if !readable {
-            refuse_if(strict, unreadable_picture)?;
-        }
-        let external = stream.dict.has(b"F");
-        if external {
-            refuse_if(strict, external_data)?;
-        }
-        let filters = if stream.dict.has(b"Filter") { filter_names(doc, &stream.dict) } else { Some(Vec::new()) };
-        if !named.is_empty() && (external || filters.as_ref().is_none_or(|f| f.iter().any(|n| n == b"JBIG2Decode"))) {
-            survey.jbig2.push((id, named.clone()));
-        }
-        survey.named.extend(named);
-        let formatted = filters.as_ref().is_none_or(|f| f.iter().any(|n| is_picture_format(n)));
-        if !external && (formatted || (is_image(doc, &stream.dict) && stream.dict.has(b"Filter"))) {
-            survey.pictures.extend(to_look_inside(doc, id, &stream.dict, filters, strict)?);
-        }
+        survey.add(doc, id, &stream.dict, attached.contains(&id), strict)?;
+    }
+    if !survey.named.is_disjoint(&survey.abbreviated) {
+        refuse_if(strict, abbreviated_parameters)?;
     }
     survey.pictures.retain(|p| !survey.named.contains(&p.id));
     Ok(survey)
+}
+
+impl Survey {
+    /// Take in the stream `id` with dictionary `dict`.
+    fn add(&mut self, doc: &Document, id: ObjectId, dict: &lopdf::Dictionary, attached: bool, strict: bool) -> Result<(), Error> {
+        let (named, readable) = globals_named(doc, dict);
+        if !readable {
+            refuse_if(strict, unreadable_picture)?;
+        }
+        let external = dict.has(b"F");
+        if external {
+            refuse_if(strict, external_data)?;
+        }
+        let abbreviated = dict.has(b"DP");
+        if abbreviated {
+            self.abbreviated.insert(id);
+        }
+        let filters = filter_names(doc, dict);
+        let picture = names_picture_format(doc, dict) || (is_image(doc, dict) && filters.as_ref().is_none_or(|f| !f.is_empty()));
+        let left = external || attached || abbreviated;
+        if abbreviated && !attached && (picture || !named.is_empty()) {
+            refuse_if(strict, abbreviated_parameters)?;
+        }
+        if !named.is_empty() && (left || filters.as_ref().is_none_or(|f| f.iter().any(|n| n == b"JBIG2Decode"))) {
+            self.jbig2.push((id, named.clone()));
+        }
+        self.named.extend(named);
+        if picture && !left {
+            self.pictures.extend(to_look_inside(doc, id, dict, filters, strict)?);
+        }
+        Ok(())
+    }
+}
+
+/// Whether a filter a stream names, read whether or not the others are
+/// names, is a picture format.
+fn names_picture_format(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    let format = |o: &Object| matches!(doc.dereference(o), Ok((_, Object::Name(n))) if is_picture_format(n));
+    match dict.get(b"Filter").and_then(|f| doc.dereference(f)) {
+        Ok((_, Object::Array(items))) => items.iter().any(format),
+        Ok((_, other)) => format(other),
+        Err(_) => false,
+    }
 }
 
 /// Filters whose output is a picture format that can carry metadata. The
@@ -1691,9 +1779,14 @@ fn picture(doc: &Document, id: ObjectId, dict: &lopdf::Dictionary, filters: Vec<
 /// 7.3.8.2): a dictionary when a single filter is named on its own, an array
 /// when the filters are an array, with null or a missing entry where a filter
 /// has none. A reference is kept as a reference. `None` when the form does
-/// not match the filters, which viewers read in different ways, or an entry
-/// is neither a dictionary nor null.
+/// not match the filters, which viewers read in different ways, an entry is
+/// neither a dictionary nor null, or there are more filters than lopdf
+/// undoes on one stream (`Stream::MAX_FILTERS`), since squint undoes each
+/// of them itself.
 fn filter_params(doc: &Document, dict: &lopdf::Dictionary, count: usize) -> Option<Vec<Option<Object>>> {
+    if count > lopdf::Stream::MAX_FILTERS {
+        return None;
+    }
     let single = matches!(dict.get(b"Filter").and_then(|f| doc.dereference(f)), Ok((_, Object::Name(_))));
     let Ok(given) = dict.get(b"DecodeParms") else { return Some(vec![None; count]) };
     let entries: Vec<&Object> = match doc.dereference(given).ok()?.1 {
@@ -1817,12 +1910,15 @@ fn reaches_end(filter: &[u8], params: &Object, input: &[u8]) -> bool {
 /// Whether `stored` is a zlib stream (RFC 1950) that ends with the checksum
 /// of `inflated`: a header naming deflate, a window zlib allows and no
 /// preset dictionary, and the Adler-32 of `inflated` as its last four
-/// bytes, or its last four before trailing white space.
+/// bytes, or as four bytes followed only by white space. The checksum's own
+/// bytes may be white space, so each length of trailing white space is
+/// tried.
 fn zlib_intact(stored: &[u8], inflated: &[u8]) -> bool {
     let &[method, flags, ..] = stored else { return false };
     let header = method & 0x0F == 8 && method >> 4 <= 7 && flags & 0x20 == 0 && u16::from_be_bytes([method, flags]) % 31 == 0;
     let sum = adler32(inflated).to_be_bytes();
-    header && (stored.ends_with(&sum) || stored.trim_ascii_end().ends_with(&sum))
+    let trailing = stored.iter().rev().take_while(|b| b.is_ascii_whitespace()).count();
+    header && (0..=trailing).any(|n| stored[..stored.len() - n].ends_with(&sum))
 }
 
 fn adler32(data: &[u8]) -> u32 {
@@ -1901,13 +1997,14 @@ const MAX_DECODED: usize = 512 * 1024 * 1024;
 /// Every /JBIG2Globals stream a stream's decode parameters name, at any
 /// position (ISO 32000-1 7.4.7, Table 12), and whether every such entry
 /// names a stream. The parameters looked in are /DecodeParms, the
-/// /FDecodeParms an external file is decoded with, and the misspelt
-/// /DecodeParams some writers use. A stream named where no filter reads it
-/// is still written out with the file.
+/// /FDecodeParms an external file is decoded with, the misspelt
+/// /DecodeParams some writers use, and the /DP abbreviation pdf.js reads. A
+/// stream named where no filter reads it is still written out with the
+/// file.
 fn globals_named(doc: &Document, dict: &lopdf::Dictionary) -> (Vec<ObjectId>, bool) {
     let mut named = Vec::new();
     let mut readable = true;
-    for key in [&b"DecodeParms"[..], b"FDecodeParms", b"DecodeParams"] {
+    for key in [&b"DecodeParms"[..], b"FDecodeParms", b"DecodeParams", b"DP"] {
         let entries: Vec<&Object> = match dict.get(key).and_then(|p| doc.dereference(p)) {
             Ok((_, Object::Array(list))) => list.iter().collect(),
             Ok((_, other)) => vec![other],
@@ -2360,8 +2457,8 @@ fn strip_codestream(cs: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A stream's filters in decoding order, following references, or `None` when
-/// it has none or they are not names.
+/// A stream's filters in decoding order, following references: none when
+/// /Filter is absent or null, and `None` when they are not names.
 fn filter_names(doc: &Document, dict: &lopdf::Dictionary) -> Option<Vec<Vec<u8>>> {
     let resolve = |o: &Object| -> Option<Object> {
         match o {
@@ -2369,7 +2466,9 @@ fn filter_names(doc: &Document, dict: &lopdf::Dictionary) -> Option<Vec<Vec<u8>>
             other => Some(other.clone()),
         }
     };
-    match resolve(dict.get(b"Filter").ok()?)? {
+    let Ok(filter) = dict.get(b"Filter") else { return Some(Vec::new()) };
+    match resolve(filter)? {
+        Object::Null => Some(Vec::new()),
         Object::Name(n) => Some(vec![n]),
         Object::Array(items) => items
             .iter()
