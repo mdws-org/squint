@@ -2560,13 +2560,37 @@ mod tests {
     /// data part: segment 32 refers to three segments with one-byte numbers;
     /// segment 564 uses the long form for nine referred-to segments with
     /// two-byte numbers and a four-byte page association (1025).
-    fn jb2_t88_examples() -> Vec<u8> {
+    fn jb2_t88_examples() -> [Vec<u8>; 2] {
         let one = [0x00, 0x00, 0x00, 0x20, 0x86, 0x6B, 0x02, 0x1E, 0x05, 0x04];
         let two = [
             0x00, 0x00, 0x02, 0x34, 0x40, 0xE0, 0x00, 0x00, 0x09, 0x02, 0xFD, 0x01, 0x00, 0x00, 0x02, 0x00, 0x1E, 0x00, 0x05,
             0x02, 0x00, 0x02, 0x01, 0x02, 0x02, 0x02, 0x03, 0x02, 0x04, 0x00, 0x00, 0x04, 0x01,
         ];
-        [jb2(&one, &[0xAA, 0xBB]), jb2(&two, &[0xCC, 0xDD])].concat()
+        [jb2(&one, &[0xAA, 0xBB]), jb2(&two, &[0xCC, 0xDD])]
+    }
+
+    /// A long-form header that T.88 and jbig2dec read to different ends.
+    /// T.88 gives a count of 8 two retain bytes, ceil(9 / 8); jbig2dec reads
+    /// (8 + 1) / 8 = 1, so it takes every later field one byte early. Read
+    /// by T.88, segment 12 is a generic region whose 256 data bytes are a
+    /// comment segment; read by jbig2dec, its data length is 1, and that
+    /// comment segment is the next one.
+    fn jb2_long_form_hiding_a_comment() -> Vec<u8> {
+        let header = [
+            &[0x00, 0x00, 0x00, 0x0C][..], // segment number 12
+            &[0x26],                       // flags: immediate generic region, one-byte page association
+            &[0xE0, 0x00, 0x00, 0x08],     // long form, referred-to count 8
+            &[0x00, 0x00],                 // retain bytes: two for T.88, jbig2dec takes the first only
+            &[1, 2, 3, 4, 5, 6, 7, 8],     // referred-to segments, all below 12
+            &[0x00],                       // page association; jbig2dec's first byte of data length
+            &[0x00, 0x00, 0x01, 0x00],     // data length 256; jbig2dec reads 00 00 00 01 and takes 00 as data
+        ]
+        .concat();
+        let value = format!("{JB2_CANARY:<232}");
+        let body = [&0x2000_0000u32.to_be_bytes()[..], b"Author\0", value.as_bytes(), b"\0\0"].concat();
+        let comment = jb2(&jb2_header(13, &[0x3E, 0x00, 0x01]), &body);
+        assert_eq!(comment.len(), 256, "the comment must fill segment 12's data exactly");
+        [header, comment].concat()
     }
 
     /// Segment 600, long form with seven referred-to segments: one byte of
@@ -2777,6 +2801,7 @@ mod tests {
         past_end.pop();
         let mut short_header = jb2_page(2);
         short_header.truncate(7);
+        let [t88_short, t88_long] = jb2_t88_examples();
 
         let mut cases = vec![
             jb2_case("the ISO 32000-1 7.4.7 example's bytes, picture and globals", jb2_pdf(&[unhex(ISO_PICTURE_HEX)], iso(), KEEP), true),
@@ -2790,12 +2815,7 @@ mod tests {
             jb2_case("globals under Flate in two blocks", drawn_with(flate(), two_blocks), true),
             jb2_case("globals under Flate with a newline after the checksum", drawn_with(flate(), [zlib_stored(&symbols), b"\n".to_vec()].concat()), true),
             jb2_case("two pictures sharing one globals stream", jb2_pdf(&[jb2_drawing(), jb2_drawing()], Some((dictionary! {}, symbols.clone())), KEEP), true),
-            jb2_case("the two header examples of T.88 7.2.8", picture(&[jb2_t88_examples()]), true),
-            jb2_case(
-                "long-form referred-to counts of 7, 8, 9 and 16",
-                picture(&[jb2_page(1), jb2_seven_refs(), jb2_long_refers(20, 8, 2), jb2_long_refers(21, 9, 2), jb2_long_refers(30, 16, 3)]),
-                true,
-            ),
+            jb2_case("the short-form header example of T.88 7.2.8", picture(&[t88_short]), true),
             jb2_case("segments 256 and 257, referring with one- and two-byte numbers", picture(&[jb2_page(1), jb2_refers(256, &[0x01]), jb2_refers(257, &[0x01, 0x00])]), true),
             jb2_case(
                 "segments 65536 and 65537, referring with two- and four-byte numbers",
@@ -2852,6 +2872,12 @@ mod tests {
             jb2_case("a referred-to count of 6 in the short form", picture(&[jb2_page(1), jb2(&jb2_header(9, &[0x06, 0xC0, 1, 2, 3, 4, 5, 6, 0x01]), &[0xEE])]), false),
             jb2_case("a reference to the segment's own number", picture(&[jb2_page(1), jb2_text(2, &[2])]), false),
             jb2_case("a reference to a number above the segment's own", picture(&[jb2_page(1), jb2_text(2, &[3]), jb2_generic(3)]), false),
+            jb2_case("the long-form header example of T.88 7.2.8", picture(&[t88_long]), false),
+            jb2_case("a long-form referred-to count of 7", picture(&[jb2_page(1), jb2_seven_refs()]), false),
+            jb2_case("a long-form referred-to count of 8", picture(&[jb2_page(1), jb2_long_refers(20, 8, 2)]), false),
+            jb2_case("a long-form referred-to count of 9", picture(&[jb2_page(1), jb2_long_refers(21, 9, 2)]), false),
+            jb2_case("a long-form referred-to count of 16", picture(&[jb2_page(1), jb2_long_refers(30, 16, 3)]), false),
+            jb2_case("a long-form header jbig2dec reads as a comment segment", picture(&[jb2_page(1), jb2_long_form_hiding_a_comment()]), false),
             jb2_case("an enormous referred-to count over a short stream", picture(&[jb2_page(1), jb2_header(2, &[0x06, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x02, 0x03])]), false),
             jb2_case("page information of 20 bytes", picture(&[jb2(&jb2_header(1, &[0x30, 0x00, 0x01]), &[0; 20]), jb2_generic(2)]), false),
             jb2_case("end of stripe of 5 bytes", picture(&[clean.clone(), jb2(&jb2_header(3, &[0x32, 0x00, 0x01]), &[0; 5])]), false),
