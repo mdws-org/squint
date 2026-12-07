@@ -487,6 +487,38 @@ fn drop_usage_rights(doc: &mut Document) {
     }
 }
 
+/// Refuse a document the rewrite would not write back whole.
+///
+/// An encrypted one, first. `lopdf` decrypts a document that opens with the
+/// empty user password and drops its /Encrypt as it does, and the save then
+/// writes it in the clear, its password and permissions gone. One it cannot
+/// decrypt (a user password, a security handler it does not know, an
+/// encryption dictionary in the trailer itself) it loads with no objects but
+/// the encryption dictionary, and the save writes a file with no pages. The
+/// first is caught by the decryption `lopdf` records, the second by the
+/// /Encrypt it leaves in the trailer.
+///
+/// Then a document whose pages did not all load, however that came about:
+/// no catalog leading to a page tree, or a page the tree names whose
+/// dictionary is not there to read. The save writes only what was loaded, so
+/// such a page would be missing from the result. `lopdf` keeps a slot for a
+/// page it could not load and never consults /Count, so the pages are checked
+/// one by one rather than counted.
+fn refuse_unless_whole(doc: &Document) -> Result<(), Error> {
+    if doc.trailer.has(b"Encrypt") || doc.encryption_state.is_some() {
+        return Err(Error::Decode(
+            "this PDF is encrypted, and a rewrite would remove its password and permissions or lose its pages".into(),
+        ));
+    }
+    let tree = doc.catalog().and_then(|c| c.get(b"Pages")).and_then(|p| doc.dereference(p)).and_then(|(_, p)| p.as_dict());
+    if tree.is_err() || doc.page_iter().any(|page| doc.get_dictionary(page).is_err()) {
+        return Err(Error::Decode(
+            "not all the pages of this PDF could be read, and a rewrite would lose the ones that could not".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Re-encode the pictures inside a PDF, and remove what the document discloses.
 ///
 /// `max_dpi` caps resolution, judged against the widest page. `mode` decides
@@ -502,6 +534,7 @@ pub fn rewrite(
 ) -> Result<Rewritten, Error> {
     let mut doc = Document::load_mem(bytes)
         .map_err(|e| Error::Decode(format!("this PDF could not be read: {e}")))?;
+    refuse_unless_whole(&doc)?;
 
     // Any rewrite invalidates a digital signature, Strip included, and the
     // signature itself names the signer, the place and the time. Writing the
@@ -5357,6 +5390,183 @@ mod tests {
         assert!(!out.windows(11).any(|w| w == b"CreatorTool"), "an XMP packet survived into the written file");
 
         assert_eq!(strip_document_metadata(&mut doc), 0);
+    }
+
+    /// A PDF written byte by byte: each object's number and body, then a
+    /// cross-reference table in which a number with no body is free, then the
+    /// trailer entries given.
+    fn hand_written(objects: &[(u32, Vec<u8>)], trailer: &str) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let size = objects.iter().map(|(n, _)| *n).max().unwrap_or(0) as usize + 1;
+        let mut offsets = vec![None; size];
+        for (n, body) in objects {
+            offsets[*n as usize] = Some(out.len());
+            out.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+        for offset in offsets {
+            let entry = match offset {
+                Some(at) => format!("{at:010} 00000 n \n"),
+                None => "0000000000 65535 f \n".to_string(),
+            };
+            out.extend_from_slice(entry.as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<</Size {size}{trailer}>>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    const CANARY_PAGE: &[u8] = b"BT /F1 24 Tf 72 700 Td (SQUINT-CANARY-TEXT) Tj ET";
+
+    /// One page of text and an author, the bodies of the page's content
+    /// stream and the info dictionary's author given as they are stored.
+    fn text_document(content: &[u8], author: &str, more: Vec<(u32, Vec<u8>)>, trailer: &str) -> Vec<u8> {
+        let mut objects = vec![
+            (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+            (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 612 792]>>".to_vec()),
+            (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>".to_vec()),
+            (4, [format!("<</Length {}>>\nstream\n", content.len()).as_bytes(), content, b"\nendstream"].concat()),
+            (5, b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_vec()),
+            (6, format!("<</Author {author}>>").into_bytes()),
+        ];
+        objects.extend(more);
+        hand_written(&objects, &format!("/Root 1 0 R/Info 6 0 R{trailer}"))
+    }
+
+    /// One-page PDF 1.4 files, each the page of `CANARY_PAGE` and an author
+    /// of "SQUINT-CANARY-AUTHOR", encrypted with the standard security
+    /// handler at revision 2 (/V 1/R 2): RC4 with a 40-bit key, and
+    /// printing, changing, copying and annotating not permitted (/P -64).
+    /// The file ID is "squint-fixture-1" twice. Each was made with an owner
+    /// password; the first and third have an empty user password and open
+    /// without one, the second has a user password set. No test needs the
+    /// owner or the user password.
+    ///
+    /// The encryption dictionary is object 7 in the first two, and written
+    /// into the trailer itself in the third.
+    const RC4_40_EMPTY_USER_PASSWORD: &[u8] = include_bytes!("../tests/fixtures/rc4-40-empty-user-password.pdf");
+    const RC4_40_WITH_USER_PASSWORD: &[u8] = include_bytes!("../tests/fixtures/rc4-40-with-user-password.pdf");
+    const RC4_40_STANDARD_HANDLER_IN_THE_TRAILER: &[u8] =
+        include_bytes!("../tests/fixtures/rc4-40-standard-handler-in-the-trailer.pdf");
+
+    /// Documents that are encrypted, each refused in every mode before
+    /// anything is rewritten.
+    fn encrypted_fixtures() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            // Opens in any viewer without a password; lopdf decrypts it, and
+            // a rewrite would come out with the encryption and the
+            // permissions gone.
+            ("rc4_40_empty_user_password", RC4_40_EMPTY_USER_PASSWORD.to_vec()),
+            // Needs a password to open; lopdf loads it as an empty document.
+            ("rc4_40_with_user_password", RC4_40_WITH_USER_PASSWORD.to_vec()),
+            // A security handler nothing here knows.
+            (
+                "unknown_security_handler",
+                text_document(
+                    b"BT ET",
+                    "(SQUINT-CANARY-AUTHOR)",
+                    vec![(7, b"<</Filter/NoSuchHandler/V 9>>".to_vec())],
+                    "/Encrypt 7 0 R/ID[<00><00>]",
+                ),
+            ),
+            // The standard handler, written into the trailer rather than as
+            // an object of its own, which lopdf does not decrypt through.
+            ("standard_handler_in_the_trailer", RC4_40_STANDARD_HANDLER_IN_THE_TRAILER.to_vec()),
+        ]
+    }
+
+    /// Documents that are not encrypted, and are rewritten as before.
+    fn unencrypted_fixtures() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("plain_text_document", text_document(CANARY_PAGE, "(SQUINT-CANARY-AUTHOR)", vec![], "")),
+            (
+                "the_word_encrypt_in_a_string_and_a_page",
+                text_document(b"BT /F1 24 Tf 72 700 Td (/Encrypt 7 0 R) Tj ET", "(/Encrypt 7 0 R)", vec![], ""),
+            ),
+        ]
+    }
+
+    /// Documents whose pages do not all load, refused in every mode: the
+    /// rewrite writes only what was loaded, so a page lopdf could not read
+    /// would be missing from the result.
+    fn unloaded_page_fixtures() -> Vec<(&'static str, Vec<u8>)> {
+        let two_pages = |page: Option<&[u8]>| {
+            let mut objects = vec![
+                (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+                (2, b"<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2/MediaBox[0 0 612 792]>>".to_vec()),
+                (3, b"<</Type/Page/Parent 2 0 R>>".to_vec()),
+            ];
+            if let Some(body) = page {
+                objects.push((4, body.to_vec()));
+            }
+            objects.push((5, b"<</Author(SQUINT-CANARY-AUTHOR)>>".to_vec()));
+            hand_written(&objects, "/Root 1 0 R/Info 5 0 R")
+        };
+        vec![
+            ("a_page_not_in_the_file", two_pages(None)),
+            ("a_page_that_does_not_parse", two_pages(Some(b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792"))),
+            (
+                "no_page_tree",
+                hand_written(
+                    &[(1, b"<</Type/Catalog/Pages 9 0 R>>".to_vec()), (5, b"<</Author(SQUINT-CANARY-AUTHOR)>>".to_vec())],
+                    "/Root 1 0 R/Info 5 0 R",
+                ),
+            ),
+        ]
+    }
+
+    const ALL_MODES: [Mode; 3] = [Mode::Strip, Mode::Fast, Mode::Quality];
+
+    /// The fixture that opens without a password is a real encrypted
+    /// document: decrypted with the empty password, its page says what it
+    /// was written to say. Without this, its refusal below could be a
+    /// refusal of a broken file.
+    #[test]
+    fn the_encrypted_fixture_decrypts_with_the_empty_password() {
+        let doc = Document::load_mem(RC4_40_EMPTY_USER_PASSWORD).unwrap();
+        let pages = doc.get_pages();
+        assert_eq!(pages.len(), 1, "test premise: the page did not load");
+        assert!(has(&doc.get_page_content(pages[&1]), CANARY_PAGE), "test premise: the page did not decrypt");
+    }
+
+    #[test]
+    fn an_encrypted_pdf_is_refused_in_every_mode() {
+        for (name, bytes) in encrypted_fixtures() {
+            for mode in ALL_MODES {
+                match rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)) {
+                    Ok(out) => panic!("{name}: {mode:?} wrote {} bytes from {}", out.data.len(), bytes.len()),
+                    Err(e) => assert!(e.to_string().contains("encrypted"), "{name}: {mode:?} refused for another reason: {e}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unencrypted_pdf_is_not_refused_as_encrypted() {
+        for (name, bytes) in unencrypted_fixtures() {
+            for mode in ALL_MODES {
+                let out = rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI))
+                    .unwrap_or_else(|e| panic!("{name}: {mode:?}: {e}"));
+                let after = Document::load_mem(&out.data).unwrap();
+                let pages = after.get_pages();
+                assert_eq!(pages.len(), 1, "{name}: {mode:?} lost the page");
+                assert!(has(&after.get_page_content(pages[&1]), b") Tj ET"), "{name}: {mode:?} lost the text");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pdf_whose_pages_do_not_all_load_is_refused_in_every_mode() {
+        for (name, bytes) in unloaded_page_fixtures() {
+            for mode in ALL_MODES {
+                match rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)) {
+                    Ok(out) => panic!("{name}: {mode:?} wrote {} bytes from {}", out.data.len(), bytes.len()),
+                    Err(e) => assert!(e.to_string().contains("pages"), "{name}: {mode:?} refused for another reason: {e}"),
+                }
+            }
+        }
     }
 
     /// A one-page PDF whose content stream `content` is placed where a reader
