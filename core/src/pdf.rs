@@ -3309,7 +3309,18 @@ mod tests {
 
     /// A square JPEG of noise with `components` channels (1, 3 or 4) at
     /// quality 100, far larger than what Fast writes for the same pixels.
+    /// It carries no JFIF segment, which every mode removes as metadata, so
+    /// a picture no mode re-encodes comes out byte for byte.
     fn noise_jpeg(components: usize, side: usize) -> Vec<u8> {
+        let jpeg = noise_jpeg_as_written(components, side);
+        if jpeg[2..4] != [0xFF, 0xE0] {
+            return jpeg;
+        }
+        let end = 4 + usize::from(u16::from_be_bytes([jpeg[4], jpeg[5]]));
+        [&jpeg[..2], &jpeg[end..]].concat()
+    }
+
+    fn noise_jpeg_as_written(components: usize, side: usize) -> Vec<u8> {
         let space = match components {
             1 => mozjpeg::ColorSpace::JCS_GRAYSCALE,
             3 => mozjpeg::ColorSpace::JCS_RGB,
