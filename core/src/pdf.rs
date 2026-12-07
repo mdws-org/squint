@@ -4579,7 +4579,7 @@ mod tests {
             ("RGB named by /CS", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB"), "CS" => name("DeviceRGB") }, 0),
             ("RGB with /BPC", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB"), "BPC" => 8 }, 0),
             ("RGB with /IM", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB"), "IM" => false }, 0),
-            ("plain RGB", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB") }, 1),
+            ("plain RGB", rgb, dictionary! { "ColorSpace" => name("DeviceRGB") }, 1),
         ];
         for (case, jpeg, extra, rewritten) in cases {
             let (bytes, ids) = pdf_drawing(|_| {
