@@ -682,37 +682,98 @@ pub fn rewrite(
 /// stream (`BI` … `ID` … `EI`, ISO 32000-1 8.9.7), whatever its filter. An
 /// inline JPEG, JPEG 2000 or JBIG2 picture carries its metadata inside its
 /// data, where nothing here reaches, and readers do not agree on where an
-/// inline picture's data ends. A content stream that cannot be decoded, or
-/// read as content syntax up to its first `BI`, is refused too, since an
-/// inline picture in it could not be ruled out.
+/// inline picture's data ends.
 ///
-/// The content streams are those a reader draws: a page's /Contents, a form
-/// XObject (an annotation's appearance among them), a tiling pattern, and a
-/// Type 3 font's glyph procedures.
+/// A stream drawn as content (`content_streams`) that cannot be decoded, or
+/// read as content syntax up to its first `BI`, is refused too, since an
+/// inline picture in it could not be ruled out. Every other stream, unless
+/// it is known to hold something else (`not_content`), is read as well, in
+/// case a reader draws it in a way not listed there, and refuses the
+/// document when it decodes and reads as content up to a `BI`. One that
+/// does not is taken as not content: binary data meets a byte that is not
+/// content syntax within a few dozen bytes, while `BI` between delimiters
+/// comes about once in millions of random bytes, and the text streams a
+/// document holds (character maps, PostScript functions, XML, scripts)
+/// either read through without a `BI` operator or stop at their first
+/// brace or angle bracket.
 fn refuse_inline_pictures(doc: &Document) -> Result<(), Error> {
-    for id in content_streams(doc) {
-        let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { continue };
-        match decoded(doc, stream).ok_or(()).and_then(|data| draws_inline(&data)) {
-            Ok(false) => {}
-            Ok(true) => {
+    let drawn = content_streams(doc);
+    let known = not_content(doc);
+    for (id, object) in &doc.objects {
+        let Object::Stream(stream) = object else { continue };
+        let is_drawn = drawn.contains(id);
+        if !is_drawn && known.contains(id) {
+            continue;
+        }
+        match (decoded(doc, stream).ok_or(()).and_then(|data| draws_inline(&data)), is_drawn) {
+            (Ok(true), _) => {
                 return Err(Error::Decode(
                     "a page of this PDF draws a picture inline, which squint cannot look inside, so its metadata cannot be shown to be removed".into(),
                 ))
             }
-            Err(()) => {
+            (Err(()), true) => {
                 return Err(Error::Decode(
                     "a content stream in this PDF could not be read to its end, so a picture drawn inline in it cannot be shown to be free of metadata".into(),
                 ))
             }
+            _ => {}
         }
     }
     Ok(())
 }
 
+/// Streams known to hold something other than content: pictures, by their
+/// own /Subtype; embedded files, XMP packets, object streams and
+/// cross-reference streams, by their /Type; and font programs, embedded
+/// files, colour profiles and XMP packets by the entries that name them
+/// (/FontFile, /FontFile2, /FontFile3, /EF, /DestOutputProfile, /Metadata,
+/// the stream of an ICCBased colour space).
+fn not_content(doc: &Document) -> BTreeSet<ObjectId> {
+    let mut known = BTreeSet::new();
+    for (id, object) in &doc.objects {
+        if let Object::Stream(s) = object {
+            let name_at = |key: &[u8]| followed(doc, &s.dict, key).and_then(|o| o.as_name().ok());
+            if name_at(b"Subtype") == Some(&b"Image"[..])
+                || matches!(name_at(b"Type"), Some(b"EmbeddedFile" | b"Metadata" | b"ObjStm" | b"XRef"))
+            {
+                known.insert(*id);
+            }
+        }
+        not_content_named(doc, object, &mut known);
+    }
+    known
+}
+
+/// Add to `known` the streams that the arrays and dictionaries written
+/// inside `object` name as holding something other than content.
+fn not_content_named(doc: &Document, object: &Object, known: &mut BTreeSet<ObjectId>) {
+    let dict = match object {
+        Object::Array(items) => {
+            let first = items.first().and_then(|o| doc.dereference(o).ok()).and_then(|(_, o)| o.as_name().ok());
+            if first == Some(&b"ICCBased"[..]) {
+                known.extend(items.get(1).and_then(|o| o.as_reference().ok()));
+            }
+            items.iter().for_each(|o| not_content_named(doc, o, known));
+            return;
+        }
+        Object::Dictionary(d) => d,
+        Object::Stream(s) => &s.dict,
+        _ => return,
+    };
+    for key in [&b"FontFile"[..], b"FontFile2", b"FontFile3", b"DestOutputProfile", b"Metadata"] {
+        known.extend(dict.get(key).ok().and_then(|o| o.as_reference().ok()));
+    }
+    if let Some(Object::Dictionary(files)) = followed(doc, dict, b"EF") {
+        known.extend(files.iter().filter_map(|(_, v)| v.as_reference().ok()));
+    }
+    dict.iter().for_each(|(_, v)| not_content_named(doc, v, known));
+}
+
 /// Every stream the document draws as content: form XObjects and tiling
 /// patterns by their own dictionaries, the type followed through a
-/// reference, and whatever a /Contents, /CharProcs or /AP entry anywhere in
-/// the document refers to.
+/// reference, whatever a /Contents, /CharProcs or /AP entry anywhere in
+/// the document refers to, and the group /G of every soft mask (/S of
+/// /Alpha or /Luminosity), which pdf.js draws whatever its /Subtype says.
 fn content_streams(doc: &Document) -> BTreeSet<ObjectId> {
     let mut found = BTreeSet::new();
     for (id, object) in &doc.objects {
@@ -749,6 +810,10 @@ fn content_streams_named(doc: &Document, dict: &lopdf::Dictionary, found: &mut B
         if let Ok(value) = dict.get(key) {
             found.extend(streams_at(doc, value, true, 6));
         }
+    }
+    let soft_mask = matches!(followed(doc, dict, b"S").and_then(|o| o.as_name().ok()), Some(b"Alpha" | b"Luminosity"));
+    if let (true, Ok(group)) = (soft_mask, dict.get(b"G")) {
+        found.extend(streams_at(doc, group, false, 4));
     }
     dict.iter().for_each(|(_, v)| content_streams_in(doc, v, found));
 }
