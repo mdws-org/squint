@@ -484,6 +484,7 @@ pub fn rewrite(
         // save, so a removed reference would leave its target (an annotation's
         // author, an editor's private data) in the file.
         doc.prune_objects();
+        refuse_inline_pictures(&doc)?;
         let attachments = attachment_count(&doc);
         let mut out = Vec::new();
         doc.save_modern(&mut out)
@@ -586,6 +587,354 @@ pub fn rewrite(
         scripts,
         quality_fallback,
     })
+}
+
+/// Refuse, for Strip, a document that draws a picture inline in a content
+/// stream (`BI` … `ID` … `EI`, ISO 32000-1 8.9.7) under a filter that is not
+/// one of the sample filters: a JPEG, JPEG 2000 or JBIG2 picture carries its
+/// metadata inside the data, where nothing here reaches. The standard allows
+/// only DCT among those inline, but a writer can name any filter. A content
+/// stream that cannot be decoded or read to its end is refused too, since an
+/// inline picture in it could not be ruled out.
+///
+/// The content streams are those a reader draws: a page's /Contents, a form
+/// XObject (an annotation's appearance among them), a tiling pattern, and a
+/// Type 3 font's glyph procedures. `lopdf`'s own content parser is not used:
+/// it drops the dictionary of every inline image that has a filter.
+fn refuse_inline_pictures(doc: &Document) -> Result<(), Error> {
+    for id in content_streams(doc) {
+        let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { continue };
+        let found = match stream.decompressed_content_with_limit(MAX_DECODED) {
+            Ok(data) if !names_inline_image(&data) => continue,
+            Ok(data) => inline_filter_refusal(&data),
+            Err(_) => Err(()),
+        };
+        match found {
+            Ok(None) => {}
+            Ok(Some(filter)) => {
+                return Err(Error::Decode(format!(
+                    "a picture drawn inline in this PDF is stored as {}, which squint cannot look inside, so its metadata cannot be shown to be removed",
+                    String::from_utf8_lossy(&filter)
+                )))
+            }
+            Err(()) => {
+                return Err(Error::Decode(
+                    "a content stream in this PDF could not be read to its end, so a picture drawn inline in it cannot be shown to be free of metadata".into(),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every stream the document draws as content: form XObjects and tiling
+/// patterns by their own dictionaries, and whatever a /Contents, /CharProcs
+/// or /AP entry anywhere in the document refers to.
+fn content_streams(doc: &Document) -> BTreeSet<ObjectId> {
+    let mut found = BTreeSet::new();
+    for (id, object) in &doc.objects {
+        match object {
+            Object::Stream(s) => {
+                let subtype = s.dict.get(b"Subtype").and_then(Object::as_name).ok();
+                let pattern = s.dict.get(b"PatternType").and_then(Object::as_i64).ok();
+                if subtype == Some(&b"Form"[..]) || pattern == Some(1) {
+                    found.insert(*id);
+                }
+                content_streams_named(doc, &s.dict, &mut found);
+            }
+            other => content_streams_in(doc, other, &mut found),
+        }
+    }
+    found
+}
+
+/// Add the streams that the dictionaries written inside `object` name as
+/// /Contents, /CharProcs or /AP.
+fn content_streams_in(doc: &Document, object: &Object, found: &mut BTreeSet<ObjectId>) {
+    match object {
+        Object::Array(items) => items.iter().for_each(|o| content_streams_in(doc, o, found)),
+        Object::Dictionary(d) => content_streams_named(doc, d, found),
+        _ => {}
+    }
+}
+
+fn content_streams_named(doc: &Document, dict: &lopdf::Dictionary, found: &mut BTreeSet<ObjectId>) {
+    if let Ok(contents) = dict.get(b"Contents") {
+        found.extend(streams_at(doc, contents, false, 4));
+    }
+    for key in [&b"CharProcs"[..], b"AP"] {
+        if let Ok(value) = dict.get(key) {
+            found.extend(streams_at(doc, value, true, 6));
+        }
+    }
+    dict.iter().for_each(|(_, v)| content_streams_in(doc, v, found));
+}
+
+/// The streams `object` is or refers to, through arrays and, with
+/// `through_dicts`, dictionary values, following at most `hops` steps.
+fn streams_at(doc: &Document, object: &Object, through_dicts: bool, hops: usize) -> Vec<ObjectId> {
+    let Some(hops) = hops.checked_sub(1) else { return Vec::new() };
+    match object {
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(Object::Stream(_)) => vec![*id],
+            Ok(other) => streams_at(doc, other, through_dicts, hops),
+            Err(_) => Vec::new(),
+        },
+        Object::Array(items) => items.iter().flat_map(|o| streams_at(doc, o, through_dicts, hops)).collect(),
+        Object::Dictionary(d) if through_dicts => d.iter().flat_map(|(_, v)| streams_at(doc, v, through_dicts, hops)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Content stream operators (ISO 32000-1, Annex A) other than the three an
+/// inline image is written with.
+const OPERATORS: [&[u8]; 70] = [
+    b"b", b"B", b"b*", b"B*", b"BDC", b"BMC", b"BT", b"BX", b"c", b"cm", b"CS", b"cs", b"d", b"d0", b"d1", b"Do",
+    b"DP", b"EMC", b"ET", b"EX", b"f", b"F", b"f*", b"G", b"g", b"gs", b"h", b"i", b"j", b"J", b"K", b"k", b"l",
+    b"m", b"M", b"MP", b"n", b"q", b"Q", b"re", b"RG", b"rg", b"ri", b"s", b"S", b"SC", b"sc", b"SCN", b"scn",
+    b"sh", b"T*", b"Tc", b"Td", b"TD", b"Tf", b"Tj", b"TJ", b"TL", b"Tm", b"Tr", b"Ts", b"Tw", b"Tz", b"v", b"w",
+    b"W", b"W*", b"y", b"'", b"\"",
+];
+
+fn is_white(b: u8) -> bool {
+    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+}
+
+fn is_delimiter(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+fn is_regular(b: u8) -> bool {
+    !is_white(b) && !is_delimiter(b)
+}
+
+/// Whether `data` holds `BI` as a token of its own anywhere, which every
+/// inline image starts with. Without one there is nothing to parse.
+fn names_inline_image(data: &[u8]) -> bool {
+    data.windows(2).enumerate().any(|(i, w)| {
+        w == b"BI" && (i == 0 || !is_regular(data[i - 1])) && data.get(i + 2).is_none_or(|b| !is_regular(*b))
+    })
+}
+
+/// The first filter, of any inline image in a content stream, that is not
+/// a sample filter; `Ok(None)` when there is none, and `Err` when the stream
+/// cannot be read to its end.
+///
+/// Where an inline image's data ends is not recorded. It is taken to end at
+/// the first `EI` between white space or delimiters after which the content
+/// reads as content up to the next inline image or the end, so the bytes
+/// `EI` inside the data are passed over.
+fn inline_filter_refusal(data: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    let mut scan = ContentScan { data, budget: data.len().saturating_mul(8).saturating_add(4096) };
+    let (mut at, mut compat) = (0, 0);
+    while let Some(after_bi) = scan.segment(at, &mut compat)? {
+        let (filters, start) = scan.inline_dictionary(after_bi)?;
+        if let Some(filter) = filters.into_iter().find(|f| !decodes_to_samples(f)) {
+            return Ok(Some(filter));
+        }
+        at = (start..data.len().saturating_sub(1))
+            .filter(|&p| {
+                data[p..p + 2] == *b"EI"
+                    && !is_regular(data[p - 1])
+                    && data.get(p + 2).is_none_or(|b| !is_regular(*b))
+            })
+            .find(|&p| {
+                let mut trial = compat;
+                scan.segment(p + 2, &mut trial).is_ok()
+            })
+            .ok_or(())?
+            + 2;
+    }
+    Ok(None)
+}
+
+/// A value an operand or an inline image's dictionary holds, as far as the
+/// scan needs to know it.
+enum Operand {
+    Name(Vec<u8>),
+    Array(Vec<Operand>),
+    Other,
+}
+
+enum Token<'a> {
+    Operand(Operand),
+    Keyword(&'a [u8]),
+}
+
+/// A reader of content stream syntax, bounded by a number of tokens so that
+/// trying where an inline image ends cannot run away.
+struct ContentScan<'a> {
+    data: &'a [u8],
+    budget: usize,
+}
+
+impl<'a> ContentScan<'a> {
+    fn skip_space(&self, mut i: usize) -> usize {
+        loop {
+            while self.data.get(i).is_some_and(|b| is_white(*b)) {
+                i += 1;
+            }
+            if self.data.get(i) != Some(&b'%') {
+                return i;
+            }
+            while self.data.get(i).is_some_and(|b| *b != b'\n' && *b != b'\r') {
+                i += 1;
+            }
+        }
+    }
+
+    fn regular_end(&self, mut i: usize) -> usize {
+        while self.data.get(i).is_some_and(|b| is_regular(*b)) {
+            i += 1;
+        }
+        i
+    }
+
+    /// Read operators and operands from `i` up to the next `BI`, returning
+    /// where its dictionary starts, or `None` at the end of the stream. An
+    /// operator this does not know, outside a `BX`/`EX` section, or anything
+    /// that is not content syntax, is an error.
+    fn segment(&mut self, mut i: usize, compat: &mut usize) -> Result<Option<usize>, ()> {
+        loop {
+            i = self.skip_space(i);
+            if i >= self.data.len() {
+                return Ok(None);
+            }
+            let (token, end) = self.token(i, 0).ok_or(())?;
+            i = end;
+            match token {
+                Token::Operand(_) => {}
+                Token::Keyword(b"BI") => return Ok(Some(i)),
+                Token::Keyword(b"BX") => *compat += 1,
+                Token::Keyword(b"EX") => *compat = compat.saturating_sub(1),
+                Token::Keyword(word) if OPERATORS.contains(&word) || (*compat > 0 && word != b"ID" && word != b"EI") => {}
+                Token::Keyword(_) => return Err(()),
+            }
+        }
+    }
+
+    /// An inline image's dictionary from `i` to its `ID`: the filters it
+    /// names, and where its data starts, after the one white-space byte that
+    /// follows `ID`.
+    fn inline_dictionary(&mut self, mut i: usize) -> Result<(Vec<Vec<u8>>, usize), ()> {
+        let mut filters = Vec::new();
+        loop {
+            i = self.skip_space(i);
+            let (key, end) = self.token(i, 0).ok_or(())?;
+            i = end;
+            let key = match key {
+                Token::Keyword(b"ID") => break,
+                Token::Operand(Operand::Name(key)) => key,
+                _ => return Err(()),
+            };
+            i = self.skip_space(i);
+            let (Token::Operand(value), end) = self.token(i, 0).ok_or(())? else { return Err(()) };
+            i = end;
+            if key == b"F" || key == b"Filter" {
+                match value {
+                    Operand::Name(n) => filters.push(n),
+                    Operand::Array(items) => {
+                        for item in items {
+                            let Operand::Name(n) = item else { return Err(()) };
+                            filters.push(n);
+                        }
+                    }
+                    Operand::Other => return Err(()),
+                }
+            }
+        }
+        // `i` is just past `ID`, and the data starts one white-space byte on.
+        match self.data.get(i) {
+            Some(b) if is_white(*b) => Ok((filters, i + 1)),
+            _ => Err(()),
+        }
+    }
+
+    /// One token starting at `i`: an operand, read whole when it is an
+    /// array or a dictionary, or a keyword. `None` for what is not content
+    /// syntax.
+    fn token(&mut self, i: usize, depth: usize) -> Option<(Token<'a>, usize)> {
+        self.budget = self.budget.checked_sub(1)?;
+        if depth > 32 {
+            return None;
+        }
+        let data = self.data;
+        match *data.get(i)? {
+            b'/' => {
+                let end = self.regular_end(i + 1);
+                Some((Token::Operand(Operand::Name(data[i + 1..end].to_vec())), end))
+            }
+            b'(' => Some((Token::Operand(Operand::Other), self.string_end(i)?)),
+            b'<' if data.get(i + 1) == Some(&b'<') => self.dictionary(i + 2, depth),
+            b'<' => {
+                let close = i + 1 + data[i + 1..].iter().position(|b| *b == b'>')?;
+                let hex = data[i + 1..close].iter().all(|b| b.is_ascii_hexdigit() || is_white(*b));
+                hex.then_some((Token::Operand(Operand::Other), close + 1))
+            }
+            b'[' => self.array(i + 1, depth),
+            b')' | b'>' | b']' | b'{' | b'}' => None,
+            _ => {
+                let end = self.regular_end(i);
+                let word = &data[i..end];
+                let operand = is_number(word) || matches!(word, b"true" | b"false" | b"null");
+                Some((if operand { Token::Operand(Operand::Other) } else { Token::Keyword(word) }, end))
+            }
+        }
+    }
+
+    fn array(&mut self, mut i: usize, depth: usize) -> Option<(Token<'a>, usize)> {
+        let mut items = Vec::new();
+        loop {
+            i = self.skip_space(i);
+            if *self.data.get(i)? == b']' {
+                return Some((Token::Operand(Operand::Array(items)), i + 1));
+            }
+            let (Token::Operand(item), end) = self.token(i, depth + 1)? else { return None };
+            items.push(item);
+            i = end;
+        }
+    }
+
+    fn dictionary(&mut self, mut i: usize, depth: usize) -> Option<(Token<'a>, usize)> {
+        loop {
+            i = self.skip_space(i);
+            if self.data.get(i..i + 2)? == b">>" {
+                return Some((Token::Operand(Operand::Other), i + 2));
+            }
+            let (Token::Operand(_), end) = self.token(i, depth + 1)? else { return None };
+            i = end;
+        }
+    }
+
+    /// Where the literal string opening at `i` ends, balanced parentheses
+    /// and backslash escapes taken into account.
+    fn string_end(&self, i: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut j = i;
+        loop {
+            match *self.data.get(j)? {
+                b'\\' => j += 1,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+}
+
+/// Whether a token is a number: an optional sign, then digits with at most
+/// one decimal point among them.
+fn is_number(word: &[u8]) -> bool {
+    let digits = word.strip_prefix(b"+").or_else(|| word.strip_prefix(b"-")).unwrap_or(word);
+    digits.iter().any(u8::is_ascii_digit)
+        && digits.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+        && digits.iter().filter(|b| **b == b'.').count() <= 1
 }
 
 /// Draw a picture smaller, through the same filter every other cap here uses.
@@ -2422,5 +2771,182 @@ mod tests {
         assert!(!out.windows(11).any(|w| w == b"CreatorTool"), "an XMP packet survived into the written file");
 
         assert_eq!(strip_document_metadata(&mut doc), 0);
+    }
+
+    /// A one-page PDF whose content stream `content` is placed where a reader
+    /// draws it from: the page's /Contents, the second of two in a /Contents
+    /// array, a form XObject the page paints, a Type 3 glyph the page shows,
+    /// a tiling pattern the page fills with, or an annotation's appearance,
+    /// given directly or under an appearance state.
+    fn drawn_in(place: &str, content: &[u8]) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let add = |doc: &mut Document, dict: lopdf::Dictionary, body: &[u8]| {
+            doc.add_object(Object::Stream(lopdf::Stream::new(dict, body.to_vec())))
+        };
+        let form = || dictionary! { "Type" => name("XObject"), "Subtype" => name("Form"), "BBox" => rect(10, 10) };
+        let page = match place {
+            "page_contents" => dictionary! { "Contents" => Object::Reference(add(&mut doc, dictionary! {}, content)) },
+            "page_contents_array" => {
+                let first = add(&mut doc, dictionary! {}, b"q Q");
+                let second = add(&mut doc, dictionary! {}, content);
+                dictionary! { "Contents" => vec![Object::Reference(first), Object::Reference(second)] }
+            }
+            "form_xobject" => {
+                let fm = add(&mut doc, form(), content);
+                dictionary! {
+                    "Resources" => dictionary! { "XObject" => dictionary! { "Fm0" => Object::Reference(fm) } },
+                    "Contents" => Object::Reference(add(&mut doc, dictionary! {}, b"/Fm0 Do")),
+                }
+            }
+            "type3_glyph" => {
+                let glyph = add(&mut doc, dictionary! {}, content);
+                let font = doc.add_object(dictionary! {
+                    "Type" => name("Font"), "Subtype" => name("Type3"), "FontBBox" => rect(10, 10),
+                    "FontMatrix" => vec![Object::Real(0.1), 0.into(), 0.into(), Object::Real(0.1), 0.into(), 0.into()],
+                    "CharProcs" => dictionary! { "a" => Object::Reference(glyph) },
+                    "Encoding" => dictionary! { "Differences" => vec![97.into(), name("a")] },
+                    "FirstChar" => 97, "LastChar" => 97, "Widths" => vec![10.into()],
+                });
+                dictionary! {
+                    "Resources" => dictionary! { "Font" => dictionary! { "F1" => Object::Reference(font) } },
+                    "Contents" => Object::Reference(add(&mut doc, dictionary! {}, b"BT /F1 12 Tf (a) Tj ET")),
+                }
+            }
+            "tiling_pattern" => {
+                let pattern = add(
+                    &mut doc,
+                    dictionary! { "PatternType" => 1, "PaintType" => 1, "TilingType" => 1, "BBox" => rect(10, 10),
+                        "XStep" => 10, "YStep" => 10, "Resources" => dictionary! {} },
+                    content,
+                );
+                dictionary! {
+                    "Resources" => dictionary! { "Pattern" => dictionary! { "P0" => Object::Reference(pattern) } },
+                    "Contents" => Object::Reference(add(&mut doc, dictionary! {}, b"/Pattern cs /P0 scn 0 0 10 10 re f")),
+                }
+            }
+            "annotation_appearance" | "annotation_appearance_state" => {
+                let ap = add(&mut doc, form(), content);
+                let normal = if place == "annotation_appearance" {
+                    Object::Reference(ap)
+                } else {
+                    Object::Dictionary(dictionary! { "On" => Object::Reference(ap) })
+                };
+                let annot = doc.add_object(dictionary! {
+                    "Type" => name("Annot"), "Subtype" => name("Square"), "Rect" => rect(10, 10),
+                    "AS" => name("On"), "AP" => dictionary! { "N" => normal },
+                });
+                dictionary! { "Annots" => vec![Object::Reference(annot)] }
+            }
+            other => panic!("no such place: {other}"),
+        };
+        one_page(&mut doc, page, dictionary! { "MediaBox" => rect(612, 792) });
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// An inline image: `BI`, the dictionary entries given, `ID`, the data,
+    /// and `EI`, between a save and a restore.
+    fn inline_image(entries: &str, data: &[u8]) -> Vec<u8> {
+        [format!("q 10 0 0 10 0 0 cm\nBI /W 1 /H 1 /BPC 8 /CS /RGB {entries}\nID ").as_bytes(), data, b"\nEI\nQ\n"].concat()
+    }
+
+    fn hex_data(bytes: &[u8]) -> Vec<u8> {
+        [bytes.iter().map(|b| format!("{b:02X}")).collect::<String>().as_bytes(), b">"].concat()
+    }
+
+    /// Content streams, where they are drawn from, and whether Strip must
+    /// refuse the document that draws them.
+    fn inline_image_fixtures() -> Vec<(&'static str, &'static str, Vec<u8>, bool)> {
+        let dct = inline_image("/F /DCT", &jpeg_with_exif());
+        // Image data holding the bytes "EI" between white space, followed by
+        // bytes that are not content, then the image's real end.
+        let tricky_raw = b"BI /W 8 /H 1 /BPC 8 /CS /G\nID \nEI\n)Z(Z\nEI\n".to_vec();
+        let mut fixtures = vec![
+            ("dct_abbreviated", "page_contents", dct.clone(), true),
+            ("dct_full_name", "page_contents", inline_image("/Filter /DCTDecode", &jpeg_with_exif()), true),
+            ("dct_under_ascii_hex", "page_contents", inline_image("/F [/AHx /DCT]", &hex_data(&jpeg_with_exif())), true),
+            ("dct_under_ascii_hex_full_names", "page_contents",
+                inline_image("/Filter [/ASCIIHexDecode /DCTDecode]", &hex_data(&jpeg_with_exif())), true),
+            ("jpx", "page_contents", inline_image("/F /JPXDecode", b"\x00\x00\x00\x0cjP  \r\n\x87\nGPS"), true),
+            ("jbig2", "page_contents", inline_image("/F /JBIG2Decode", b"SQUINT-CANARY-GPS"), true),
+            ("unknown_filter", "page_contents", inline_image("/F /NoSuchDecode", b"SQUINT-CANARY-GPS"), true),
+            // No EI after the data: the stream cannot be read to its end.
+            ("no_end_of_image", "page_contents", b"q BI /W 1 /H 1 /BPC 8 /CS /G ID x Q".to_vec(), true),
+            // A sample-coded picture whose data holds "EI", then a JPEG one.
+            ("dct_after_data_holding_ei", "page_contents", [&tricky_raw[..], &dct].concat(), true),
+            ("flate", "page_contents", inline_image("/F /Fl", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), false),
+            ("flate_full_name", "page_contents",
+                inline_image("/Filter /FlateDecode", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), false),
+            ("ascii_hex", "page_contents", inline_image("/F /AHx", b"FF00FF>"), false),
+            ("ascii85_then_flate", "page_contents", inline_image("/F [/A85 /Fl] /DP [null null]", b"GapM<~>"), false),
+            ("run_length", "page_contents", inline_image("/F /RL", b"\x02abc\x80"), false),
+            ("lzw", "page_contents", inline_image("/F /LZW /DP << /EarlyChange 1 >>", b"\x80\x0b\x60\x50\x22\x0c\x0c\x85\x01"), false),
+            ("ccitt", "page_contents", inline_image("/F /CCF /DP << /K -1 /Columns 1 >>", b"\x00\x10\x20"), false),
+            ("unfiltered", "page_contents", inline_image("", b"\x01\x02\x03"), false),
+            ("data_holding_ei", "page_contents", tricky_raw, false),
+            ("data_holding_bi", "page_contents", b"BI /W 12 /H 1 /BPC 8 /CS /G ID BI /F/DCT ID\nEI\n".to_vec(), false),
+            ("bi_and_ei_in_strings", "page_contents",
+                b"BT /F1 12 Tf (BI /F /DCT ID x EI) Tj [(BI) 10 (EI)] TJ ET % BI /F /DCT ID\n".to_vec(), false),
+            ("no_inline_image", "page_contents", b"q 1 0 0 1 0 0 cm 0 0 10 10 re f Q".to_vec(), false),
+        ];
+        for place in ["page_contents_array", "form_xobject", "type3_glyph", "tiling_pattern", "annotation_appearance",
+            "annotation_appearance_state"]
+        {
+            fixtures.push(("dct_abbreviated", place, dct.clone(), true));
+            fixtures.push(("flate", place, inline_image("/F /Fl", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), false));
+        }
+        fixtures
+    }
+
+    /// An inline image stored as a JPEG, JPEG 2000 or JBIG2 carries what
+    /// those formats carry, EXIF and GPS included, inside its data, and
+    /// Strip did not look at inline images at all.
+    #[test]
+    fn strip_refuses_inline_pictures_it_cannot_look_inside() {
+        for (name, place, content, refused) in inline_image_fixtures() {
+            let bytes = drawn_in(place, &content);
+            match (rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None), refused) {
+                (Ok(_), true) => panic!("{name} in {place}: Strip reported success"),
+                (Err(e), false) => panic!("{name} in {place}: refused: {e}"),
+                (Err(e), true) => assert!(e.to_string().contains("inline"), "{name} in {place}: refused for another reason: {e}"),
+                (Ok(_), false) => {}
+            }
+        }
+    }
+
+    /// An appearance stream is a form XObject, but readers draw one whose
+    /// dictionary does not say so as well, so it is found through the /AP
+    /// that names it rather than by its /Subtype.
+    #[test]
+    fn an_appearance_stream_without_a_subtype_is_still_read() {
+        let mut doc = Document::with_version("1.5");
+        let ap = doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! { "BBox" => rect(10, 10) },
+            inline_image("/F /DCT", &jpeg_with_exif()),
+        )));
+        let annot = doc.add_object(dictionary! {
+            "Type" => name("Annot"), "Subtype" => name("Square"), "Rect" => rect(10, 10),
+            "AP" => dictionary! { "N" => Object::Reference(ap) },
+        });
+        one_page(&mut doc, dictionary! { "Annots" => vec![Object::Reference(annot)] }, dictionary! { "MediaBox" => rect(612, 792) });
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        match rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None) {
+            Ok(_) => panic!("Strip reported success"),
+            Err(e) => assert!(e.to_string().contains("inline"), "refused for another reason: {e}"),
+        }
+    }
+
+    /// Only Strip claims the metadata is gone; the other modes leave inline
+    /// images as they found them, as before.
+    #[test]
+    fn inline_pictures_do_not_refuse_the_other_modes() {
+        for (name, place, content, _) in inline_image_fixtures() {
+            let bytes = drawn_in(place, &content);
+            for mode in [Mode::Fast, Mode::Quality] {
+                rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{name} in {place}: {mode:?}: {e}"));
+            }
+        }
     }
 }
