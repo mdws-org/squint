@@ -4029,7 +4029,11 @@ mod tests {
     /// A drawn JBIG2 picture may also be another picture's globals stream.
     /// Stripped as a picture, it lost a comment the other picture refers
     /// to, which then failed to draw, though the other picture was left
-    /// alone for that very reason.
+    /// alone for that very reason. Strip refuses the file because the
+    /// stream, read as globals, is stored as JBIG2, which a globals stream
+    /// cannot be undone from; that holds whether or not the stream is also
+    /// planned as a picture, so the non-strict pass and Fast are what show
+    /// it is not.
     #[test]
     fn a_picture_that_is_also_globals_is_left_whole() {
         let drawn = [jb2_symbols(0), jb2_ascii_comment(1, 0)].concat();
@@ -4047,7 +4051,8 @@ mod tests {
             also = Some(g);
             Some(globals_params(g))
         });
-        assert!(strip_or_refusal(&bytes).is_err(), "Strip reported success");
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
+        assert_eq!(error.to_string(), unreadable_picture().to_string(), "Strip refused for another reason");
         untouched_when_not_strict(&bytes, "a picture that is also another's globals");
         let out = rewrite(&bytes, Mode::Fast, 0.0, 75.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(stream_in(&out.data, also.unwrap()).content, drawn, "Fast changed the picture another draws on");
@@ -4114,6 +4119,8 @@ mod tests {
     /// stream it names is written out with the file, so it loses its
     /// comments too. A stream whose data is an external file is not inside
     /// the PDF to look at, so Strip refuses it, and its globals stay whole.
+    /// So does a stream that names globals through /DP, the inline-image
+    /// abbreviation of /DecodeParms that pdf.js reads on any stream.
     #[test]
     fn globals_named_outside_decode_parms_lose_their_comments_too() {
         let mut named = Vec::new();
@@ -4169,11 +4176,33 @@ mod tests {
         });
         assert!(strip_or_refusal(&bytes).is_err(), "a JPEG drawn from an external file: Strip reported success");
         untouched_when_not_strict(&bytes, "a JPEG drawn from an external file");
+
+        let mut from_dp = None;
+        let (bytes, _) = pdf_with_picture(name("DCTDecode"), SCAN_ONLY.to_vec(), |doc, xobjects| {
+            let globals = add_stream(doc, [jb2_symbols(0), jb2_ascii_comment(1, 0)].concat());
+            let form = doc.add_object(Object::Stream(lopdf::Stream::new(
+                dictionary! {
+                    "Type" => name("XObject"), "Subtype" => name("Form"), "BBox" => rect(1, 1),
+                    "DP" => globals_params(globals),
+                },
+                Vec::new(),
+            )));
+            xobjects.set("Fm0", Object::Reference(form));
+            from_dp = Some(globals);
+            None
+        });
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("globals named through /DP: Strip reported success") };
+        assert!(error.to_string().contains("/DP"), "globals named through /DP: refused for another reason: {error}");
+        untouched_when_not_strict(&bytes, "globals named through /DP");
+        let out = rewrite(&bytes, Mode::Fast, 0.0, 75.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stream_in(&out.data, from_dp.unwrap()).content, [jb2_symbols(0), jb2_ascii_comment(1, 0)].concat(), "Fast changed globals named through /DP");
     }
 
     /// Fast re-encodes a JPEG found under Flate as it re-encodes a bare one.
     /// Once its EXIF had gone it was stored under Flate again, and the
     /// re-encoding read the deflated bytes as a JPEG, failed, and left it.
+    /// The pass before Fast may store a picture bare when Flate saves too
+    /// little, so the decoder is also called on the stream as it was found.
     #[test]
     fn fast_re_encodes_a_jpeg_found_under_flate() {
         let side = 128;
@@ -4197,12 +4226,381 @@ mod tests {
         );
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
+        let loaded = Document::load_mem(&bytes).unwrap();
+        let wrapped = loaded.get_object(id).unwrap().as_stream().unwrap();
+        let image = decode_image(&loaded, wrapped, Some(b"DCTDecode")).expect("the JPEG under Flate was not decoded");
+        assert_eq!((image.width, image.height), (side, side), "the JPEG under Flate decoded at another size");
         let out = rewrite(&bytes, Mode::Fast, 0.0, 40.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(out.images_rewritten, 1, "the picture was not re-encoded");
         let picture = stream_in(&out.data, id);
         assert_eq!(picture.dict.get(b"Filter").unwrap(), &name("DCTDecode"));
         assert!(!has(&out.data, b"GPS 33.4484N") && !has(&picture.content, b"Exif"), "the EXIF survived");
         assert!(Image::decode(&picture.content).is_ok(), "the re-encoded picture does not decode");
+    }
+
+    /// A one-page PDF drawing each stream `build` returns as an XObject of
+    /// its own, after `build` has added whatever else the case needs.
+    /// Returns the file and the ids of the drawn streams.
+    fn pdf_drawing(build: impl FnOnce(&mut Document) -> Vec<(lopdf::Dictionary, Vec<u8>)>) -> (Vec<u8>, Vec<ObjectId>) {
+        let mut doc = Document::with_version("1.5");
+        let streams = build(&mut doc);
+        let mut xobjects = lopdf::Dictionary::new();
+        let mut ids = Vec::new();
+        for (i, (dict, content)) in streams.into_iter().enumerate() {
+            let id = doc.add_object(Object::Stream(lopdf::Stream::new(dict, content)));
+            xobjects.set(format!("Im{i}"), Object::Reference(id));
+            ids.push(id);
+        }
+        one_page(&mut doc, dictionary! { "Resources" => dictionary! { "XObject" => xobjects } }, dictionary! { "MediaBox" => rect(612, 792) });
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        (bytes, ids)
+    }
+
+    /// The dictionary of an 8 by 1 one-bit picture under `filter`.
+    fn bilevel(filter: Object) -> lopdf::Dictionary {
+        dictionary! {
+            "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 8, "Height" => 1,
+            "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 1, "Filter" => filter,
+        }
+    }
+
+    /// An RGB picture `side` pixels square as a JPEG at quality 95, with
+    /// enough detail that Fast's re-encoding at a low quality is smaller.
+    fn detailed_jpeg(side: usize) -> Vec<u8> {
+        let rgb: Vec<u8> = (0..side * side * 3).map(|i| (i * 7919 % 251) as u8).collect();
+        crate::encode_jpeg(&Image::from_rgb8(&rgb, side, side), 95.0, None).unwrap()
+    }
+
+    /// A four-component (CMYK) JPEG `side` pixels square.
+    fn cmyk_jpeg(side: usize) -> Vec<u8> {
+        let samples: Vec<u8> = (0..side * side * 4).map(|i| (i * 7919 % 251) as u8).collect();
+        let mut comp = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_CMYK);
+        comp.set_size(side, side);
+        comp.set_quality(95.0);
+        let mut started = comp.start_compress(Vec::new()).unwrap();
+        started.write_scanlines(&samples).unwrap();
+        started.finish().unwrap()
+    }
+
+    /// /DP is the inline-image abbreviation of /DecodeParms, and pdf.js
+    /// reads it on every stream, ahead of /DecodeParms. A globals stream
+    /// named through /DP was never looked at and kept its comment, a stream
+    /// with both was planned against the entry a viewer passes over, and a
+    /// rewritten stream kept a /DP that no longer described its bytes.
+    /// Strip refuses a stream it would look inside, or that names or is a
+    /// globals stream, when it carries /DP; the other modes leave such a
+    /// stream, and every globals stream it names, as they are.
+    #[test]
+    fn decode_parameters_abbreviated_as_dp_refuse_strip_and_are_left_alone_otherwise() {
+        let commented = || [jb2_symbols(0), jb2_ascii_comment(1, 0)].concat();
+        let draws_on_symbols = [jb2_page(2), jb2_text(3, &[0])].concat();
+        let mut cases: Vec<(&str, Vec<u8>, Vec<ObjectId>)> = Vec::new();
+
+        let mut kept = Vec::new();
+        let (bytes, _) = pdf_drawing(|doc| {
+            let globals = add_stream(doc, commented());
+            kept.push(globals);
+            let mut dict = bilevel(name("JBIG2Decode"));
+            dict.set("DP", globals_params(globals));
+            vec![(dict, draws_on_symbols.clone())]
+        });
+        cases.push(("globals named only through /DP", bytes, std::mem::take(&mut kept)));
+
+        let (bytes, _) = pdf_drawing(|doc| {
+            let plain = add_stream(doc, jb2_symbols(0));
+            let other = add_stream(doc, commented());
+            kept.extend([plain, other]);
+            let mut dict = bilevel(name("JBIG2Decode"));
+            dict.set("DecodeParms", globals_params(plain));
+            dict.set("DP", globals_params(other));
+            vec![(dict, draws_on_symbols.clone())]
+        });
+        cases.push(("globals named through both /DecodeParms and /DP", bytes, std::mem::take(&mut kept)));
+
+        let (bytes, _) = pdf_drawing(|_| {
+            let mut dict = bilevel(Object::Array(vec![name("FlateDecode"), name("JBIG2Decode")]));
+            dict.set("DP", Object::Array(vec![Object::Null, Object::Null]));
+            vec![(dict, zlib_stored(&[jb2_page(1), jb2_ascii_comment(2, 1), jb2_generic(3)].concat()))]
+        });
+        cases.push(("a picture under Flate that carries /DP", bytes, Vec::new()));
+
+        let (bytes, _) = pdf_drawing(|doc| {
+            let globals = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! { "DP" => dictionary! { "Predictor" => 1 } }, commented())));
+            kept.push(globals);
+            let mut dict = bilevel(name("JBIG2Decode"));
+            dict.set("DecodeParms", globals_params(globals));
+            vec![(dict, draws_on_symbols.clone())]
+        });
+        cases.push(("a globals stream that carries /DP", bytes, std::mem::take(&mut kept)));
+
+        let (bytes, _) = pdf_drawing(|doc| {
+            let globals = add_stream(doc, commented());
+            kept.push(globals);
+            let mut by_name = bilevel(name("JBIG2Decode"));
+            by_name.set("DecodeParms", globals_params(globals));
+            let mut by_dp = bilevel(name("JBIG2Decode"));
+            by_dp.set("DP", globals_params(globals));
+            vec![(by_name, draws_on_symbols.clone()), (by_dp, draws_on_symbols.clone())]
+        });
+        cases.push(("globals one picture names through /DecodeParms and another through /DP", bytes, std::mem::take(&mut kept)));
+
+        for (case, bytes, globals) in cases {
+            let Err(error) = strip_or_refusal(&bytes) else { panic!("{case}: Strip reported success") };
+            assert!(error.to_string().contains("/DP"), "{case}: refused for another reason: {error}");
+            untouched_when_not_strict(&bytes, case);
+            let out = rewrite(&bytes, Mode::Fast, 0.0, 75.0, 0, None).unwrap_or_else(|e| panic!("{case}: {e}"));
+            for id in globals {
+                assert_eq!(stream_in(&out.data, id).content, stream_in(&bytes, id).content, "{case}: Fast changed a globals stream");
+            }
+        }
+
+        let (bytes, ids) = pdf_drawing(|_| {
+            let form = dictionary! {
+                "Type" => name("XObject"), "Subtype" => name("Form"), "BBox" => rect(1, 1),
+                "Filter" => name("FlateDecode"), "DP" => dictionary! { "Predictor" => 1 },
+            };
+            let mut photo = bilevel(name("DCTDecode"));
+            photo.set("ColorSpace", name("DeviceRGB"));
+            photo.set("BitsPerComponent", 8);
+            vec![(form, deflated(b"0 0 1 1 re f")), (photo, jpeg_with_exif())]
+        });
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("a form that carries /DP and names no globals: {e}"));
+        assert_eq!(stream_in(&out.data, ids[1]).content, SCAN_ONLY, "the picture beside the form kept its EXIF");
+
+        let side = 128;
+        let (bytes, ids) = pdf_drawing(|_| {
+            let dict = dictionary! {
+                "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => side as i64, "Height" => side as i64,
+                "ColorSpace" => name("DeviceRGB"), "BitsPerComponent" => 8, "Filter" => name("DCTDecode"),
+                "DP" => dictionary! { "ColorTransform" => 0 },
+            };
+            vec![(dict, detailed_jpeg(side))]
+        });
+        let out = rewrite(&bytes, Mode::Fast, 0.0, 40.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out.images_rewritten, 0, "Fast re-encoded a JPEG that carries /DP");
+        assert_eq!(stream_in(&out.data, ids[0]).content, stream_in(&bytes, ids[0]).content, "Fast changed a JPEG that carries /DP");
+    }
+
+    /// `data` inside `layers` zlib streams, each one stored block holding
+    /// the next.
+    fn flate_layers(data: &[u8], layers: usize) -> Vec<u8> {
+        (0..layers).fold(data.to_vec(), |inner, _| zlib_stored(&inner))
+    }
+
+    /// lopdf undoes at most `Stream::MAX_FILTERS` filters on one stream.
+    /// squint undoes the filters before a picture's format, and a globals
+    /// stream's, one at a time itself, so a chain of twenty thousand Flate
+    /// layers was undone one by one, tens of gigabytes of copying for a file
+    /// of a few megabytes. A longer chain than lopdf's is refused by Strip
+    /// and left as it is otherwise.
+    #[test]
+    fn a_filter_chain_longer_than_lopdf_undoes_is_refused() {
+        let cap = lopdf::Stream::MAX_FILTERS;
+        let commented = [jb2_page(1), jb2_ascii_comment(2, 1), jb2_generic(3)].concat();
+        let chain = |flate: usize, last: &[&str]| {
+            Object::Array([vec![name("FlateDecode"); flate], last.iter().copied().map(name).collect()].concat())
+        };
+
+        let (bytes, _) = pdf_with_picture(chain(cap, &["JBIG2Decode"]), flate_layers(&commented, cap), |_, _| None);
+        assert!(strip_or_refusal(&bytes).is_err(), "a picture under one filter more than lopdf undoes: Strip reported success");
+        untouched_when_not_strict(&bytes, "a picture under one filter more than lopdf undoes");
+
+        let (bytes, id) = pdf_with_picture(chain(cap - 1, &["JBIG2Decode"]), flate_layers(&commented, cap - 1), |_, _| None);
+        assert_stripped_to(&bytes, id, &[jb2_page(1), jb2_generic(3)].concat(), "a picture under as many filters as lopdf undoes");
+
+        let globals = [jb2_symbols(0), jb2_ascii_comment(1, 0)].concat();
+        let picture = [jb2_page(2), jb2_text(3, &[0])].concat();
+        let bytes = pdf_with_jbig2(&name("JBIG2Decode"), std::slice::from_ref(&picture), Some((Some(chain(cap + 1, &[])), flate_layers(&globals, cap + 1))));
+        assert!(strip_or_refusal(&bytes).is_err(), "globals under one filter more than lopdf undoes: Strip reported success");
+        untouched_when_not_strict(&bytes, "globals under one filter more than lopdf undoes");
+
+        let bytes = pdf_with_jbig2(&name("JBIG2Decode"), std::slice::from_ref(&picture), Some((Some(chain(cap, &[])), flate_layers(&globals, cap))));
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("globals under as many filters as lopdf undoes: {e}"));
+        let doc = Document::load_mem(&out.data).unwrap();
+        let held: Vec<Vec<u8>> = doc
+            .objects
+            .values()
+            .filter_map(|o| o.as_stream().ok())
+            .filter(|s| !s.dict.has(b"Subtype") && !s.dict.has(b"Type"))
+            .map(|s| s.decompressed_content().unwrap_or_else(|_| s.content.clone()))
+            .collect();
+        assert_eq!(held, vec![jb2_symbols(0)], "globals under as many filters as lopdf undoes: not stripped to their symbols");
+    }
+
+    /// A zlib stream ends with its Adler-32 checksum, and a writer may put
+    /// an end of line after it. Every white-space byte at the end was cut
+    /// off before the checksum was looked for, so a checksum whose last
+    /// byte is itself white space was never found and a whole stream was
+    /// refused.
+    #[test]
+    fn a_checksum_ending_in_a_white_space_byte_is_found() {
+        let scan = [&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02][..], &[0x11; 64], &[0xFF, 0xD9]].concat();
+        for last in [0x09u8, 0x0A, 0x0C, 0x0D, 0x20] {
+            let jpeg = (0..=255u8)
+                .map(|k| {
+                    let exif = [&b"Exif\0\0GPS 33.4484N 112.0740W "[..], &[k]].concat();
+                    [&[0xFF, 0xD8, 0xFF, 0xE1][..], &((exif.len() + 2) as u16).to_be_bytes(), &exif, &scan[2..]].concat()
+                })
+                .find(|jpeg| adler(jpeg).to_be_bytes()[3] == last)
+                .unwrap();
+            let stored = [zlib_stored(&jpeg), b"\n".to_vec()].concat();
+            assert_eq!(undone("FlateDecode", Object::Null, &stored), jpeg, "{last:#04x}: lopdf does not inflate the fixture");
+            let (bytes, id) = pdf_with_picture(Object::Array(vec![name("FlateDecode"), name("DCTDecode")]), stored, |_, _| None);
+            let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("a checksum ending in {last:#04x}: {e}"));
+            let picture = stream_in(&out.data, id);
+            let held = match picture.dict.get(b"Filter").unwrap() {
+                Object::Array(_) => inflate(&picture.content),
+                _ => picture.content.clone(),
+            };
+            assert_eq!(held, scan, "a checksum ending in {last:#04x}: the EXIF survived or the scan changed");
+        }
+    }
+
+    /// A file attached to a PDF is the user's file, and no mode reads or
+    /// changes it. Found by its format, an attached JPEG stored under
+    /// DCTDecode lost its EXIF to Strip. Whatever a reachable /EF names is
+    /// left byte for byte in every mode, and counted as it was.
+    #[test]
+    fn an_attached_picture_is_left_as_it_is_and_counted() {
+        let mut ids = Vec::new();
+        let bytes = pdf_with_filespecs(|doc| {
+            let typed = doc.add_object(Object::Stream(lopdf::Stream::new(
+                dictionary! { "Type" => name("EmbeddedFile"), "Filter" => name("DCTDecode") },
+                jpeg_with_exif(),
+            )));
+            let untyped = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! { "Filter" => name("DCTDecode") }, jpeg_with_exif())));
+            ids.extend([typed, untyped]);
+            vec![
+                filespec(doc, dictionary! { "F" => Object::Reference(typed) }),
+                filespec(doc, dictionary! { "UF" => Object::Reference(untyped) }),
+            ]
+        });
+        for mode in [Mode::Strip, Mode::Fast] {
+            let out = rewrite(&bytes, mode, 80.0, 75.0, 8, None).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            assert_eq!(out.attachments, 2, "{mode:?} did not count the attached files");
+            for &id in &ids {
+                let file = stream_in(&out.data, id);
+                assert_eq!(file.content, jpeg_with_exif(), "{mode:?} changed an attached file");
+                assert_eq!(file.dict.get(b"Filter").unwrap(), &name("DCTDecode"), "{mode:?} changed an attached file's filter");
+            }
+        }
+    }
+
+    /// Only a file a reader can open is an attachment. A filespec nothing
+    /// reaches leaves with the save, so the drawn picture it names is still
+    /// a picture and still loses its EXIF.
+    #[test]
+    fn a_picture_named_by_a_filespec_nothing_reaches_is_still_stripped() {
+        let mut doc = Document::with_version("1.5");
+        let picture = doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! {
+                "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 1, "Height" => 1,
+                "ColorSpace" => name("DeviceRGB"), "BitsPerComponent" => 8, "Filter" => name("DCTDecode"),
+            },
+            jpeg_with_exif(),
+        )));
+        doc.add_object(dictionary! { "Type" => name("Filespec"), "EF" => dictionary! { "F" => Object::Reference(picture) } });
+        one_page(
+            &mut doc,
+            dictionary! { "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => Object::Reference(picture) } } },
+            dictionary! { "MediaBox" => rect(612, 792) },
+        );
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stream_in(&out.data, picture).content, SCAN_ONLY, "the EXIF survived");
+        assert_eq!(out.attachments, 0);
+    }
+
+    /// /Filter null means no filter. Any stream whose /Filter did not read
+    /// as names was taken for a picture, so a content stream or a font with
+    /// /Filter null refused Strip. A stream whose filters do not read is
+    /// still taken for one when it is an image or names a picture format.
+    #[test]
+    fn a_null_filter_is_no_filter() {
+        let mut doc = Document::with_version("1.5");
+        let null = doc.add_object(Object::Null);
+        let contents = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! { "Filter" => Object::Null }, b"0 0 1 1 re f".to_vec())));
+        doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! { "Filter" => Object::Reference(null) }, b"a font program".to_vec())));
+        doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! { "Filter" => Object::Array(vec![name("FlateDecode"), Object::Integer(5)]) },
+            b"neither drawn nor a picture".to_vec(),
+        )));
+        let samples = doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! {
+                "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 1, "Height" => 1,
+                "ColorSpace" => name("DeviceRGB"), "BitsPerComponent" => 8, "Filter" => Object::Null,
+            },
+            vec![0, 0, 0],
+        )));
+        one_page(
+            &mut doc,
+            dictionary! {
+                "Contents" => Object::Reference(contents),
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => Object::Reference(samples) } },
+            },
+            dictionary! { "MediaBox" => rect(612, 792) },
+        );
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("streams under /Filter null: {e}"));
+
+        for (case, dict) in [
+            ("an image under a filter that is not a name", bilevel(Object::Array(vec![name("FlateDecode"), Object::Integer(5)]))),
+            ("a stream naming a picture format beside one that is not a name", dictionary! { "Filter" => Object::Array(vec![Object::Integer(5), name("DCTDecode")]) }),
+        ] {
+            let (bytes, _) = pdf_drawing(|_| vec![(dict, jpeg_with_exif())]);
+            assert!(strip_or_refusal(&bytes).is_err(), "{case}: Strip reported success");
+        }
+    }
+
+    /// Fast re-encodes a picture as an RGB or grey JPEG and sets only the
+    /// entries that describe one. A JPEG found under another filter, which
+    /// Fast did not read before, is re-encoded only when that is all there
+    /// is to it: a colour space squint reads, and nothing that maps its
+    /// samples (/Decode), masks it (/Mask, /SMaskInData) or names an entry by
+    /// the abbreviation a viewer reads first. A CMYK JPEG with the inverted
+    /// /Decode Photoshop writes came back as DeviceRGB under an eight-entry
+    /// /Decode.
+    #[test]
+    fn fast_leaves_a_jpeg_under_another_filter_unless_it_is_plain_rgb_or_grey() {
+        let side = 128;
+        let rgb = detailed_jpeg(side);
+        let inverted: Vec<Object> = [1, 0, 1, 0, 1, 0, 1, 0].into_iter().map(Object::Integer).collect();
+        let cases: Vec<(&str, Vec<u8>, lopdf::Dictionary, usize)> = vec![
+            ("CMYK under the inverted /Decode", cmyk_jpeg(side), dictionary! { "ColorSpace" => name("DeviceCMYK"), "Decode" => inverted.clone() }, 0),
+            ("CMYK", cmyk_jpeg(side), dictionary! { "ColorSpace" => name("DeviceCMYK") }, 0),
+            ("RGB under /Decode", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB"), "Decode" => inverted[..6].to_vec() }, 0),
+            ("RGB under /D", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB"), "D" => inverted[..6].to_vec() }, 0),
+            ("RGB with a colour-key /Mask", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB"), "Mask" => vec![Object::Integer(0); 6] }, 0),
+            ("RGB with /SMaskInData", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB"), "SMaskInData" => 1 }, 0),
+            ("RGB sized by /W and /H", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB"), "W" => side as i64, "H" => side as i64 }, 0),
+            ("RGB named by /CS", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB"), "CS" => name("DeviceRGB") }, 0),
+            ("RGB with /BPC", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB"), "BPC" => 8 }, 0),
+            ("RGB with /IM", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB"), "IM" => false }, 0),
+            ("plain RGB", rgb.clone(), dictionary! { "ColorSpace" => name("DeviceRGB") }, 1),
+        ];
+        for (case, jpeg, extra, rewritten) in cases {
+            let (bytes, ids) = pdf_drawing(|_| {
+                let mut dict = dictionary! {
+                    "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => side as i64, "Height" => side as i64,
+                    "BitsPerComponent" => 8, "Filter" => Object::Array(vec![name("FlateDecode"), name("DCTDecode")]),
+                };
+                for (key, value) in extra.iter() {
+                    dict.set(key.clone(), value.clone());
+                }
+                vec![(dict, deflated(&jpeg))]
+            });
+            let out = rewrite(&bytes, Mode::Fast, 0.0, 40.0, 0, None).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(out.images_rewritten, rewritten, "{case}");
+            if rewritten == 0 {
+                let picture = stream_in(&out.data, ids[0]);
+                for (key, value) in extra.iter() {
+                    assert_eq!(picture.dict.get(key).ok(), Some(value), "{case}: Fast changed /{}", String::from_utf8_lossy(key));
+                }
+            }
+        }
     }
 
     /// Bytes the current thread has allocated and not freed, and the most
