@@ -72,3 +72,28 @@ jobs:
         with:
           name: corpus-report
           path: corpus-report.json
+      # The cargo tests cannot reach the Swift side. SquintTests runs inside
+      # the built application, against the engine library built above.
+      - name: install xcodegen
+        run: brew install xcodegen
+      - name: generate the Xcode project
+        run: xcodegen generate
+        working-directory: app
+      # Built and run in two steps. Squint and SquintStore both produce a
+      # Squint.app, and Xcode 26 picks SquintStore as the test host when it
+      # writes the .xctestrun file (Debug-AppStore/Squint.app, which this
+      # scheme never builds, and net.mdws.squint.appstore). The run step points
+      # the host back at the Squint.app the tests are embedded in.
+      - name: build the app tests
+        run: xcodebuild -project Squint.xcodeproj -scheme Squint -derivedDataPath build build-for-testing
+        working-directory: app
+      - name: app tests
+        run: |
+          xctestrun=$(echo build/Build/Products/Squint_*.xctestrun)
+          /usr/libexec/PlistBuddy \
+            -c 'Set :SquintTests:TestHostPath __TESTROOT__/Debug/Squint.app' \
+            -c 'Set :SquintTests:TestHostBundleIdentifier net.mdws.squint' \
+            -c 'Print :SquintTests:TestHostPath' \
+            "$xctestrun"
+          xcodebuild test-without-building -xctestrun "$xctestrun" -destination 'platform=macOS'
+        working-directory: app
