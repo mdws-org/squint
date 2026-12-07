@@ -1833,13 +1833,15 @@ fn jbig2_globals_named(doc: &Document) -> BTreeSet<ObjectId> {
 /// /DecodeParams misspelling some writers use.
 const JBIG2_REFUSED_KEYS: [&[u8]; 5] = [b"F", b"FFilter", b"FDecodeParms", b"DP", b"DecodeParams"];
 
-/// Whether a stream holds none of `JBIG2_REFUSED_KEYS` and its /Length is
-/// the number of bytes it holds, so the bytes checked are the ones a reader
-/// takes.
+/// Whether a stream holds none of `JBIG2_REFUSED_KEYS`, is not typed as an
+/// object stream or cross-reference stream (which lopdf regenerates or
+/// drops on save rather than writing out), and its /Length is the number
+/// of bytes it holds, so the bytes checked are the ones a reader takes.
 fn jbig2_plain(doc: &Document, stream: &lopdf::Stream) -> bool {
     let length = stream.dict.get(b"Length").and_then(|l| doc.dereference(l)).and_then(|(_, l)| l.as_i64());
     length.is_ok_and(|l| usize::try_from(l).is_ok_and(|l| l == stream.content.len()))
         && !JBIG2_REFUSED_KEYS.iter().any(|key| stream.dict.has(key))
+        && !matches!(stream.dict.get(b"Type").and_then(Object::as_name), Ok(b"ObjStm" | b"XRef"))
 }
 
 /// Whether a JBIG2 stream is stored the one way Strip keeps: JBIG2Decode
