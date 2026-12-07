@@ -720,54 +720,71 @@ pub fn rewrite(
 ///
 /// A stream drawn as content (`content_streams`) that cannot be decoded, or
 /// read as content syntax up to its first `BI`, is refused too, since an
-/// inline picture in it could not be ruled out. Every other stream, unless
-/// it is known to hold something else (`not_content`), is read as well, in
-/// case a reader draws it in a way not listed there, and refuses the
-/// document when it decodes and reads as content up to a `BI`. One that
-/// does not is taken as not content: binary data meets a byte that is not
-/// content syntax within a few dozen bytes, while `BI` between delimiters
-/// comes about once in millions of random bytes, and the text streams a
-/// document holds (character maps, PostScript functions, XML, scripts)
-/// either read through without a `BI` operator or stop at their first
-/// brace or angle bracket.
+/// inline picture in it could not be ruled out. A drawn role outweighs what
+/// the stream's own dictionary says it is.
+///
+/// Every other stream, unless it is known to hold something else
+/// (`not_content`), may still be drawn by a reader in a way not listed
+/// there, and readers pass over syntax errors in content and read on. So
+/// it is not tokenized: one that decodes refuses the document when its
+/// bytes anywhere hold what an inline picture opens with
+/// (`opens_inline_picture`). One that does not decode is passed over.
 fn refuse_inline_pictures(doc: &Document) -> Result<(), Error> {
     let drawn = content_streams(doc);
     let known = not_content(doc);
+    let inline = || {
+        Error::Decode(
+            "a page of this PDF draws a picture inline, which squint cannot look inside, so its metadata cannot be shown to be removed".into(),
+        )
+    };
     for (id, object) in &doc.objects {
         let Object::Stream(stream) = object else { continue };
-        let is_drawn = drawn.contains(id);
-        if !is_drawn && known.contains(id) {
-            continue;
-        }
-        match (decoded(doc, stream).ok_or(()).and_then(|data| draws_inline(&data)), is_drawn) {
-            (Ok(true), _) => {
-                return Err(Error::Decode(
-                    "a page of this PDF draws a picture inline, which squint cannot look inside, so its metadata cannot be shown to be removed".into(),
-                ))
+        if drawn.contains(id) {
+            match decoded(doc, stream).ok_or(()).and_then(|data| draws_inline(&data)) {
+                Ok(true) => return Err(inline()),
+                Err(()) => {
+                    return Err(Error::Decode(
+                        "a content stream in this PDF could not be read to its end, so a picture drawn inline in it cannot be shown to be free of metadata".into(),
+                    ))
+                }
+                Ok(false) => {}
             }
-            (Err(()), true) => {
-                return Err(Error::Decode(
-                    "a content stream in this PDF could not be read to its end, so a picture drawn inline in it cannot be shown to be free of metadata".into(),
-                ))
-            }
-            _ => {}
+        } else if !known.contains(id) && decoded(doc, stream).is_some_and(|data| opens_inline_picture(&data)) {
+            return Err(inline());
         }
     }
     Ok(())
 }
 
+/// Whether `data` anywhere holds `BI`, then white space and comments or
+/// none, then `/` or `ID`: what an inline picture opens with, since the
+/// first thing after `BI` that a reader takes is a key of the picture's
+/// dictionary or the `ID` that ends it. What comes before `BI` is not read,
+/// because a reader may take a run such as `cmBI` to end in the operator.
+fn opens_inline_picture(data: &[u8]) -> bool {
+    data.windows(2).enumerate().any(|(i, pair)| {
+        pair == b"BI" && {
+            let next = &data[skip_space(data, i + 2)..];
+            next.starts_with(b"/") || next.starts_with(b"ID")
+        }
+    })
+}
+
 /// Streams known to hold something other than content: pictures, by their
 /// own /Subtype; embedded files, XMP packets, object streams and
-/// cross-reference streams, by their /Type; and font programs, embedded
-/// files, colour profiles and XMP packets by the entries that name them
-/// (/FontFile, /FontFile2, /FontFile3, /EF, /DestOutputProfile, /Metadata,
-/// the stream of an ICCBased colour space).
+/// cross-reference streams, by their /Type; sampled functions, by their
+/// /FunctionType 0; and by the entries that name them, font programs,
+/// embedded files, colour profiles, XMP packets, pictures (masks and
+/// thumbnails), JBIG2 global segments and CID font tables (`NAMED_NOT_CONTENT`,
+/// /EF, the stream of an ICCBased colour space).
 fn not_content(doc: &Document) -> BTreeSet<ObjectId> {
     let mut known = BTreeSet::new();
     for (id, object) in &doc.objects {
         if let Object::Stream(s) = object {
             let name_at = |key: &[u8]| followed(doc, &s.dict, key).and_then(|o| o.as_name().ok());
+            let sampled = followed(doc, &s.dict, b"FunctionType").and_then(|o| o.as_i64().ok()) == Some(0);
             if name_at(b"Subtype") == Some(&b"Image"[..])
+                || sampled
                 || matches!(name_at(b"Type"), Some(b"EmbeddedFile" | b"Metadata" | b"ObjStm" | b"XRef"))
             {
                 known.insert(*id);
@@ -777,6 +794,16 @@ fn not_content(doc: &Document) -> BTreeSet<ObjectId> {
     }
     known
 }
+
+/// Entries whose stream holds something other than content: font programs,
+/// an output profile, an XMP packet, a picture's soft mask or stencil mask,
+/// a page's thumbnail picture, JBIG2 global segments, and a CID font's
+/// glyph map and glyph set. An /SMask that is a dictionary is a soft-mask
+/// group, whose /G is drawn content (`content_streams`).
+const NAMED_NOT_CONTENT: [&[u8]; 11] = [
+    b"FontFile", b"FontFile2", b"FontFile3", b"DestOutputProfile", b"Metadata", b"SMask", b"Mask", b"Thumb", b"JBIG2Globals",
+    b"CIDToGIDMap", b"CIDSet",
+];
 
 /// Add to `known` the streams that the arrays and dictionaries written
 /// inside `object` name as holding something other than content.
@@ -794,7 +821,7 @@ fn not_content_named(doc: &Document, object: &Object, known: &mut BTreeSet<Objec
         Object::Stream(s) => &s.dict,
         _ => return,
     };
-    for key in [&b"FontFile"[..], b"FontFile2", b"FontFile3", b"DestOutputProfile", b"Metadata"] {
+    for key in NAMED_NOT_CONTENT {
         known.extend(dict.get(key).ok().and_then(|o| o.as_reference().ok()));
     }
     if let Some(Object::Dictionary(files)) = followed(doc, dict, b"EF") {
