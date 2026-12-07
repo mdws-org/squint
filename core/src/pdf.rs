@@ -257,8 +257,14 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
 
     // Only the two colour spaces a scanner produces are read; anything
     // indexed, separated or in a colour space this cannot name is left alone
-    // rather than guessed at.
-    let components = colour_components(doc, stream.dict.get(b"ColorSpace").ok()?)?;
+    // rather than guessed at. One channel is read only as DeviceGray: the
+    // re-encode writes DeviceRGB, and grey a one-channel profile defined
+    // would no longer be read through it.
+    let space = stream.dict.get(b"ColorSpace").ok()?;
+    let components = colour_components(doc, space)?;
+    if components == 1 && doc.dereference(space).ok()?.1.as_name().ok() != Some(&b"DeviceGray"[..]) {
+        return None;
+    }
     match filter {
         // DCTDecode alone: the stream is a JPEG exactly as it would be on
         // disk, so it goes through the same decoder every other JPEG here
@@ -639,8 +645,7 @@ pub fn rewrite(
         // A space that names a profile over three components still describes
         // the samples after re-encoding, because nothing here converts colour:
         // the profile stays with the picture, which is the rule for every
-        // other format. A single-component source comes back as three, and a
-        // profile for one channel says nothing true about those.
+        // other format. A DeviceGray source comes back as three channels.
         let keeps_space = stream
             .dict
             .get(b"ColorSpace")
