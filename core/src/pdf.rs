@@ -3740,6 +3740,24 @@ mod tests {
                 assert_eq!(stream_in(&out.data, id).content, clean, "{case}: the metadata survived");
             }
         }
+
+        let mut doc = Document::with_version("1.5");
+        let subtype = doc.add_object(name("Image"));
+        let id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! {
+                "Type" => name("XObject"), "Subtype" => Object::Reference(subtype), "Width" => 8, "Height" => 1,
+                "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 1, "Filter" => name("SquintUnknownDecode"),
+            },
+            JB2_CANARY.as_bytes().to_vec(),
+        )));
+        one_page(
+            &mut doc,
+            dictionary! { "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => Object::Reference(id) } } },
+            dictionary! { "MediaBox" => rect(612, 792) },
+        );
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        assert!(strip_or_refusal(&bytes).is_err(), "an image by reference under a filter squint does not know: Strip reported success");
     }
 
     /// /JBIG2Globals may be named from /FDecodeParms, which a stream with an
@@ -3787,6 +3805,21 @@ mod tests {
         });
         assert!(strip_or_refusal(&bytes).is_err(), "a stream drawn from an external file: Strip reported success");
         untouched_when_not_strict(&bytes, "a stream drawn from an external file");
+
+        let (bytes, _) = pdf_with_picture(name("JBIG2Decode"), [jb2_page(1), jb2_generic(2)].concat(), |doc, xobjects| {
+            let external = doc.add_object(Object::Stream(lopdf::Stream::new(
+                dictionary! {
+                    "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 8, "Height" => 1,
+                    "ColorSpace" => name("DeviceRGB"), "BitsPerComponent" => 8,
+                    "F" => Object::string_literal("photo.jpg"), "FFilter" => name("DCTDecode"),
+                },
+                Vec::new(),
+            )));
+            xobjects.set("Im1", Object::Reference(external));
+            None
+        });
+        assert!(strip_or_refusal(&bytes).is_err(), "a JPEG drawn from an external file: Strip reported success");
+        untouched_when_not_strict(&bytes, "a JPEG drawn from an external file");
     }
 
     /// Fast re-encodes a JPEG found under Flate as it re-encodes a bare one.
