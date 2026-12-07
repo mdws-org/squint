@@ -1970,7 +1970,8 @@ fn jbig2_segments_clean(data: &[u8]) -> Result<(), Error> {
 
 /// The type and the data of the segment whose header starts at `at`
 /// (T.88 7.2), or `None` when the header does not fit, its referred-to
-/// count is 5 or 6 or in the long form, a segment it refers to is not numbered
+/// count is 5 or 6 or in the long form, a retain bit is set beyond the
+/// segments it refers to, a segment it refers to is not numbered
 /// below its own number (T.88 7.2.5), its data length is the unknown-length
 /// value 0xFFFFFFFF, or its data runs past the end of `data`. Referred-to
 /// numbers are one, two or four bytes wide as the segment's own number is
@@ -1982,9 +1983,15 @@ fn jbig2_segment(data: &[u8], at: usize) -> Option<(u8, std::ops::Range<usize>)>
     // Three bits of count with five retain bits. The long form (top three
     // bits all set) is refused: jbig2dec reads one retain byte fewer than
     // T.88 gives for many counts, and pdf.js reads the form as a short one,
-    // so each finds the next segment header somewhere else.
-    let count = match *data.get(at + 5)? >> 5 {
-        short @ 0..=4 => usize::from(short),
+    // so each finds the next segment header somewhere else. Of the retain
+    // bits, bit 0 is this segment's and bits 1 to the count those of the
+    // segments it refers to; a byte with any bit above those set is refused
+    // too, since pdfium and jbig2dec take the count from the top three bits
+    // alone while pdf.js's JavaScript decoder compares the whole byte,
+    // reading 7 as the long form and throwing on 5 and 6.
+    let referred = *data.get(at + 5)?;
+    let count = match referred >> 5 {
+        short @ 0..=4 if (referred & 0x1F) >> (short + 1) == 0 => usize::from(short),
         _ => return None,
     };
     let refs_at = at + 6;
