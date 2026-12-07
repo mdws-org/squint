@@ -2423,4 +2423,259 @@ mod tests {
 
         assert_eq!(strip_document_metadata(&mut doc), 0);
     }
+
+    /// MD5 (RFC 1321), for building encrypted fixtures by hand.
+    fn md5(data: &[u8]) -> [u8; 16] {
+        const SHIFT: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+        let k: Vec<u32> = (1..=64).map(|i| (f64::from(i).sin().abs() * 4_294_967_296.0) as u32).collect();
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&(data.len() as u64 * 8).to_le_bytes());
+        let mut h = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+        for block in msg.chunks(64) {
+            let m: Vec<u32> = block.chunks(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            let [mut a, mut b, mut c, mut d] = h;
+            for (i, &ki) in k.iter().enumerate() {
+                let (f, g) = match i / 16 {
+                    0 => ((b & c) | (!b & d), i),
+                    1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                    2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                    _ => (c ^ (b | !d), (7 * i) % 16),
+                };
+                let f = f.wrapping_add(a).wrapping_add(ki).wrapping_add(m[g]);
+                (a, d, c) = (d, c, b);
+                b = b.wrapping_add(f.rotate_left(SHIFT[(i / 16) * 4 + i % 4]));
+            }
+            for (word, add) in h.iter_mut().zip([a, b, c, d]) {
+                *word = word.wrapping_add(add);
+            }
+        }
+        let mut out = [0u8; 16];
+        for (chunk, word) in out.chunks_mut(4).zip(h) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    /// RC4, which encrypts and decrypts alike.
+    fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut s: Vec<u8> = (0..=255).collect();
+        let mut j = 0u8;
+        for i in 0..256 {
+            j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+            s.swap(i, usize::from(j));
+        }
+        let (mut i, mut j) = (0u8, 0u8);
+        data.iter()
+            .map(|byte| {
+                i = i.wrapping_add(1);
+                j = j.wrapping_add(s[usize::from(i)]);
+                s.swap(usize::from(i), usize::from(j));
+                byte ^ s[usize::from(s[usize::from(i)].wrapping_add(s[usize::from(j)]))]
+            })
+            .collect()
+    }
+
+    /// The padding the standard security handler appends to a password
+    /// (ISO 32000-1, 7.6.3.3, Algorithm 2).
+    const PASSWORD_PAD: [u8; 32] = [
+        0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E,
+        0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+    ];
+
+    fn padded(password: &[u8]) -> Vec<u8> {
+        password.iter().chain(PASSWORD_PAD.iter()).take(32).copied().collect()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        format!("<{}>", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>())
+    }
+
+    /// A PDF written byte by byte: each object's number and body, then a
+    /// cross-reference table in which a number with no body is free, then the
+    /// trailer entries given.
+    fn hand_written(objects: &[(u32, Vec<u8>)], trailer: &str) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let size = objects.iter().map(|(n, _)| *n).max().unwrap_or(0) as usize + 1;
+        let mut offsets = vec![None; size];
+        for (n, body) in objects {
+            offsets[*n as usize] = Some(out.len());
+            out.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+        for offset in offsets {
+            let entry = match offset {
+                Some(at) => format!("{at:010} 00000 n \n"),
+                None => "0000000000 65535 f \n".to_string(),
+            };
+            out.extend_from_slice(entry.as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<</Size {size}{trailer}>>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    const CANARY_PAGE: &[u8] = b"BT /F1 24 Tf 72 700 Td (SQUINT-CANARY-TEXT) Tj ET";
+
+    /// One page of text and an author, the bodies of the page's content
+    /// stream and the info dictionary's author given as they are stored.
+    fn text_document(content: &[u8], author: &str, more: Vec<(u32, Vec<u8>)>, trailer: &str) -> Vec<u8> {
+        let mut objects = vec![
+            (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+            (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 612 792]>>".to_vec()),
+            (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>".to_vec()),
+            (4, [format!("<</Length {}>>\nstream\n", content.len()).as_bytes(), content, b"\nendstream"].concat()),
+            (5, b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_vec()),
+            (6, format!("<</Author {author}>>").into_bytes()),
+        ];
+        objects.extend(more);
+        hand_written(&objects, &format!("/Root 1 0 R/Info 6 0 R{trailer}"))
+    }
+
+    /// A one-page PDF encrypted with the standard security handler at
+    /// revision 2: RC4 with a 40-bit key, owner password "owner", and
+    /// printing, changing, copying and annotating not permitted (/P -64).
+    /// The encryption dictionary is object 7, or
+    /// written into the trailer itself with `in_trailer`.
+    fn rc4_40_pdf(user: &[u8], in_trailer: bool) -> Vec<u8> {
+        let id = *b"squint-fixture-1";
+        let permissions: i32 = -64;
+        let owner = rc4(&md5(&padded(b"owner"))[..5], &padded(user));
+        let key = md5(&[&padded(user)[..], &owner, &permissions.to_le_bytes(), &id].concat())[..5].to_vec();
+        let check = rc4(&key, &PASSWORD_PAD);
+        let object_key = |n: u32| md5(&[&key[..], &n.to_le_bytes()[..3], &[0, 0]].concat())[..10].to_vec();
+        let content = rc4(&object_key(4), CANARY_PAGE);
+        let author = rc4(&object_key(6), b"SQUINT-CANARY-AUTHOR");
+        let encrypt = format!("<</Filter/Standard/V 1/R 2/O {}/U {}/P {permissions}>>", hex(&owner), hex(&check));
+        let ids = format!("/ID[{0}{0}]", hex(&id));
+        if in_trailer {
+            text_document(&content, &hex(&author), vec![], &format!("/Encrypt{encrypt}{ids}"))
+        } else {
+            text_document(&content, &hex(&author), vec![(7, encrypt.into_bytes())], &format!("/Encrypt 7 0 R{ids}"))
+        }
+    }
+
+    /// Documents that are encrypted, each refused in every mode before
+    /// anything is rewritten.
+    fn encrypted_fixtures() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            // Opens in any viewer without a password; lopdf decrypts it, and
+            // a rewrite would come out with the encryption and the
+            // permissions gone.
+            ("rc4_40_empty_user_password", rc4_40_pdf(b"", false)),
+            // Needs a password to open; lopdf loads it as an empty document.
+            ("rc4_40_with_user_password", rc4_40_pdf(b"secret", false)),
+            // A security handler nothing here knows.
+            (
+                "unknown_security_handler",
+                text_document(
+                    b"BT ET",
+                    "(SQUINT-CANARY-AUTHOR)",
+                    vec![(7, b"<</Filter/NoSuchHandler/V 9>>".to_vec())],
+                    "/Encrypt 7 0 R/ID[<00><00>]",
+                ),
+            ),
+            // The standard handler, written into the trailer rather than as
+            // an object of its own, which lopdf does not decrypt through.
+            ("standard_handler_in_the_trailer", rc4_40_pdf(b"", true)),
+        ]
+    }
+
+    /// Documents that are not encrypted, and are rewritten as before.
+    fn unencrypted_fixtures() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("plain_text_document", text_document(CANARY_PAGE, "(SQUINT-CANARY-AUTHOR)", vec![], "")),
+            (
+                "the_word_encrypt_in_a_string_and_a_page",
+                text_document(b"BT /F1 24 Tf 72 700 Td (/Encrypt 7 0 R) Tj ET", "(/Encrypt 7 0 R)", vec![], ""),
+            ),
+        ]
+    }
+
+    /// Documents whose pages do not all load, refused in every mode: the
+    /// rewrite writes only what was loaded, so a page lopdf could not read
+    /// would be missing from the result.
+    fn unloaded_page_fixtures() -> Vec<(&'static str, Vec<u8>)> {
+        let two_pages = |page: Option<&[u8]>| {
+            let mut objects = vec![
+                (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+                (2, b"<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2/MediaBox[0 0 612 792]>>".to_vec()),
+                (3, b"<</Type/Page/Parent 2 0 R>>".to_vec()),
+            ];
+            if let Some(body) = page {
+                objects.push((4, body.to_vec()));
+            }
+            objects.push((5, b"<</Author(SQUINT-CANARY-AUTHOR)>>".to_vec()));
+            hand_written(&objects, "/Root 1 0 R/Info 5 0 R")
+        };
+        vec![
+            ("a_page_not_in_the_file", two_pages(None)),
+            ("a_page_that_does_not_parse", two_pages(Some(b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792"))),
+            (
+                "no_page_tree",
+                hand_written(
+                    &[(1, b"<</Type/Catalog/Pages 9 0 R>>".to_vec()), (5, b"<</Author(SQUINT-CANARY-AUTHOR)>>".to_vec())],
+                    "/Root 1 0 R/Info 5 0 R",
+                ),
+            ),
+        ]
+    }
+
+    const ALL_MODES: [Mode; 3] = [Mode::Strip, Mode::Fast, Mode::Quality];
+
+    /// The fixture that opens without a password is a real encrypted
+    /// document: decrypted with the empty password, its page says what it
+    /// was written to say. Without this, its refusal below could be a
+    /// refusal of a broken file.
+    #[test]
+    fn the_encrypted_fixture_decrypts_with_the_empty_password() {
+        assert_eq!(hex(&md5(b"")), "<D41D8CD98F00B204E9800998ECF8427E>", "test premise: MD5 is wrong");
+        let doc = Document::load_mem(&rc4_40_pdf(b"", false)).unwrap();
+        let pages = doc.get_pages();
+        assert_eq!(pages.len(), 1, "test premise: the page did not load");
+        assert!(has(&doc.get_page_content(pages[&1]), CANARY_PAGE), "test premise: the page did not decrypt");
+    }
+
+    #[test]
+    fn an_encrypted_pdf_is_refused_in_every_mode() {
+        for (name, bytes) in encrypted_fixtures() {
+            for mode in ALL_MODES {
+                match rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)) {
+                    Ok(out) => panic!("{name}: {mode:?} wrote {} bytes from {}", out.data.len(), bytes.len()),
+                    Err(e) => assert!(e.to_string().contains("encrypted"), "{name}: {mode:?} refused for another reason: {e}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unencrypted_pdf_is_not_refused_as_encrypted() {
+        for (name, bytes) in unencrypted_fixtures() {
+            for mode in ALL_MODES {
+                let out = rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI))
+                    .unwrap_or_else(|e| panic!("{name}: {mode:?}: {e}"));
+                let after = Document::load_mem(&out.data).unwrap();
+                let pages = after.get_pages();
+                assert_eq!(pages.len(), 1, "{name}: {mode:?} lost the page");
+                assert!(has(&after.get_page_content(pages[&1]), b") Tj ET"), "{name}: {mode:?} lost the text");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pdf_whose_pages_do_not_all_load_is_refused_in_every_mode() {
+        for (name, bytes) in unloaded_page_fixtures() {
+            for mode in ALL_MODES {
+                match rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)) {
+                    Ok(out) => panic!("{name}: {mode:?} wrote {} bytes from {}", out.data.len(), bytes.len()),
+                    Err(e) => assert!(e.to_string().contains("pages"), "{name}: {mode:?} refused for another reason: {e}"),
+                }
+            }
+        }
+    }
 }
