@@ -484,6 +484,7 @@ pub fn rewrite(
         // save, so a removed reference would leave its target (an annotation's
         // author, an editor's private data) in the file.
         doc.prune_objects();
+        refuse_inline_pictures(&doc)?;
         let attachments = attachment_count(&doc);
         let mut out = Vec::new();
         doc.save_modern(&mut out)
@@ -586,6 +587,354 @@ pub fn rewrite(
         scripts,
         quality_fallback,
     })
+}
+
+/// Refuse, for Strip, a document that draws a picture inline in a content
+/// stream (`BI` … `ID` … `EI`, ISO 32000-1 8.9.7) under a filter that is not
+/// one of the sample filters: a JPEG, JPEG 2000 or JBIG2 picture carries its
+/// metadata inside the data, where nothing here reaches. The standard allows
+/// only DCT among those inline, but a writer can name any filter. A content
+/// stream that cannot be decoded or read to its end is refused too, since an
+/// inline picture in it could not be ruled out.
+///
+/// The content streams are those a reader draws: a page's /Contents, a form
+/// XObject (an annotation's appearance among them), a tiling pattern, and a
+/// Type 3 font's glyph procedures. `lopdf`'s own content parser is not used:
+/// it drops the dictionary of every inline image that has a filter.
+fn refuse_inline_pictures(doc: &Document) -> Result<(), Error> {
+    for id in content_streams(doc) {
+        let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { continue };
+        let found = match stream.decompressed_content_with_limit(MAX_DECODED) {
+            Ok(data) if !names_inline_image(&data) => continue,
+            Ok(data) => inline_filter_refusal(&data),
+            Err(_) => Err(()),
+        };
+        match found {
+            Ok(None) => {}
+            Ok(Some(filter)) => {
+                return Err(Error::Decode(format!(
+                    "a picture drawn inline in this PDF is stored as {}, which squint cannot look inside, so its metadata cannot be shown to be removed",
+                    String::from_utf8_lossy(&filter)
+                )))
+            }
+            Err(()) => {
+                return Err(Error::Decode(
+                    "a content stream in this PDF could not be read to its end, so a picture drawn inline in it cannot be shown to be free of metadata".into(),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every stream the document draws as content: form XObjects and tiling
+/// patterns by their own dictionaries, and whatever a /Contents, /CharProcs
+/// or /AP entry anywhere in the document refers to.
+fn content_streams(doc: &Document) -> BTreeSet<ObjectId> {
+    let mut found = BTreeSet::new();
+    for (id, object) in &doc.objects {
+        match object {
+            Object::Stream(s) => {
+                let subtype = s.dict.get(b"Subtype").and_then(Object::as_name).ok();
+                let pattern = s.dict.get(b"PatternType").and_then(Object::as_i64).ok();
+                if subtype == Some(&b"Form"[..]) || pattern == Some(1) {
+                    found.insert(*id);
+                }
+                content_streams_named(doc, &s.dict, &mut found);
+            }
+            other => content_streams_in(doc, other, &mut found),
+        }
+    }
+    found
+}
+
+/// Add the streams that the dictionaries written inside `object` name as
+/// /Contents, /CharProcs or /AP.
+fn content_streams_in(doc: &Document, object: &Object, found: &mut BTreeSet<ObjectId>) {
+    match object {
+        Object::Array(items) => items.iter().for_each(|o| content_streams_in(doc, o, found)),
+        Object::Dictionary(d) => content_streams_named(doc, d, found),
+        _ => {}
+    }
+}
+
+fn content_streams_named(doc: &Document, dict: &lopdf::Dictionary, found: &mut BTreeSet<ObjectId>) {
+    if let Ok(contents) = dict.get(b"Contents") {
+        found.extend(streams_at(doc, contents, false, 4));
+    }
+    for key in [&b"CharProcs"[..], b"AP"] {
+        if let Ok(value) = dict.get(key) {
+            found.extend(streams_at(doc, value, true, 6));
+        }
+    }
+    dict.iter().for_each(|(_, v)| content_streams_in(doc, v, found));
+}
+
+/// The streams `object` is or refers to, through arrays and, with
+/// `through_dicts`, dictionary values, following at most `hops` steps.
+fn streams_at(doc: &Document, object: &Object, through_dicts: bool, hops: usize) -> Vec<ObjectId> {
+    let Some(hops) = hops.checked_sub(1) else { return Vec::new() };
+    match object {
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(Object::Stream(_)) => vec![*id],
+            Ok(other) => streams_at(doc, other, through_dicts, hops),
+            Err(_) => Vec::new(),
+        },
+        Object::Array(items) => items.iter().flat_map(|o| streams_at(doc, o, through_dicts, hops)).collect(),
+        Object::Dictionary(d) if through_dicts => d.iter().flat_map(|(_, v)| streams_at(doc, v, through_dicts, hops)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Content stream operators (ISO 32000-1, Annex A) other than the three an
+/// inline image is written with.
+const OPERATORS: [&[u8]; 70] = [
+    b"b", b"B", b"b*", b"B*", b"BDC", b"BMC", b"BT", b"BX", b"c", b"cm", b"CS", b"cs", b"d", b"d0", b"d1", b"Do",
+    b"DP", b"EMC", b"ET", b"EX", b"f", b"F", b"f*", b"G", b"g", b"gs", b"h", b"i", b"j", b"J", b"K", b"k", b"l",
+    b"m", b"M", b"MP", b"n", b"q", b"Q", b"re", b"RG", b"rg", b"ri", b"s", b"S", b"SC", b"sc", b"SCN", b"scn",
+    b"sh", b"T*", b"Tc", b"Td", b"TD", b"Tf", b"Tj", b"TJ", b"TL", b"Tm", b"Tr", b"Ts", b"Tw", b"Tz", b"v", b"w",
+    b"W", b"W*", b"y", b"'", b"\"",
+];
+
+fn is_white(b: u8) -> bool {
+    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+}
+
+fn is_delimiter(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+fn is_regular(b: u8) -> bool {
+    !is_white(b) && !is_delimiter(b)
+}
+
+/// Whether `data` holds `BI` as a token of its own anywhere, which every
+/// inline image starts with. Without one there is nothing to parse.
+fn names_inline_image(data: &[u8]) -> bool {
+    data.windows(2).enumerate().any(|(i, w)| {
+        w == b"BI" && (i == 0 || !is_regular(data[i - 1])) && data.get(i + 2).is_none_or(|b| !is_regular(*b))
+    })
+}
+
+/// The first filter, of any inline image in a content stream, that is not
+/// a sample filter; `Ok(None)` when there is none, and `Err` when the stream
+/// cannot be read to its end.
+///
+/// Where an inline image's data ends is not recorded. It is taken to end at
+/// the first `EI` between white space or delimiters after which the content
+/// reads as content up to the next inline image or the end, so the bytes
+/// `EI` inside the data are passed over.
+fn inline_filter_refusal(data: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    let mut scan = ContentScan { data, budget: data.len().saturating_mul(8).saturating_add(4096) };
+    let (mut at, mut compat) = (0, 0);
+    while let Some(after_bi) = scan.segment(at, &mut compat)? {
+        let (filters, start) = scan.inline_dictionary(after_bi)?;
+        if let Some(filter) = filters.into_iter().find(|f| !decodes_to_samples(f)) {
+            return Ok(Some(filter));
+        }
+        at = (start..data.len().saturating_sub(1))
+            .filter(|&p| {
+                data[p..p + 2] == *b"EI"
+                    && !is_regular(data[p - 1])
+                    && data.get(p + 2).is_none_or(|b| !is_regular(*b))
+            })
+            .find(|&p| {
+                let mut trial = compat;
+                scan.segment(p + 2, &mut trial).is_ok()
+            })
+            .ok_or(())?
+            + 2;
+    }
+    Ok(None)
+}
+
+/// A value an operand or an inline image's dictionary holds, as far as the
+/// scan needs to know it.
+enum Operand {
+    Name(Vec<u8>),
+    Array(Vec<Operand>),
+    Other,
+}
+
+enum Token<'a> {
+    Operand(Operand),
+    Keyword(&'a [u8]),
+}
+
+/// A reader of content stream syntax, bounded by a number of tokens so that
+/// trying where an inline image ends cannot run away.
+struct ContentScan<'a> {
+    data: &'a [u8],
+    budget: usize,
+}
+
+impl<'a> ContentScan<'a> {
+    fn skip_space(&self, mut i: usize) -> usize {
+        loop {
+            while self.data.get(i).is_some_and(|b| is_white(*b)) {
+                i += 1;
+            }
+            if self.data.get(i) != Some(&b'%') {
+                return i;
+            }
+            while self.data.get(i).is_some_and(|b| *b != b'\n' && *b != b'\r') {
+                i += 1;
+            }
+        }
+    }
+
+    fn regular_end(&self, mut i: usize) -> usize {
+        while self.data.get(i).is_some_and(|b| is_regular(*b)) {
+            i += 1;
+        }
+        i
+    }
+
+    /// Read operators and operands from `i` up to the next `BI`, returning
+    /// where its dictionary starts, or `None` at the end of the stream. An
+    /// operator this does not know, outside a `BX`/`EX` section, or anything
+    /// that is not content syntax, is an error.
+    fn segment(&mut self, mut i: usize, compat: &mut usize) -> Result<Option<usize>, ()> {
+        loop {
+            i = self.skip_space(i);
+            if i >= self.data.len() {
+                return Ok(None);
+            }
+            let (token, end) = self.token(i, 0).ok_or(())?;
+            i = end;
+            match token {
+                Token::Operand(_) => {}
+                Token::Keyword(b"BI") => return Ok(Some(i)),
+                Token::Keyword(b"BX") => *compat += 1,
+                Token::Keyword(b"EX") => *compat = compat.saturating_sub(1),
+                Token::Keyword(word) if OPERATORS.contains(&word) || (*compat > 0 && word != b"ID" && word != b"EI") => {}
+                Token::Keyword(_) => return Err(()),
+            }
+        }
+    }
+
+    /// An inline image's dictionary from `i` to its `ID`: the filters it
+    /// names, and where its data starts, after the one white-space byte that
+    /// follows `ID`.
+    fn inline_dictionary(&mut self, mut i: usize) -> Result<(Vec<Vec<u8>>, usize), ()> {
+        let mut filters = Vec::new();
+        loop {
+            i = self.skip_space(i);
+            let (key, end) = self.token(i, 0).ok_or(())?;
+            i = end;
+            let key = match key {
+                Token::Keyword(b"ID") => break,
+                Token::Operand(Operand::Name(key)) => key,
+                _ => return Err(()),
+            };
+            i = self.skip_space(i);
+            let (Token::Operand(value), end) = self.token(i, 0).ok_or(())? else { return Err(()) };
+            i = end;
+            if key == b"F" || key == b"Filter" {
+                match value {
+                    Operand::Name(n) => filters.push(n),
+                    Operand::Array(items) => {
+                        for item in items {
+                            let Operand::Name(n) = item else { return Err(()) };
+                            filters.push(n);
+                        }
+                    }
+                    Operand::Other => return Err(()),
+                }
+            }
+        }
+        // `i` is just past `ID`, and the data starts one white-space byte on.
+        match self.data.get(i) {
+            Some(b) if is_white(*b) => Ok((filters, i + 1)),
+            _ => Err(()),
+        }
+    }
+
+    /// One token starting at `i`: an operand, read whole when it is an
+    /// array or a dictionary, or a keyword. `None` for what is not content
+    /// syntax.
+    fn token(&mut self, i: usize, depth: usize) -> Option<(Token<'a>, usize)> {
+        self.budget = self.budget.checked_sub(1)?;
+        if depth > 32 {
+            return None;
+        }
+        let data = self.data;
+        match *data.get(i)? {
+            b'/' => {
+                let end = self.regular_end(i + 1);
+                Some((Token::Operand(Operand::Name(data[i + 1..end].to_vec())), end))
+            }
+            b'(' => Some((Token::Operand(Operand::Other), self.string_end(i)?)),
+            b'<' if data.get(i + 1) == Some(&b'<') => self.dictionary(i + 2, depth),
+            b'<' => {
+                let close = i + 1 + data[i + 1..].iter().position(|b| *b == b'>')?;
+                let hex = data[i + 1..close].iter().all(|b| b.is_ascii_hexdigit() || is_white(*b));
+                hex.then_some((Token::Operand(Operand::Other), close + 1))
+            }
+            b'[' => self.array(i + 1, depth),
+            b')' | b'>' | b']' | b'{' | b'}' => None,
+            _ => {
+                let end = self.regular_end(i);
+                let word = &data[i..end];
+                let operand = is_number(word) || matches!(word, b"true" | b"false" | b"null");
+                Some((if operand { Token::Operand(Operand::Other) } else { Token::Keyword(word) }, end))
+            }
+        }
+    }
+
+    fn array(&mut self, mut i: usize, depth: usize) -> Option<(Token<'a>, usize)> {
+        let mut items = Vec::new();
+        loop {
+            i = self.skip_space(i);
+            if *self.data.get(i)? == b']' {
+                return Some((Token::Operand(Operand::Array(items)), i + 1));
+            }
+            let (Token::Operand(item), end) = self.token(i, depth + 1)? else { return None };
+            items.push(item);
+            i = end;
+        }
+    }
+
+    fn dictionary(&mut self, mut i: usize, depth: usize) -> Option<(Token<'a>, usize)> {
+        loop {
+            i = self.skip_space(i);
+            if self.data.get(i..i + 2)? == b">>" {
+                return Some((Token::Operand(Operand::Other), i + 2));
+            }
+            let (Token::Operand(_), end) = self.token(i, depth + 1)? else { return None };
+            i = end;
+        }
+    }
+
+    /// Where the literal string opening at `i` ends, balanced parentheses
+    /// and backslash escapes taken into account.
+    fn string_end(&self, i: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut j = i;
+        loop {
+            match *self.data.get(j)? {
+                b'\\' => j += 1,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+}
+
+/// Whether a token is a number: an optional sign, then digits with at most
+/// one decimal point among them.
+fn is_number(word: &[u8]) -> bool {
+    let digits = word.strip_prefix(b"+").or_else(|| word.strip_prefix(b"-")).unwrap_or(word);
+    digits.iter().any(u8::is_ascii_digit)
+        && digits.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+        && digits.iter().filter(|b| **b == b'.').count() <= 1
 }
 
 /// Draw a picture smaller, through the same filter every other cap here uses.
