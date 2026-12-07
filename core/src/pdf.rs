@@ -260,12 +260,16 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
     // rather than guessed at.
     let components = colour_components(doc, stream.dict.get(b"ColorSpace").ok()?)?;
     match filter {
-        // The stream is a JPEG exactly as it would be on disk, so it goes
-        // through the same decoder every other JPEG here does. Its own
+        // DCTDecode alone: the stream is a JPEG exactly as it would be on
+        // disk, so it goes through the same decoder every other JPEG here
+        // does. Under another filter it is not, and is left alone. Its own
         // channel count must be the colour space's, /DecodeParms, whose
         // /ColorTransform says how a reader takes three channels, must be
         // absent, and readers must agree on what its three channels are.
         Some(b"DCTDecode") => {
+            if filter_names(doc, &stream.dict)?.len() != 1 {
+                return None;
+            }
             let markers = jpeg_markers(&stream.content)?;
             let agreed = components != 3 || readers_agree(&markers);
             if stream.dict.has(b"DecodeParms") || markers.ids.len() != components || !agreed {
@@ -1437,7 +1441,8 @@ fn refresh_file_id(doc: &mut Document) {
 /// inside a document, the way a JPEG Strip does, leaving each scan byte for
 /// byte. A scanner or img2pdf stores a photograph as its whole JPEG file, GPS
 /// and camera serial included; ReportLab and qpdf wrap it in ASCII or Flate
-/// first. Outer filters are undone and the stripped JPEG is stored bare.
+/// first. Outer filters are undone, each as a content stream's are
+/// (`undo_filters`), and the stripped JPEG is stored bare.
 ///
 /// JPEG 2000 pictures lose their XML, UUID and other non-picture boxes and
 /// their codestream comments the same way.
@@ -1490,24 +1495,21 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
 
     let mut stripped = 0;
     for (id, filters) in work {
-        let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut) else { continue };
+        let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { continue };
         let outer = &filters[..filters.len() - 1];
         let jpeg = if outer.is_empty() {
-            stream.content.clone()
+            Some(stream.content.clone())
         } else {
-            let mut wrapper = lopdf::Dictionary::new();
-            wrapper.set("Filter", Object::Array(outer.iter().map(|n| Object::Name(n.clone())).collect()));
-            if let (1, Ok(Object::Array(params))) = (outer.len(), stream.dict.get(b"DecodeParms")) {
-                if let Some(Object::Dictionary(first)) = params.first() {
-                    wrapper.set("DecodeParms", first.clone());
-                }
-            }
-            match lopdf::Stream::new(wrapper, stream.content.clone()).decompressed_content_with_limit(MAX_DECODED) {
-                Ok(bytes) => bytes,
-                Err(_) if strict => return Err(unreadable()),
-                Err(_) => continue,
-            }
+            filter_chain(doc, &stream.dict)
+                .and_then(|(_, params)| undo_filters(&stream.content, outer, &params[..outer.len()], MAX_DECODED))
         };
+        let Some(jpeg) = jpeg else {
+            if strict {
+                return Err(unreadable());
+            }
+            continue;
+        };
+        let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut) else { continue };
         let last = &filters[filters.len() - 1];
         let clean = if last == b"JPXDecode" {
             match strip_jpx(&jpeg) {
@@ -1571,8 +1573,7 @@ fn names_coded_picture(doc: &Document, dict: &lopdf::Dictionary) -> bool {
 
 /// Decoded size allowed for a stream, against one built to expand without
 /// limit: a stream declares its own length and a file may declare anything.
-/// A content stream's filters share it; a picture's outer filters each have
-/// it.
+/// All of a stream's filters share it.
 const MAX_DECODED: usize = 512 * 1024 * 1024;
 
 /// Filters whose output is image samples and nothing else, so a picture whose
@@ -1784,9 +1785,6 @@ fn followed<'a>(doc: &'a Document, dict: &'a lopdf::Dictionary, key: &[u8]) -> O
     doc.dereference(dict.get(key).ok()?).ok().map(|(_, o)| o)
 }
 
-/// Filters lopdf undoes, by the names a stream's dictionary gives them.
-const UNDONE: [&[u8]; 5] = [b"FlateDecode", b"LZWDecode", b"ASCII85Decode", b"ASCIIHexDecode", b"RunLengthDecode"];
-
 /// The most filters a stream may name, lopdf's own limit.
 const MAX_FILTERS: usize = 16;
 
@@ -1798,8 +1796,8 @@ const MAX_FILTERS: usize = 16;
 /// takes /Filter only as a name or an array of names, and treats parameters
 /// it cannot read as none. So a stream with /F or /DP is not read, the
 /// filters and their parameters are resolved here, and a filter or a
-/// predictor that is not undone here, or a value that does not resolve,
-/// gives `None`. A /Filter of null or an empty array is no filter at all.
+/// predictor that is not undone here (`undo_filter`), or a value that does
+/// not resolve, gives `None`. A /Filter of null or an empty array is no filter at all.
 fn decoded(doc: &Document, stream: &lopdf::Stream) -> Option<Vec<u8>> {
     decoded_within(doc, stream, MAX_DECODED)
 }
@@ -1828,7 +1826,7 @@ fn filter_chain(doc: &Document, dict: &lopdf::Dictionary) -> Option<(Vec<Vec<u8>
     if filters.is_empty() {
         return Some((filters, Vec::new()));
     }
-    if filters.len() > MAX_FILTERS || !filters.iter().all(|f| UNDONE.contains(&f.as_slice())) {
+    if filters.len() > MAX_FILTERS {
         return None;
     }
     let params = decode_params(doc, dict, filters.len(), as_array)?;
