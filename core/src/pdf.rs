@@ -442,6 +442,38 @@ fn drop_usage_rights(doc: &mut Document) {
     }
 }
 
+/// Refuse a document the rewrite would not write back whole.
+///
+/// An encrypted one, first. `lopdf` decrypts a document that opens with the
+/// empty user password and drops its /Encrypt as it does, and the save then
+/// writes it in the clear, its password and permissions gone. One it cannot
+/// decrypt (a user password, a security handler it does not know, an
+/// encryption dictionary in the trailer itself) it loads with no objects but
+/// the encryption dictionary, and the save writes a file with no pages. The
+/// first is caught by the decryption `lopdf` records, the second by the
+/// /Encrypt it leaves in the trailer.
+///
+/// Then a document whose pages did not all load, however that came about:
+/// no catalog leading to a page tree, or a page the tree names whose
+/// dictionary is not there to read. The save writes only what was loaded, so
+/// such a page would be missing from the result. `lopdf` keeps a slot for a
+/// page it could not load and never consults /Count, so the pages are checked
+/// one by one rather than counted.
+fn refuse_unless_whole(doc: &Document) -> Result<(), Error> {
+    if doc.trailer.has(b"Encrypt") || doc.encryption_state.is_some() {
+        return Err(Error::Decode(
+            "this PDF is encrypted, and a rewrite would remove its password and permissions or lose its pages".into(),
+        ));
+    }
+    let tree = doc.catalog().and_then(|c| c.get(b"Pages")).and_then(|p| doc.dereference(p)).and_then(|(_, p)| p.as_dict());
+    if tree.is_err() || doc.page_iter().any(|page| doc.get_dictionary(page).is_err()) {
+        return Err(Error::Decode(
+            "not all the pages of this PDF could be read, and a rewrite would lose the ones that could not".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Re-encode the pictures inside a PDF, and remove what the document discloses.
 ///
 /// `max_dpi` caps resolution, judged against the widest page. `mode` decides
@@ -457,6 +489,7 @@ pub fn rewrite(
 ) -> Result<Rewritten, Error> {
     let mut doc = Document::load_mem(bytes)
         .map_err(|e| Error::Decode(format!("this PDF could not be read: {e}")))?;
+    refuse_unless_whole(&doc)?;
 
     // Any rewrite invalidates a digital signature, Strip included, and the
     // signature itself names the signer, the place and the time. Writing the
