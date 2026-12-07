@@ -261,9 +261,10 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
     }
 
     match filter {
-        // The stream is a JPEG exactly as it would be on disk, so it goes
-        // through the same decoder every other JPEG here does.
-        Some(b"DCTDecode") => Image::decode(&stream.content).ok(),
+        // Once any filter before it is undone, the stream is a JPEG exactly
+        // as it would be on disk, so it goes through the same decoder every
+        // other JPEG here does.
+        Some(b"DCTDecode") => Image::decode(&format_bytes(doc, stream)?).ok(),
         // Raw samples, possibly deflated. Only the two colour spaces a scanner
         // produces are read; anything indexed, separated or in a colour space
         // this cannot name is left alone rather than guessed at.
@@ -289,6 +290,25 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
     }
 }
 
+/// Whether a stream's /Subtype, followed through a reference, is /Image.
+fn is_image(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    matches!(dict.get(b"Subtype").and_then(|s| doc.dereference(s)), Ok((_, Object::Name(n))) if n == b"Image")
+}
+
+/// The bytes a picture's last filter reads: its content with every filter
+/// before the last undone (`undo_outer`). A single filter reads the content
+/// as it is.
+fn format_bytes<'a>(doc: &Document, stream: &'a lopdf::Stream) -> Option<std::borrow::Cow<'a, [u8]>> {
+    let filters = filter_names(doc, &stream.dict)?;
+    let (_, outer) = filters.split_last()?;
+    if outer.is_empty() {
+        return Some(std::borrow::Cow::Borrowed(&stream.content));
+    }
+    let mut params = filter_params(doc, &stream.dict, filters.len())?;
+    params.pop();
+    undo_outer(doc, &stream.content, outer, &params).map(std::borrow::Cow::Owned)
+}
+
 /// The image XObjects that carry a picture, in the order they sit in the file.
 ///
 /// Two kinds of image are not pictures. A stencil mask (`/ImageMask true`)
@@ -303,13 +323,7 @@ fn image_candidates(doc: &Document) -> Vec<ObjectId> {
     let mut pictures = Vec::new();
     for (id, object) in doc.objects.iter() {
         let Ok(stream) = object.as_stream() else { continue };
-        let is_image = stream
-            .dict
-            .get(b"Subtype")
-            .and_then(|o| o.as_name())
-            .map(|n| n == b"Image")
-            .unwrap_or(false);
-        if !is_image {
+        if !is_image(doc, &stream.dict) {
             continue;
         }
         for key in [&b"SMask"[..], b"Mask"] {
@@ -1048,6 +1062,10 @@ fn refresh_file_id(doc: &mut Document) {
 /// it was looked inside and stays whole without what the globals lose, and
 /// nothing else in the file refers to it. Returns the number of pictures and
 /// globals streams that lost metadata.
+///
+/// Each stream is decoded once to decide what happens to it, keeping only
+/// that decision, and once more when it is written, so one stream's bytes
+/// are held at a time however many the file has.
 fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error> {
     let survey = survey_streams(doc, strict)?;
     let mut globals = plan_globals(doc, &survey.named, strict)?;
@@ -1057,7 +1075,9 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
         match plan_picture(doc, &picture, &globals) {
             Ok(clean) => {
                 looked_inside.insert(picture.id);
-                rewrites.extend(clean.map(|clean| (picture, clean)));
+                if clean.is_some() {
+                    rewrites.push(picture);
+                }
             }
             Err(e) => refuse_if(strict, || e)?,
         }
@@ -1069,28 +1089,30 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
         }
     }
     for id in kept_whole {
-        if globals.get(&id).is_some_and(|g| g.changed) {
+        if globals.get(&id).is_some_and(|g| !g.removed.is_empty()) {
             refuse_if(strict, globals_in_use)?;
             globals.remove(&id);
         }
     }
-    Ok(write_plans(doc, globals, rewrites))
+    write_plans(doc, &globals, rewrites)
 }
 
 /// Store each globals stream that loses segments, and each picture that
-/// loses metadata, with its other filters undone. One found under a filter
-/// that compresses is stored under Flate when Flate makes it smaller, so it
-/// is not written out larger than it was found; otherwise a globals stream
-/// is stored unfiltered and a picture under its last filter alone. Returns
-/// how many.
-fn write_plans(doc: &mut Document, globals: BTreeMap<ObjectId, Globals>, pictures: Vec<(Picture, Vec<u8>)>) -> usize {
+/// loses metadata, with its other filters undone, decoding and stripping
+/// each again as it is written. One found under a filter that compresses
+/// is stored under Flate when Flate makes it smaller, so it is not written
+/// out larger than it was found; otherwise a globals stream is stored
+/// unfiltered and a picture under its last filter alone. Returns how many.
+///
+/// No stream is in more than one plan and none is written before it is
+/// decoded here, so each decodes as it did when it was planned. `Err` if
+/// one does not.
+fn write_plans(doc: &mut Document, globals: &BTreeMap<ObjectId, Globals>, pictures: Vec<Picture>) -> Result<usize, Error> {
     let mut written = 0;
-    for (id, plan) in globals {
-        if !plan.changed {
-            continue;
-        }
+    for (&id, plan) in globals.iter().filter(|(_, g)| !g.removed.is_empty()) {
+        let (kept, _, _) = globals_kept(doc, id)?;
         if let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut) {
-            stream.set_plain_content(plan.kept);
+            stream.set_plain_content(kept);
             if plan.compressed {
                 // Leaves the stream unfiltered when Flate would not shrink it.
                 let _ = stream.compress();
@@ -1098,18 +1120,19 @@ fn write_plans(doc: &mut Document, globals: BTreeMap<ObjectId, Globals>, picture
             written += 1;
         }
     }
-    for (picture, clean) in pictures {
+    for picture in pictures {
+        let clean = plan_picture(doc, &picture, globals)?.ok_or_else(unreadable_picture)?;
         let (Ok(stream), Some(last)) = (doc.get_object_mut(picture.id).and_then(Object::as_stream_mut), picture.filters.last()) else {
             continue;
         };
-        let smaller = if picture.filters.iter().any(|f| compresses(f)) { deflated(&clean) } else { None };
-        let (filter, params, content) = match smaller {
-            Some(smaller) => (
+        let (content, flate) = stored(clean, picture.filters.iter().any(|f| compresses(f)));
+        let (filter, params) = if flate {
+            (
                 Object::Array(vec![Object::Name(b"FlateDecode".to_vec()), Object::Name(last.clone())]),
                 picture.params.map(|params| Object::Array(vec![Object::Null, params])),
-                smaller,
-            ),
-            None => (Object::Name(last.clone()), picture.params, clean),
+            )
+        } else {
+            (Object::Name(last.clone()), picture.params)
         };
         stream.dict.set("Filter", filter);
         match params {
@@ -1121,14 +1144,20 @@ fn write_plans(doc: &mut Document, globals: BTreeMap<ObjectId, Globals>, picture
         stream.set_content(content);
         written += 1;
     }
-    written
+    Ok(written)
 }
 
-/// `content` under Flate, when that makes it smaller.
-fn deflated(content: &[u8]) -> Option<Vec<u8>> {
-    let mut stream = lopdf::Stream::new(lopdf::Dictionary::new(), content.to_vec());
-    stream.compress().ok()?;
-    stream.dict.has(b"Filter").then_some(stream.content)
+/// `clean` under Flate when `compress` and Flate makes it smaller, and
+/// whether it is; otherwise `clean` as it is. Takes the bytes, so they are
+/// not copied.
+fn stored(clean: Vec<u8>, compress: bool) -> (Vec<u8>, bool) {
+    let mut stream = lopdf::Stream::new(lopdf::Dictionary::new(), clean);
+    if compress {
+        // Leaves the stream unfiltered when Flate would not shrink it.
+        let _ = stream.compress();
+    }
+    let flate = stream.dict.has(b"Filter");
+    (stream.content, flate)
 }
 
 /// Filters that store their input in fewer bytes, as against those that
@@ -1192,10 +1221,24 @@ impl Jbig2Refusal {
     }
 }
 
+fn external_data() -> Error {
+    Error::Decode(
+        "a stream inside this PDF takes its data from a file outside it, which squint cannot look inside, so its metadata cannot be shown to be removed".into(),
+    )
+}
+
 /// What a walk over every stream finds before anything is decided: the
 /// pictures to look inside, every /JBIG2Globals stream named anywhere, and
-/// each stream that may decode JBIG2 (one of its filters is JBIG2Decode, or
-/// its filters do not read) with the globals streams it names.
+/// each stream that may decode JBIG2 with the globals streams it names: one
+/// of its filters is JBIG2Decode, its filters do not read, or its data is an
+/// external file, which is never looked inside.
+///
+/// A picture is a stream whose /Subtype is /Image and which has a filter
+/// (with none it is bare samples, with nowhere to hold metadata), or any
+/// stream with a picture format among its filters or filters that do not
+/// read, whatever its dictionary calls it. A stream named as /JBIG2Globals
+/// is planned as globals only, so no stream is in two plans and none that
+/// is kept whole for its globals use is rewritten as a picture.
 #[derive(Default)]
 struct Survey {
     pictures: Vec<Picture>,
@@ -1211,18 +1254,28 @@ fn survey_streams(doc: &Document, strict: bool) -> Result<Survey, Error> {
         if !readable {
             refuse_if(strict, unreadable_picture)?;
         }
+        let external = stream.dict.has(b"F");
+        if external {
+            refuse_if(strict, external_data)?;
+        }
         let filters = if stream.dict.has(b"Filter") { filter_names(doc, &stream.dict) } else { Some(Vec::new()) };
-        if !named.is_empty() && filters.as_ref().is_none_or(|f| f.iter().any(|n| n == b"JBIG2Decode")) {
+        if !named.is_empty() && (external || filters.as_ref().is_none_or(|f| f.iter().any(|n| n == b"JBIG2Decode"))) {
             survey.jbig2.push((id, named.clone()));
         }
         survey.named.extend(named);
-        let is_image = stream.dict.get(b"Subtype").and_then(|o| o.as_name()).map(|n| n == b"Image").unwrap_or(false);
-        // No filter: the stream is bare samples, with nowhere to hold metadata.
-        if is_image && stream.dict.has(b"Filter") {
+        let formatted = filters.as_ref().is_none_or(|f| f.iter().any(|n| is_picture_format(n)));
+        if !external && (formatted || (is_image(doc, &stream.dict) && stream.dict.has(b"Filter"))) {
             survey.pictures.extend(to_look_inside(doc, id, &stream.dict, filters, strict)?);
         }
     }
+    survey.pictures.retain(|p| !survey.named.contains(&p.id));
     Ok(survey)
+}
+
+/// Filters whose output is a picture format that can carry metadata. The
+/// short name is the inline-image abbreviation, which a stream may use too.
+fn is_picture_format(filter: &[u8]) -> bool {
+    matches!(filter, b"DCTDecode" | b"DCT" | b"JPXDecode" | b"JBIG2Decode")
 }
 
 /// The picture to look inside, when its last filter is DCTDecode, JPXDecode
@@ -1349,42 +1402,173 @@ fn outer_params(doc: &Document, filter: &[u8], given: Option<&Object>) -> Option
 
 /// `content` with `filters` undone in decoding order, each with the
 /// parameters at its position in `params`. `None` when a filter or its
-/// parameters are not ones undone here (`outer_params`), or the bytes do not
-/// decode within `MAX_DECODED`.
+/// parameters are not ones undone here (`outer_params`), a filter's data
+/// does not reach its end (`undo_one`), or the bytes do not decode within
+/// `MAX_DECODED`.
 fn undo_outer(doc: &Document, content: &[u8], filters: &[Vec<u8>], params: &[Option<Object>]) -> Option<Vec<u8>> {
-    if filters.is_empty() {
-        return Some(content.to_vec());
-    }
     if params.len() != filters.len() {
         return None;
     }
-    let resolved = filters.iter().zip(params).map(|(f, p)| outer_params(doc, f, p.as_ref())).collect::<Option<Vec<_>>>()?;
-    let mut wrapper = lopdf::Dictionary::new();
-    wrapper.set("Filter", Object::Array(filters.iter().map(|n| Object::Name(n.clone())).collect()));
-    wrapper.set("DecodeParms", Object::Array(resolved));
-    lopdf::Stream::new(wrapper, content.to_vec()).decompressed_content_with_limit(MAX_DECODED).ok()
+    let mut bytes = content.to_vec();
+    for (filter, given) in filters.iter().zip(params) {
+        bytes = undo_one(filter, outer_params(doc, filter, given.as_ref())?, bytes)?;
+    }
+    Some(bytes)
 }
 
-/// Decoded size allowed for one picture's outer filters, against a stream
-/// built to expand without limit.
+/// `input` with one filter undone through lopdf, with `params` as
+/// `outer_params` gives them. lopdf hands back whatever came out before an
+/// error or the end of the bytes, and inflates again as raw deflate when
+/// zlib fails at once, so a stream cut short or damaged would pass as a
+/// shorter one; `None` unless the data reaches the end its filter marks
+/// (`reaches_end`) and, for Flate, the zlib stream is whole
+/// (`zlib_intact`). The checksum covers the bytes before any predictor, so
+/// a stream with one is inflated twice.
+fn undo_one(filter: &[u8], params: Object, input: Vec<u8>) -> Option<Vec<u8>> {
+    if !reaches_end(filter, &params, &input) {
+        return None;
+    }
+    let mut dict = lopdf::Dictionary::new();
+    dict.set("Filter", Object::Name(filter.to_vec()));
+    let mut stream = lopdf::Stream::new(dict, input);
+    if filter == b"FlateDecode" {
+        let inflated = stream.decompressed_content_with_limit(MAX_DECODED).ok()?;
+        if !zlib_intact(&stream.content, &inflated) {
+            return None;
+        }
+        let predictor = params.as_dict().ok().and_then(|p| p.get(b"Predictor").ok()).and_then(|p| p.as_i64().ok());
+        if predictor.is_none_or(|p| p == 1) {
+            return Some(inflated);
+        }
+    }
+    stream.dict.set("DecodeParms", params);
+    stream.decompressed_content_with_limit(MAX_DECODED).ok()
+}
+
+/// Whether `input` runs to the end its filter marks (ISO 32000-1 7.4): LZW
+/// to its end-of-data code, RunLength to its end-of-data byte, ASCII hex to
+/// `>`, and base-85 to `~>` with nothing before it that is not base-85.
+/// Flate's end is its checksum, checked once it is inflated.
+fn reaches_end(filter: &[u8], params: &Object, input: &[u8]) -> bool {
+    match filter {
+        b"LZWDecode" => {
+            let early = params.as_dict().ok().and_then(|p| p.get(b"EarlyChange").ok()).and_then(|e| e.as_i64().ok());
+            lzw_ends(input, early != Some(0))
+        }
+        b"RunLengthDecode" => run_length_ends(input),
+        b"ASCIIHexDecode" => input.contains(&b'>'),
+        b"ASCII85Decode" => {
+            let digit = |c: u8| c.is_ascii_whitespace() || c == b'z' || (b'!'..=b'u').contains(&c);
+            input.iter().position(|&c| !digit(c)).is_some_and(|end| input[end..].starts_with(b"~>"))
+        }
+        _ => true,
+    }
+}
+
+/// Whether `stored` is a zlib stream (RFC 1950) that ends with the checksum
+/// of `inflated`: a header naming deflate, a window zlib allows and no
+/// preset dictionary, and the Adler-32 of `inflated` as its last four
+/// bytes, or its last four before trailing white space.
+fn zlib_intact(stored: &[u8], inflated: &[u8]) -> bool {
+    let &[method, flags, ..] = stored else { return false };
+    let header = method & 0x0F == 8 && method >> 4 <= 7 && flags & 0x20 == 0 && u16::from_be_bytes([method, flags]) % 31 == 0;
+    let sum = adler32(inflated).to_be_bytes();
+    header && (stored.ends_with(&sum) || stored.trim_ascii_end().ends_with(&sum))
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let (mut a, mut b) = (1u32, 0u32);
+    // The most bytes that can be summed before `b` could overflow.
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
+    }
+    (b << 16) | a
+}
+
+/// Whether RunLength data reaches its end-of-data byte (128) with every
+/// run before it whole.
+fn run_length_ends(input: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(&length) = input.get(at) {
+        match length {
+            128 => return true,
+            0..=127 => at += usize::from(length) + 2,
+            _ => at += 2,
+        }
+    }
+    false
+}
+
+/// Whether LZW data (ISO 32000-1 7.4.4.2) reaches its end-of-data code
+/// (257) with every code before it one the table holds. The decoder adds
+/// an entry for each code but the first after a clear-table code (256), up
+/// to 4096, and the code width grows from 9 to 12 bits as it does, one code
+/// early when `early`. Only the widths are followed, not the table's
+/// strings.
+fn lzw_ends(input: &[u8], early: bool) -> bool {
+    const CLEAR: u32 = 256;
+    const END: u32 = 257;
+    let (mut at, mut next, mut width, mut first) = (0usize, 258u32, 9usize, true);
+    while let Some(code) = read_bits(input, at, width) {
+        at += width;
+        match code {
+            CLEAR => (next, width, first) = (258, 9, true),
+            END => return true,
+            code if (first && code > END) || code > next => return false,
+            _ => {
+                if !first && next < 4096 {
+                    next += 1;
+                    if next + u32::from(early) >= 1 << width && width < 12 {
+                        width += 1;
+                    }
+                }
+                first = false;
+            }
+        }
+    }
+    false
+}
+
+/// The `width` bits (at most 12) of `data` from bit `at`, most significant
+/// first, or `None` past the end.
+fn read_bits(data: &[u8], at: usize, width: usize) -> Option<u32> {
+    if at.checked_add(width)? > data.len().checked_mul(8)? {
+        return None;
+    }
+    let window = (0..3).fold(0u32, |w, i| (w << 8) | u32::from(*data.get(at / 8 + i).unwrap_or(&0)));
+    Some((window >> (24 - at % 8 - width)) & ((1 << width) - 1))
+}
+
+/// Decoded size allowed for each filter a stream's bytes are undone through,
+/// against a stream built to expand without limit.
 const MAX_DECODED: usize = 512 * 1024 * 1024;
 
 /// Every /JBIG2Globals stream a stream's decode parameters name, at any
 /// position (ISO 32000-1 7.4.7, Table 12), and whether every such entry
-/// names a stream. A stream named where no filter reads it is still written
-/// out with the file.
+/// names a stream. The parameters looked in are /DecodeParms, the
+/// /FDecodeParms an external file is decoded with, and the misspelt
+/// /DecodeParams some writers use. A stream named where no filter reads it
+/// is still written out with the file.
 fn globals_named(doc: &Document, dict: &lopdf::Dictionary) -> (Vec<ObjectId>, bool) {
-    let entries: Vec<&Object> = match dict.get(b"DecodeParms").and_then(|p| doc.dereference(p)) {
-        Ok((_, Object::Array(list))) => list.iter().collect(),
-        Ok((_, other)) => vec![other],
-        Err(_) => Vec::new(),
-    };
     let mut named = Vec::new();
     let mut readable = true;
-    for entry in entries {
-        match globals_entry(doc, Some(entry)) {
-            Some(id) => named.extend(id),
-            None => readable = false,
+    for key in [&b"DecodeParms"[..], b"FDecodeParms", b"DecodeParams"] {
+        let entries: Vec<&Object> = match dict.get(key).and_then(|p| doc.dereference(p)) {
+            Ok((_, Object::Array(list))) => list.iter().collect(),
+            Ok((_, other)) => vec![other],
+            Err(_) => Vec::new(),
+        };
+        for entry in entries {
+            match globals_entry(doc, Some(entry)) {
+                Some(id) => named.extend(id),
+                None => readable = false,
+            }
         }
     }
     (named, readable)
@@ -1431,13 +1615,11 @@ fn referenced_elsewhere(doc: &Document, globals: &BTreeSet<ObjectId>) -> BTreeSe
     found
 }
 
-/// A globals stream's segments once its comments are gone, the numbers of
-/// the segments it loses, whether it loses any, and whether it was found
-/// under a filter that compresses.
+/// What happens to a globals stream: the numbers of the segments it loses,
+/// none when it is left as it is, and whether it was found under a filter
+/// that compresses.
 struct Globals {
-    kept: Vec<u8>,
     removed: BTreeSet<u32>,
-    changed: bool,
     compressed: bool,
 }
 
@@ -1447,18 +1629,23 @@ struct Globals {
 fn plan_globals(doc: &Document, named: &BTreeSet<ObjectId>, strict: bool) -> Result<BTreeMap<ObjectId, Globals>, Error> {
     let mut plans = BTreeMap::new();
     for &id in named {
-        let plan = globals_content(doc, id).ok_or_else(unreadable_picture).and_then(|(bytes, compressed)| {
-            let (kept, removed) = strip_jbig2(&bytes, &BTreeSet::new()).map_err(|why| why.refusal("globals stream"))?;
-            Ok(Globals { changed: kept != bytes, kept, removed, compressed })
-        });
-        match plan {
-            Ok(plan) => {
-                plans.insert(id, plan);
+        match globals_kept(doc, id) {
+            Ok((_, removed, compressed)) => {
+                plans.insert(id, Globals { removed, compressed });
             }
             Err(e) => refuse_if(strict, || e)?,
         }
     }
     Ok(plans)
+}
+
+/// A globals stream's segments once its comments are gone, the numbers of
+/// those removed, and whether one of its filters compresses. `Err` with the
+/// reason when it does not decode or walk.
+fn globals_kept(doc: &Document, id: ObjectId) -> Result<(Vec<u8>, BTreeSet<u32>, bool), Error> {
+    let (bytes, compressed) = globals_content(doc, id).ok_or_else(unreadable_picture)?;
+    let (kept, removed) = strip_jbig2(&bytes, &BTreeSet::new()).map_err(|why| why.refusal("globals stream"))?;
+    Ok((kept, removed, compressed))
 }
 
 /// The decoded bytes of a globals stream, its own filters undone, and
