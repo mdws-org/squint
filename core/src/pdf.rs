@@ -2619,6 +2619,56 @@ mod tests {
         [header, comment].concat()
     }
 
+    /// Where pdf.js's JavaScript decoder ends the header of the segment at
+    /// the start of `data` when its referred-to byte is exactly 7, which it
+    /// reads as the long form: the count is the four bytes from that byte on
+    /// with the top three bits cleared, then come (count + 7) >> 3 retain
+    /// bytes, the referred-to numbers one, two or four bytes wide as the
+    /// segment's number is at most 256, at most 65536 or larger, the page
+    /// association and the four-byte data length.
+    fn pdfjs_long_form_header_end(data: &[u8]) -> usize {
+        let number = u32::from_be_bytes(data[0..4].try_into().unwrap());
+        let count = (u32::from_be_bytes(data[5..9].try_into().unwrap()) & 0x1FFF_FFFF) as usize;
+        let width = match number {
+            0..=256 => 1,
+            257..=65536 => 2,
+            _ => 4,
+        };
+        let page = if data[4] & 0x40 != 0 { 4 } else { 1 };
+        9 + ((count + 7) >> 3) + count * width + page + 4
+    }
+
+    /// Segment 2, an immediate generic region on page 1 whose referred-to
+    /// byte is 0x07 and whose data is a whole comment segment (number 3).
+    ///
+    /// T.88, pdfium and jbig2dec take the count from the top three bits:
+    ///   bytes 0-3   00 00 00 02  segment number 2
+    ///   byte  4     26           immediate generic region, one-byte page association
+    ///   byte  5     07           count 0, retain bits 00111
+    ///   byte  6     01           page association 1
+    ///   bytes 7-10  00 00 00 29  data length 41
+    ///   bytes 11-51              data: the comment segment
+    /// pdf.js's decoder compares the whole byte with 7 and reads the long form:
+    ///   bytes 5-8   07 01 00 00  count 0x07010000 = 117,506,048
+    ///   then 14,688,256 retain bytes, 117,506,048 one-byte numbers, the page
+    ///   association and the data length: a header of 132,194,318 bytes, so
+    ///   no stream shorter than that can put anything where pdf.js looks next.
+    ///   `a_header_pdfjs_reads_as_the_long_form_cannot_hide_a_comment` lays out
+    ///   one at full size.
+    fn jb2_whole_byte_seven() -> Vec<u8> {
+        let comment = jb2_comment(3, 1, 0x2000_0000);
+        assert_eq!(comment.len(), 0x29);
+        let segment = jb2(&jb2_header(2, &[0x26, 0x07, 0x01]), &comment);
+        assert_eq!(pdfjs_long_form_header_end(&segment), 132_194_318);
+        segment
+    }
+
+    /// Segment 9, a text region on page 1 whose referred-to byte is `byte`,
+    /// referring to the one-byte segment numbers given.
+    fn jb2_retaining(byte: u8, refers: &[u8]) -> Vec<u8> {
+        jb2(&jb2_header(9, &[&[0x06, byte][..], refers, &[0x01]].concat()), &[0xEE])
+    }
+
     /// Segment 600, long form with seven referred-to segments: one byte of
     /// retain bits (this segment and seven others), two-byte numbers.
     fn jb2_seven_refs() -> Vec<u8> {
@@ -2900,6 +2950,13 @@ mod tests {
                 true,
             ),
         ];
+        let retaining: [(u8, &[u8]); 8] = [(0x00, &[]),(0x01, &[]), (0x20, &[1]), (0x21, &[1]), (0x22, &[1]), (0x23, &[1]), (0x47, &[1, 2]), (0x9F, &[1, 2, 3, 4])];
+        for (byte, refers) in retaining {
+            cases.push(jb2_case(format!("referred-to byte {byte:#04x}, count {}", refers.len()), picture(&[jb2_page(1), jb2_retaining(byte, refers)]), true));
+        }
+        for byte in [0x05, 0x06] {
+            cases.push(jb2_case(format!("referred-to byte {byte:#04x}, count 0 with stray retain bits"), picture(&[jb2_page(1), jb2_retaining(byte, &[])]), false));
+        }
 
         for (kind, what) in JB2_EXTENSIONS {
             cases.push(jb2_case(format!("{what} in the picture"), picture(&[jb2_page(1), jb2_comment(2, 1, kind), jb2_generic(3)]), false));
@@ -2917,7 +2974,9 @@ mod tests {
             jb2_case("a segment after end of file", picture(&[jb2_page(1), jb2_end_of_file(2), jb2_generic(3)]), false),
             jb2_case("a referred-to count of 5 in the short form", picture(&[jb2_page(1), jb2(&jb2_header(9, &[0x06, 0xA0, 1, 2, 3, 4, 5, 0x01]), &[0xEE])]), false),
             jb2_case("a referred-to count of 6 in the short form", picture(&[jb2_page(1), jb2(&jb2_header(9, &[0x06, 0xC0, 1, 2, 3, 4, 5, 6, 0x01]), &[0xEE])]), false),
-            jb2_case("a reference to the segment's own number", picture(&[jb2_page(1), jb2_text(2, &[2])]), false),
+            jb2_case("referred-to byte 0x07 on a generic region whose data is a comment", picture(&[jb2_page(1), jb2_whole_byte_seven()]), false),
+            jb2_case("referred-to byte 0x50, count 2 with retain bit 4", picture(&[jb2_page(1), jb2_retaining(0x50, &[1, 2])]), false),
+            jb2_case("a reference to the segment's own number",picture(&[jb2_page(1), jb2_text(2, &[2])]), false),
             jb2_case("a reference to a number above the segment's own", picture(&[jb2_page(1), jb2_text(2, &[3]), jb2_generic(3)]), false),
             jb2_case("the long-form header example of T.88 7.2.8", picture(&[t88_long]), false),
             jb2_case("a long-form referred-to count of 7", picture(&[jb2_page(1), jb2_seven_refs()]), false),
@@ -3063,6 +3122,37 @@ mod tests {
             assert!(message.contains(reason) && message.contains("so its metadata cannot be shown to be removed"), "{case}: {message}");
             assert!(!message.contains(JB2_CANARY) && !message.contains("Author"), "{case}: the message quotes the stream");
         }
+    }
+
+    /// A referred-to byte of 0x07 is a count of 0 to T.88, pdfium and
+    /// jbig2dec, and the long form to pdf.js's JavaScript decoder
+    /// (`pdfjs_long_form_header_end`). Here segment 2's data, to the first
+    /// reading, runs to the end of the stream; to the second, its header ends
+    /// some 132 MB on with a data length of 0, and a whole comment segment
+    /// starts there. Strip refuses the stream at segment 2's header.
+    #[test]
+    fn a_header_pdfjs_reads_as_the_long_form_cannot_hide_a_comment() {
+        let comment = jb2_comment(3, 1, 0x2000_0000);
+        // Number 2, an immediate generic region with a one-byte page
+        // association, referred-to byte 0x07, page 1, then T.88's data length,
+        // whose first two bytes pdf.js takes as the low half of its count.
+        let header = |length: u32| [&[0, 0, 0, 2, 0x26, 0x07, 0x01][..], &length.to_be_bytes()].concat();
+        let length_for = |length: u32| u32::try_from(pdfjs_long_form_header_end(&header(length)) + comment.len() - 11).unwrap();
+        let length = (0..4).fold(0, |length, _| length_for(length));
+        assert_eq!(length_for(length), length, "the data length and the count it feeds agree");
+        let mut data = vec![0u8; 11 + length as usize];
+        data[..11].copy_from_slice(&header(length));
+        let pdfjs_next = pdfjs_long_form_header_end(&data);
+        data[pdfjs_next..].copy_from_slice(&comment);
+        assert_eq!(pdfjs_next, 132_196_588);
+        assert_eq!(data[pdfjs_next - 4..pdfjs_next], [0; 4], "pdf.js reads a data length of 0 for segment 2");
+        assert_eq!(
+            jbig2_segment(&data, pdfjs_next).map(|(kind, body)| (kind, body.end)),
+            Some((62, data.len())),
+            "a whole comment segment starts where pdf.js ends segment 2's header"
+        );
+        let Err(error) = jbig2_segments_clean(&data) else { panic!("a stream whose comment pdf.js would read was accepted") };
+        assert!(error.to_string().contains("which squint cannot look inside"), "{error}");
     }
 
     /// Fast and Quality never touched a JBIG2 picture and still do not, with
