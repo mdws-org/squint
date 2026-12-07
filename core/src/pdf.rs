@@ -1485,6 +1485,11 @@ fn refresh_file_id(doc: &mut Document) {
 /// JPEG 2000 pictures lose their XML, UUID and other non-picture boxes and
 /// their codestream comments the same way.
 ///
+/// A picture is an image XObject, or any stream whose filters name JPEG,
+/// JPEG 2000 or JBIG2: pdf.js decodes a /SMask or /Mask as a picture
+/// without asking for /Subtype, and a thumbnail is a picture by where it
+/// sits. Only image XObjects are re-encoded (`image_candidates`).
+///
 /// With `strict`, which Strip asks for, a picture whose filters cannot be
 /// undone, whose JPEG or JPEG 2000 data does not walk, or which is stored in
 /// a form this cannot look inside (JBIG2, which carries comment segments, or
@@ -1505,14 +1510,14 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
     let mut work = Vec::new();
     for (id, object) in &doc.objects {
         let Ok(stream) = object.as_stream() else { continue };
-        let is_image = is_image(doc, &stream.dict);
-        if (is_image || names_coded_picture(doc, &stream.dict)) && (stream.dict.has(b"F") || stream.dict.has(b"DP")) {
+        let picture = is_image(doc, &stream.dict) || names_coded_picture(doc, &stream.dict);
+        if picture && (stream.dict.has(b"F") || stream.dict.has(b"DP")) {
             if strict {
                 return Err(unreadable());
             }
             continue;
         }
-        if !is_image || !stream.dict.has(b"Filter") {
+        if !picture || !stream.dict.has(b"Filter") {
             // No filter: the stream is bare samples, with nowhere to hold metadata.
             continue;
         }
