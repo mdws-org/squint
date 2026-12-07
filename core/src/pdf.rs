@@ -502,7 +502,12 @@ pub fn rewrite(
     }
     // Strip writes every JBIG2 stream out byte for byte, so each is checked
     // before anything changes, and again before the save.
-    let jbig2 = if mode == Mode::Strip { jbig2_streams(&doc)? } else { Vec::new() };
+    let jbig2 = if mode == Mode::Strip {
+        refuse_abbreviated_filters(&doc)?;
+        jbig2_streams(&doc)?
+    } else {
+        Vec::new()
+    };
     drop_usage_rights(&mut doc);
     let orphaned = drop_orphaned_signatures(&mut doc, &reached, &rights);
 
@@ -1732,6 +1737,27 @@ fn uninspectable(filter: &[u8]) -> Error {
 /// What of a JBIG2 or globals stream Strip writes out unchanged: its id,
 /// its bytes, and its /Filter, /DecodeParms and /Length.
 type Jbig2Kept = (ObjectId, Vec<u8>, [Option<Object>; 3]);
+
+/// Refuse, for Strip, a document with a stream whose /F holds a name or an
+/// array, through references, or that has /DP at all. pdf.js and MuPDF read
+/// these as /Filter and /DecodeParms, pdf.js even ahead of /Filter, where the
+/// standard gives /F a file specification (a string or a dictionary), so
+/// which filter decodes such a stream depends on the viewer.
+fn refuse_abbreviated_filters(doc: &Document) -> Result<(), Error> {
+    let filter_like = |dict: &lopdf::Dictionary| {
+        dict.has(b"DP")
+            || dict
+                .get(b"F")
+                .and_then(|f| doc.dereference(f))
+                .is_ok_and(|(_, f)| matches!(f, Object::Name(_) | Object::Array(_)))
+    };
+    if doc.objects.values().filter_map(|o| o.as_stream().ok()).any(|s| filter_like(&s.dict)) {
+        return Err(Error::Decode(
+            "a stream in this PDF names its filter with an abbreviated key, which viewers read in different ways, so its metadata cannot be shown to be removed".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Every JBIG2 stream in the document and every stream named anywhere as
 /// /JBIG2Globals, when each holds nothing but what a decoder draws a page
