@@ -2766,6 +2766,26 @@ mod tests {
         [jb2_page(2), jb2_text(3, &[0])].concat()
     }
 
+    /// A one-page PDF written as stored, its picture (object 4) drawing
+    /// `jb2_drawing` from a globals stream (object 5) of symbol 0 whose
+    /// dictionary also holds `entries`. Written by hand because lopdf does
+    /// not write a stream typed as an object or cross-reference stream.
+    fn jb2_globals_with(entries: &str) -> (Vec<u8>, Vec<ObjectId>) {
+        let stream = |dict: &str, data: &[u8]| [format!("<<{dict}/Length {}>>\nstream\n", data.len()).as_bytes(), data, b"\nendstream"].concat();
+        let picture = "/Type/XObject/Subtype/Image/Width 8/Height 1/ColorSpace/DeviceGray/BitsPerComponent 1/Filter/JBIG2Decode/DecodeParms<</JBIG2Globals 5 0 R>>";
+        let bytes = hand_written(
+            &[
+                (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+                (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 612 792]>>".to_vec()),
+                (3, b"<</Type/Page/Parent 2 0 R/Resources<</XObject<</Im0 4 0 R>>>>>>".to_vec()),
+                (4, stream(picture, &jb2_drawing())),
+                (5, stream(entries, &jb2_symbols(0))),
+            ],
+            "/Root 1 0 R",
+        );
+        (bytes, vec![(4, 0), (5, 0)])
+    }
+
     struct Jb2Case {
         name: String,
         pdf: (Vec<u8>, Vec<ObjectId>),
@@ -2837,6 +2857,7 @@ mod tests {
                 }),
                 true,
             ),
+            jb2_case("a picture and globals written by hand", jb2_globals_with(""), true),
             jb2_case("/DecodeParms null", jb2_pdf(&[jb2_drawing()], None, &|_, dict, _| dict.set("DecodeParms", Object::Null)), true),
             jb2_case("/DecodeParms [null]", jb2_pdf(&[jb2_drawing()], None, &|_, dict, _| dict.set("DecodeParms", vec![Object::Null])), true),
             jb2_case("/DecodeParms an empty dictionary", jb2_pdf(&[jb2_drawing()], None, &|_, dict, _| dict.set("DecodeParms", dictionary! {})), true),
@@ -2944,6 +2965,8 @@ mod tests {
             ),
             jb2_case("globals under Flate cut off after its first block", drawn_with(flate(), cut_after_one), false),
             jb2_case("globals under Flate with a wrong checksum", drawn_with(flate(), bad_checksum), false),
+            jb2_case("globals typed as an object stream", jb2_globals_with("/Type/ObjStm/N 0/First 0"), false),
+            jb2_case("globals typed as a cross-reference stream", jb2_globals_with("/Type/XRef"), false),
             jb2_case("globals carrying /DP", drawn_with(dictionary! { "DP" => dictionary! {} }, jb2_symbols(0)), false),
             jb2_case("globals that are not segments", drawn_with(dictionary! {}, JB2_CANARY.as_bytes().to_vec()), false),
             jb2_case(
