@@ -2549,9 +2549,9 @@ mod tests {
                 }),
                 true,
             ),
-            jb2_case("/DecodeParms null", shaped(&|_, dict, _| dict.set("DecodeParms", Object::Null)), true),
-            jb2_case("/DecodeParms [null]", shaped(&|_, dict, _| dict.set("DecodeParms", vec![Object::Null])), true),
-            jb2_case("/DecodeParms an empty dictionary", shaped(&|_, dict, _| dict.set("DecodeParms", dictionary! {})), true),
+            jb2_case("/DecodeParms null", jb2_pdf(&[jb2_drawing()], None, &|_, dict, _| dict.set("DecodeParms", Object::Null)), true),
+            jb2_case("/DecodeParms [null]", jb2_pdf(&[jb2_drawing()], None, &|_, dict, _| dict.set("DecodeParms", vec![Object::Null])), true),
+            jb2_case("/DecodeParms an empty dictionary", jb2_pdf(&[jb2_drawing()], None, &|_, dict, _| dict.set("DecodeParms", dictionary! {})), true),
             jb2_case(
                 "a clean stream whose /Subtype is given by reference",
                 shaped(&|doc, dict, _| dict.set("Subtype", Object::Reference(doc.add_object(name("Image"))))),
