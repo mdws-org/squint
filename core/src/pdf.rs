@@ -1796,6 +1796,11 @@ const UNDONE: [&[u8]; 5] = [b"FlateDecode", b"LZWDecode", b"ASCII85Decode", b"AS
 /// or a value that does not resolve, gives `None`. A /Filter of null or an
 /// empty array is no filter at all.
 fn decoded(doc: &Document, stream: &lopdf::Stream) -> Option<Vec<u8>> {
+    decoded_within(doc, stream, MAX_DECODED)
+}
+
+/// `decoded`, with `budget` the most bytes decoding may produce.
+fn decoded_within(doc: &Document, stream: &lopdf::Stream, budget: usize) -> Option<Vec<u8>> {
     if stream.dict.has(b"F") || stream.dict.has(b"DP") {
         return None;
     }
@@ -1817,7 +1822,7 @@ fn decoded(doc: &Document, stream: &lopdf::Stream) -> Option<Vec<u8>> {
     let mut written = lopdf::Dictionary::new();
     written.set("Filter", filters.into_iter().map(Object::Name).collect::<Vec<_>>());
     written.set("DecodeParms", params);
-    lopdf::Stream::new(written, stream.content.clone()).decompressed_content_with_limit(MAX_DECODED).ok()
+    lopdf::Stream::new(written, stream.content.clone()).decompressed_content_with_limit(budget).ok()
 }
 
 /// The decode parameters of each of `count` filters, resolved, as a reader
