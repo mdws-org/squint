@@ -2423,4 +2423,158 @@ mod tests {
 
         assert_eq!(strip_document_metadata(&mut doc), 0);
     }
+
+    /// A one-page PDF whose content stream `content` is placed where a reader
+    /// draws it from: the page's /Contents, the second of two in a /Contents
+    /// array, a form XObject the page paints, a Type 3 glyph the page shows,
+    /// a tiling pattern the page fills with, or an annotation's appearance,
+    /// given directly or under an appearance state.
+    fn drawn_in(place: &str, content: &[u8]) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let add = |doc: &mut Document, dict: lopdf::Dictionary, body: &[u8]| {
+            doc.add_object(Object::Stream(lopdf::Stream::new(dict, body.to_vec())))
+        };
+        let form = || dictionary! { "Type" => name("XObject"), "Subtype" => name("Form"), "BBox" => rect(10, 10) };
+        let page = match place {
+            "page_contents" => dictionary! { "Contents" => Object::Reference(add(&mut doc, dictionary! {}, content)) },
+            "page_contents_array" => {
+                let first = add(&mut doc, dictionary! {}, b"q Q");
+                let second = add(&mut doc, dictionary! {}, content);
+                dictionary! { "Contents" => vec![Object::Reference(first), Object::Reference(second)] }
+            }
+            "form_xobject" => {
+                let fm = add(&mut doc, form(), content);
+                dictionary! {
+                    "Resources" => dictionary! { "XObject" => dictionary! { "Fm0" => Object::Reference(fm) } },
+                    "Contents" => Object::Reference(add(&mut doc, dictionary! {}, b"/Fm0 Do")),
+                }
+            }
+            "type3_glyph" => {
+                let glyph = add(&mut doc, dictionary! {}, content);
+                let font = doc.add_object(dictionary! {
+                    "Type" => name("Font"), "Subtype" => name("Type3"), "FontBBox" => rect(10, 10),
+                    "FontMatrix" => vec![Object::Real(0.1), 0.into(), 0.into(), Object::Real(0.1), 0.into(), 0.into()],
+                    "CharProcs" => dictionary! { "a" => Object::Reference(glyph) },
+                    "Encoding" => dictionary! { "Differences" => vec![97.into(), name("a")] },
+                    "FirstChar" => 97, "LastChar" => 97, "Widths" => vec![10.into()],
+                });
+                dictionary! {
+                    "Resources" => dictionary! { "Font" => dictionary! { "F1" => Object::Reference(font) } },
+                    "Contents" => Object::Reference(add(&mut doc, dictionary! {}, b"BT /F1 12 Tf (a) Tj ET")),
+                }
+            }
+            "tiling_pattern" => {
+                let pattern = add(
+                    &mut doc,
+                    dictionary! { "PatternType" => 1, "PaintType" => 1, "TilingType" => 1, "BBox" => rect(10, 10),
+                        "XStep" => 10, "YStep" => 10, "Resources" => dictionary! {} },
+                    content,
+                );
+                dictionary! {
+                    "Resources" => dictionary! { "Pattern" => dictionary! { "P0" => Object::Reference(pattern) } },
+                    "Contents" => Object::Reference(add(&mut doc, dictionary! {}, b"/Pattern cs /P0 scn 0 0 10 10 re f")),
+                }
+            }
+            "annotation_appearance" | "annotation_appearance_state" => {
+                let ap = add(&mut doc, form(), content);
+                let normal = if place == "annotation_appearance" {
+                    Object::Reference(ap)
+                } else {
+                    Object::Dictionary(dictionary! { "On" => Object::Reference(ap) })
+                };
+                let annot = doc.add_object(dictionary! {
+                    "Type" => name("Annot"), "Subtype" => name("Square"), "Rect" => rect(10, 10),
+                    "AS" => name("On"), "AP" => dictionary! { "N" => normal },
+                });
+                dictionary! { "Annots" => vec![Object::Reference(annot)] }
+            }
+            other => panic!("no such place: {other}"),
+        };
+        one_page(&mut doc, page, dictionary! { "MediaBox" => rect(612, 792) });
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// An inline image: `BI`, the dictionary entries given, `ID`, the data,
+    /// and `EI`, between a save and a restore.
+    fn inline_image(entries: &str, data: &[u8]) -> Vec<u8> {
+        [format!("q 10 0 0 10 0 0 cm\nBI /W 1 /H 1 /BPC 8 /CS /RGB {entries}\nID ").as_bytes(), data, b"\nEI\nQ\n"].concat()
+    }
+
+    fn hex_data(bytes: &[u8]) -> Vec<u8> {
+        [bytes.iter().map(|b| format!("{b:02X}")).collect::<String>().as_bytes(), b">"].concat()
+    }
+
+    /// Content streams, where they are drawn from, and whether Strip must
+    /// refuse the document that draws them.
+    fn inline_image_fixtures() -> Vec<(&'static str, &'static str, Vec<u8>, bool)> {
+        let dct = inline_image("/F /DCT", &jpeg_with_exif());
+        // Image data holding the bytes "EI" between white space, followed by
+        // bytes that are not content, then the image's real end.
+        let tricky_raw = b"BI /W 8 /H 1 /BPC 8 /CS /G\nID \nEI\n)Z(Z\nEI\n".to_vec();
+        let mut fixtures = vec![
+            ("dct_abbreviated", "page_contents", dct.clone(), true),
+            ("dct_full_name", "page_contents", inline_image("/Filter /DCTDecode", &jpeg_with_exif()), true),
+            ("dct_under_ascii_hex", "page_contents", inline_image("/F [/AHx /DCT]", &hex_data(&jpeg_with_exif())), true),
+            ("dct_under_ascii_hex_full_names", "page_contents",
+                inline_image("/Filter [/ASCIIHexDecode /DCTDecode]", &hex_data(&jpeg_with_exif())), true),
+            ("jpx", "page_contents", inline_image("/F /JPXDecode", b"\x00\x00\x00\x0cjP  \r\n\x87\nGPS"), true),
+            ("jbig2", "page_contents", inline_image("/F /JBIG2Decode", b"SQUINT-CANARY-GPS"), true),
+            ("unknown_filter", "page_contents", inline_image("/F /NoSuchDecode", b"SQUINT-CANARY-GPS"), true),
+            // No EI after the data: the stream cannot be read to its end.
+            ("no_end_of_image", "page_contents", b"q BI /W 1 /H 1 /BPC 8 /CS /G ID x Q".to_vec(), true),
+            // A sample-coded picture whose data holds "EI", then a JPEG one.
+            ("dct_after_data_holding_ei", "page_contents", [&tricky_raw[..], &dct].concat(), true),
+            ("flate", "page_contents", inline_image("/F /Fl", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), false),
+            ("flate_full_name", "page_contents",
+                inline_image("/Filter /FlateDecode", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), false),
+            ("ascii_hex", "page_contents", inline_image("/F /AHx", b"FF00FF>"), false),
+            ("ascii85_then_flate", "page_contents", inline_image("/F [/A85 /Fl] /DP [null null]", b"GapM<~>"), false),
+            ("run_length", "page_contents", inline_image("/F /RL", b"\x02abc\x80"), false),
+            ("lzw", "page_contents", inline_image("/F /LZW /DP << /EarlyChange 1 >>", b"\x80\x0b\x60\x50\x22\x0c\x0c\x85\x01"), false),
+            ("ccitt", "page_contents", inline_image("/F /CCF /DP << /K -1 /Columns 1 >>", b"\x00\x10\x20"), false),
+            ("unfiltered", "page_contents", inline_image("", b"\x01\x02\x03"), false),
+            ("data_holding_ei", "page_contents", tricky_raw, false),
+            ("data_holding_bi", "page_contents", b"BI /W 12 /H 1 /BPC 8 /CS /G ID BI /F/DCT ID\nEI\n".to_vec(), false),
+            ("bi_and_ei_in_strings", "page_contents",
+                b"BT /F1 12 Tf (BI /F /DCT ID x EI) Tj [(BI) 10 (EI)] TJ ET % BI /F /DCT ID\n".to_vec(), false),
+            ("no_inline_image", "page_contents", b"q 1 0 0 1 0 0 cm 0 0 10 10 re f Q".to_vec(), false),
+        ];
+        for place in ["page_contents_array", "form_xobject", "type3_glyph", "tiling_pattern", "annotation_appearance",
+            "annotation_appearance_state"]
+        {
+            fixtures.push(("dct_abbreviated", place, dct.clone(), true));
+            fixtures.push(("flate", place, inline_image("/F /Fl", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), false));
+        }
+        fixtures
+    }
+
+    /// An inline image stored as a JPEG, JPEG 2000 or JBIG2 carries what
+    /// those formats carry, EXIF and GPS included, inside its data, and
+    /// Strip did not look at inline images at all.
+    #[test]
+    fn strip_refuses_inline_pictures_it_cannot_look_inside() {
+        for (name, place, content, refused) in inline_image_fixtures() {
+            let bytes = drawn_in(place, &content);
+            match (rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None), refused) {
+                (Ok(_), true) => panic!("{name} in {place}: Strip reported success"),
+                (Err(e), false) => panic!("{name} in {place}: refused: {e}"),
+                (Err(e), true) => assert!(e.to_string().contains("inline"), "{name} in {place}: refused for another reason: {e}"),
+                (Ok(_), false) => {}
+            }
+        }
+    }
+
+    /// Only Strip claims the metadata is gone; the other modes leave inline
+    /// images as they found them, as before.
+    #[test]
+    fn inline_pictures_do_not_refuse_the_other_modes() {
+        for (name, place, content, _) in inline_image_fixtures() {
+            let bytes = drawn_in(place, &content);
+            for mode in [Mode::Fast, Mode::Quality] {
+                rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{name} in {place}: {mode:?}: {e}"));
+            }
+        }
+    }
 }
