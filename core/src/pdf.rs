@@ -359,13 +359,7 @@ fn image_candidates(doc: &Document) -> Vec<ObjectId> {
     let mut pictures = Vec::new();
     for (id, object) in doc.objects.iter() {
         let Ok(stream) = object.as_stream() else { continue };
-        let is_image = stream
-            .dict
-            .get(b"Subtype")
-            .and_then(|o| o.as_name())
-            .map(|n| n == b"Image")
-            .unwrap_or(false);
-        if !is_image {
+        if !is_image(doc, &stream.dict) {
             continue;
         }
         for key in [&b"SMask"[..], b"Mask"] {
@@ -1421,8 +1415,11 @@ fn refresh_file_id(doc: &mut Document) {
 /// undone, whose JPEG or JPEG 2000 data does not walk, or which is stored in
 /// a form this cannot look inside (JBIG2, which carries comment segments, or
 /// a filter it does not know) refuses the document, because what it carries
-/// cannot be shown to be gone. Returns the number of pictures that lost
-/// metadata.
+/// cannot be shown to be gone. So does a picture, or a stream naming a JPEG,
+/// JPEG 2000 or JBIG2 filter, that carries /F or /DP: pdf.js reads those as
+/// /Filter and /DecodeParms on any stream, where the standard reads /F as an
+/// external file. Without `strict` such a stream is left as it is. Returns
+/// the number of pictures that lost metadata.
 fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error> {
     let unreadable = || Error::Decode("a picture inside this PDF could not be read, so its metadata cannot be shown to be removed".into());
     let uninspectable = |filter: &[u8]| {
@@ -1434,7 +1431,13 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
     let mut work = Vec::new();
     for (id, object) in &doc.objects {
         let Ok(stream) = object.as_stream() else { continue };
-        let is_image = stream.dict.get(b"Subtype").and_then(|o| o.as_name()).map(|n| n == b"Image").unwrap_or(false);
+        let is_image = is_image(doc, &stream.dict);
+        if (is_image || names_coded_picture(doc, &stream.dict)) && (stream.dict.has(b"F") || stream.dict.has(b"DP")) {
+            if strict {
+                return Err(unreadable());
+            }
+            continue;
+        }
         if !is_image || !stream.dict.has(b"Filter") {
             // No filter: the stream is bare samples, with nowhere to hold metadata.
             continue;
@@ -1508,6 +1511,31 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
         stripped += 1;
     }
     Ok(stripped)
+}
+
+/// Whether a stream is an image XObject, its /Subtype followed through a
+/// reference.
+fn is_image(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    followed(doc, dict, b"Subtype").and_then(|o| o.as_name().ok()) == Some(&b"Image"[..])
+}
+
+/// Whether a stream's /Filter, or the /F that pdf.js reads as one, names a
+/// picture format that holds metadata (JPEG, JPEG 2000, JBIG2), by its full
+/// name or the abbreviation a lenient reader takes.
+fn names_coded_picture(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    let names = |key: &[u8]| -> Vec<Vec<u8>> {
+        match followed(doc, dict, key) {
+            Some(Object::Name(n)) => vec![n.clone()],
+            Some(Object::Array(items)) => {
+                items.iter().filter_map(|o| doc.dereference(o).ok()?.1.as_name().ok().map(<[u8]>::to_vec)).collect()
+            }
+            _ => Vec::new(),
+        }
+    };
+    [&b"Filter"[..], b"F"]
+        .into_iter()
+        .flat_map(names)
+        .any(|n| matches!(n.as_slice(), b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"DCT" | b"JPX"))
 }
 
 /// Decoded size allowed for a stream, against one built to expand without
