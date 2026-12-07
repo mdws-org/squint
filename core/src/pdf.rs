@@ -2712,7 +2712,37 @@ mod tests {
 
     /// `content` undone through Flate.
     fn inflate(content: &[u8]) -> Vec<u8> {
-        lopdf::Stream::new(dictionary! { "Filter" => name("FlateDecode") }, content.to_vec()).decompressed_content().unwrap()
+        inflate_with(content, Object::Null)
+    }
+
+    /// `content` undone through Flate with `params`, as a viewer applies
+    /// them, failing unless the stream ends with the checksum of what it
+    /// inflates to before any predictor. lopdf keeps what it inflated when
+    /// the checksum is wrong.
+    fn inflate_with(content: &[u8], params: Object) -> Vec<u8> {
+        let raw = lopdf::Stream::new(dictionary! { "Filter" => name("FlateDecode") }, content.to_vec()).decompressed_content().unwrap();
+        assert!(content.ends_with(&adler(&raw).to_be_bytes()), "the Flate stream does not end with the checksum of what it holds");
+        lopdf::Stream::new(dictionary! { "Filter" => name("FlateDecode"), "DecodeParms" => params }, content.to_vec())
+            .decompressed_content()
+            .unwrap()
+    }
+
+    /// The Adler-32 checksum a zlib stream ends with (RFC 1950 8.2).
+    fn adler(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    /// `stored` undone through `filter` with `params` as lopdf undoes it,
+    /// to check a fixture before it is used.
+    fn undone(filter: &str, params: Object, stored: &[u8]) -> Vec<u8> {
+        lopdf::Stream::new(dictionary! { "Filter" => name(filter), "DecodeParms" => params }, stored.to_vec())
+            .decompressed_content()
+            .unwrap()
     }
 
     /// `content` under Flate, as lopdf compresses it.
@@ -2874,12 +2904,76 @@ mod tests {
     /// `data` as a zlib stream of one stored (uncompressed) deflate block.
     fn zlib_stored(data: &[u8]) -> Vec<u8> {
         let len = u16::try_from(data.len()).unwrap();
-        let (mut a, mut b) = (1u32, 0u32);
-        for &byte in data {
-            a = (a + u32::from(byte)) % 65521;
-            b = (b + a) % 65521;
+        [&[0x78, 0x01, 0x01][..], &len.to_le_bytes(), &(!len).to_le_bytes(), data, &adler(data).to_be_bytes()].concat()
+    }
+
+    /// `first` then `second` as a zlib stream of two stored deflate blocks,
+    /// and the same stream cut off after the first block.
+    fn zlib_two_blocks(first: &[u8], second: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let block = |last: u8, data: &[u8]| {
+            let len = u16::try_from(data.len()).unwrap();
+            [&[last][..], &len.to_le_bytes(), &(!len).to_le_bytes(), data].concat()
+        };
+        let cut = [&[0x78, 0x01][..], &block(0, first)].concat();
+        let whole = [&cut[..], &block(1, second), &adler(&[first, second].concat()).to_be_bytes()].concat();
+        (whole, cut)
+    }
+
+    /// `data` as LZW (ISO 32000-1 7.4.4.2) the plainest way: clear-table,
+    /// each byte as its own code, then end-of-data unless `end` is false. A
+    /// decoder adds a table entry for every code after the first, so the
+    /// code width still grows from 9 bits, one code early when `early`.
+    fn lzw(data: &[u8], early: bool, end: bool) -> Vec<u8> {
+        let mut codes: Vec<u32> = std::iter::once(256).chain(data.iter().map(|&b| u32::from(b))).collect();
+        if end {
+            codes.push(257);
         }
-        [&[0x78, 0x01, 0x01][..], &len.to_le_bytes(), &(!len).to_le_bytes(), data, &((b << 16) | a).to_be_bytes()].concat()
+        let (mut out, mut acc, mut held) = (Vec::new(), 0u64, 0u32);
+        let (mut next, mut width) = (258u32, 9u32);
+        for (i, code) in codes.into_iter().enumerate() {
+            acc = (acc << width) | u64::from(code);
+            held += width;
+            while held >= 8 {
+                held -= 8;
+                out.push((acc >> held) as u8);
+            }
+            if i >= 2 {
+                next += 1;
+                if next + u32::from(early) >= 1 << width && width < 12 {
+                    width += 1;
+                }
+            }
+        }
+        if held > 0 {
+            out.push((acc << (8 - held)) as u8);
+        }
+        out
+    }
+
+    /// `data` as RunLength (ISO 32000-1 7.4.5): literal runs of at most 128
+    /// bytes, then end-of-data.
+    fn run_length(data: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = data.chunks(128).flat_map(|run| [&[(run.len() - 1) as u8][..], run].concat()).collect();
+        out.push(128);
+        out
+    }
+
+    /// `data` in ASCII base-85 (ISO 32000-1 7.4.3), ended by `~>`.
+    fn a85(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for group in data.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..group.len()].copy_from_slice(group);
+            let mut n = u32::from_be_bytes(word);
+            let mut digits = [0u8; 5];
+            for digit in digits.iter_mut().rev() {
+                *digit = (n % 85) as u8 + b'!';
+                n /= 85;
+            }
+            out.extend_from_slice(&digits[..group.len() + 1]);
+        }
+        out.extend_from_slice(b"~>");
+        out
     }
 
     /// `data` in rows of `columns` bytes, each led by PNG filter type 0
@@ -2956,19 +3050,46 @@ mod tests {
         assert!(doc.objects == before, "{case}: a non-strict pass changed the file");
     }
 
+    /// The parameters the picture `id` in `bytes` gives its last filter, as
+    /// the file gives them (a reference stays a reference): the dictionary
+    /// when one filter is named, the array's entry at the last filter's
+    /// position otherwise. `None` when there are none or the entry is null.
+    fn own_params(bytes: &[u8], id: ObjectId) -> Option<Object> {
+        let doc = Document::load_mem(bytes).unwrap();
+        let stream = doc.get_object(id).unwrap().as_stream().unwrap();
+        let given = stream.dict.get(b"DecodeParms").ok()?;
+        let entry = match doc.dereference(stream.dict.get(b"Filter").unwrap()).unwrap().1 {
+            Object::Array(filters) => doc.dereference(given).unwrap().1.as_array().unwrap().get(filters.len() - 1)?.clone(),
+            _ => given.clone(),
+        };
+        (entry != Object::Null).then_some(entry)
+    }
+
     /// Strip succeeds, no comment survives, and the picture `id` holds
     /// exactly `clean` under JBIG2Decode, stored either bare or under Flate
-    /// in fewer bytes than bare.
+    /// in fewer bytes than bare. Its parameters are its own as the file gave
+    /// them: on their own when bare, and after a null at Flate's position
+    /// when under Flate, where the bytes are inflated through whatever
+    /// parameters the written file gives Flate.
     fn assert_stripped_to(bytes: &[u8], id: ObjectId, clean: &[u8], case: &str) -> Vec<u8> {
+        let own = own_params(bytes, id);
         let out = strip_or_refusal(bytes).unwrap_or_else(|e| panic!("{case}: {e}"));
         assert!(!has(&out.data, JB2_CANARY.as_bytes()) && !has(&out.data, &ucs2(JB2_CANARY)), "{case}: a comment survived");
+        let doc = Document::load_mem(&out.data).unwrap();
         let picture = stream_in(&out.data, id);
         let filter = picture.dict.get(b"Filter").unwrap();
+        let params = picture.dict.get(b"DecodeParms").ok().cloned();
         let held = if *filter == Object::Array(vec![name("FlateDecode"), name("JBIG2Decode")]) {
             assert!(picture.content.len() < clean.len(), "{case}: stored under Flate no smaller than bare");
-            inflate(&picture.content)
+            assert_eq!(params, own.map(|own| Object::Array(vec![Object::Null, own])), "{case}: the parameters under Flate are not null then the picture's own");
+            let flate = match &params {
+                Some(list) => doc.dereference(&doc.dereference(list).unwrap().1.as_array().unwrap()[0]).unwrap().1.clone(),
+                None => Object::Null,
+            };
+            inflate_with(&picture.content, flate)
         } else {
             assert_eq!(filter.as_name().unwrap(), b"JBIG2Decode", "{case}");
+            assert_eq!(params, own, "{case}: the picture's parameters are not its own");
             picture.content.clone()
         };
         assert_eq!(held, clean, "{case}: the kept segments are not byte for byte");
@@ -3076,6 +3197,14 @@ mod tests {
         });
         assert_stripped_to(&bytes, id, &clean, "two outer filters with parameters");
 
+        let big = [&commented[..], &jb2_generic(6).repeat(40)].concat();
+        let big_clean = [&clean[..], &jb2_generic(6).repeat(40)].concat();
+        let (bytes, id) = pdf_with_picture(chain(&["FlateDecode"]), zlib_stored(&png_rows(&big, 1)), |doc, _| {
+            Some(Object::Array(vec![Object::Reference(doc.add_object(png(1))), Object::Null]))
+        });
+        let out = assert_stripped_to(&bytes, id, &big_clean, "a predictor, then stored under Flate again");
+        assert_eq!(stream_in(&out, id).dict.get(b"Filter").unwrap(), &chain(&["FlateDecode"]), "a predictor: not stored under Flate again");
+
         let refused = [
             ("a predictor viewers reject", dictionary! { "Predictor" => 5, "Columns" => 1 }),
             ("a predictor that is not a number", dictionary! { "Predictor" => Object::string_literal("12") }),
@@ -3116,6 +3245,28 @@ mod tests {
             Err(_) => stored.content.clone(),
         };
         assert_eq!(held, clean, "globals under a predictor");
+
+        let segments: Vec<Vec<u8>> = (0..40).map(|n| if n == 1 { jb2_ascii_comment(1, 0) } else { jb2_symbols(n) }).collect();
+        let clean: Vec<u8> = segments.iter().enumerate().filter(|&(n, _)| n != 1).flat_map(|(_, s)| s.clone()).collect();
+        let mut globals_id = None;
+        let (bytes, _) = pdf_with_picture(name("JBIG2Decode"), [jb2_page(41), jb2_text(42, &[0])].concat(), |doc, _| {
+            let predictor = doc.add_object(12);
+            let id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                dictionary! {
+                    "Filter" => name("FlateDecode"),
+                    "DecodeParms" => dictionary! { "Predictor" => Object::Reference(predictor), "Columns" => 1 },
+                },
+                zlib_stored(&png_rows(&segments.concat(), 1)),
+            )));
+            globals_id = Some(id);
+            Some(globals_params(id))
+        });
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("large globals under a predictor: {e}"));
+        let stored = stream_in(&out.data, globals_id.unwrap());
+        assert_eq!(stored.dict.get(b"Filter").ok().and_then(|f| f.as_name().ok()), Some(&b"FlateDecode"[..]), "large globals under a predictor: not stored under Flate again");
+        assert!(!stored.dict.has(b"DecodeParms"), "large globals under a predictor kept parameters for bytes they no longer hold");
+        assert!(stored.content.len() < clean.len(), "large globals under a predictor: stored under Flate no smaller than bare");
+        assert_eq!(inflate(&stored.content), clean, "large globals under a predictor");
     }
 
     /// Every /JBIG2Globals a picture's parameters name is written out with
@@ -3227,6 +3378,337 @@ mod tests {
         doc.save_to(&mut bytes).unwrap();
         let out = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(first_image_content(&out.data), SCAN_ONLY, "the EXIF survived");
+    }
+
+    /// A picture found under a filter that compresses is stored under Flate
+    /// again with null at Flate's position and its own parameters, as the
+    /// file gave them, at its own filter's. Parameters of the filters it was
+    /// found under (a predictor, an early change) describe bytes it no
+    /// longer holds and go.
+    #[test]
+    fn a_picture_stored_under_flate_again_keeps_only_its_own_parameters() {
+        let flate_then = |last: &str| Object::Array(vec![name("FlateDecode"), name(last)]);
+
+        let scan = [&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02][..], &[0x11; 600], &[0xFF, 0xD9]].concat();
+        let exif = [&b"Exif\0\0"[..], b"GPS 33.4484N 112.0740W"].concat();
+        let jpeg = [&[0xFF, 0xD8, 0xFF, 0xE1][..], &((exif.len() + 2) as u16).to_be_bytes(), &exif, &scan[2..]].concat();
+        let own = Object::Dictionary(dictionary! { "ColorTransform" => 0 });
+        let (bytes, id) = pdf_with_picture(flate_then("DCTDecode"), deflated(&jpeg), |_, _| Some(Object::Array(vec![Object::Null, own.clone()])));
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("JPEG with a colour transform: {e}"));
+        let picture = stream_in(&out.data, id);
+        assert_eq!(picture.dict.get(b"Filter").unwrap(), &flate_then("DCTDecode"), "JPEG with a colour transform");
+        assert_eq!(picture.dict.get(b"DecodeParms").ok(), Some(&Object::Array(vec![Object::Null, own])), "JPEG with a colour transform");
+        assert_eq!(inflate(&picture.content), scan, "JPEG with a colour transform: the EXIF survived or the scan changed");
+
+        let main = [&[0xFF, 0x52, 0x02, 0x02][..], &[0u8; 512]].concat();
+        let jpx = jp2_with(&[jp2_box_bytes(b"xml ", JB2_CANARY.as_bytes())], &codestream(&main, &[]));
+        let (bytes, id) = pdf_with_picture(flate_then("JPXDecode"), deflated(&jpx), |_, _| None);
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("JPEG 2000: {e}"));
+        assert!(!has(&out.data, JB2_CANARY.as_bytes()), "JPEG 2000: the XML survived");
+        let picture = stream_in(&out.data, id);
+        assert_eq!(picture.dict.get(b"Filter").unwrap(), &flate_then("JPXDecode"), "JPEG 2000");
+        assert!(!picture.dict.has(b"DecodeParms"), "JPEG 2000: parameters appeared");
+        assert_eq!(inflate(&picture.content), jp2_with(&[], &codestream(&main, &[])), "JPEG 2000");
+
+        let commented = [jb2_page(2), jb2_ascii_comment(3, 1), jb2_text(4, &[0]), jb2_generic(5).repeat(40)].concat();
+        let clean = [jb2_page(2), jb2_text(4, &[0]), jb2_generic(5).repeat(40)].concat();
+        let mut globals = None;
+        let (bytes, id) = pdf_with_picture(flate_then("JBIG2Decode"), zlib_stored(&png_rows(&commented, 1)), |doc, _| {
+            let g = add_stream(doc, jb2_symbols(0));
+            globals = Some(g);
+            Some(Object::Array(vec![Object::Dictionary(dictionary! { "Predictor" => 12, "Columns" => 1 }), globals_params(g)]))
+        });
+        let out = assert_stripped_to(&bytes, id, &clean, "JBIG2 with its globals last, under a predictor");
+        assert_eq!(stream_in(&out, id).dict.get(b"Filter").unwrap(), &flate_then("JBIG2Decode"), "JBIG2 with its globals last: not stored under Flate again");
+        assert_eq!(globals_drawn_on(&out, id), globals, "JBIG2 with its globals last: the picture no longer draws on its globals");
+
+        let commented = [jb2_page(1), jb2_ascii_comment(2, 1), jb2_generic(3), jb2_generic(5).repeat(20)].concat();
+        let clean = [jb2_page(1), jb2_generic(3), jb2_generic(5).repeat(20)].concat();
+        let early = dictionary! { "EarlyChange" => 0, "Predictor" => 12, "Columns" => 1 };
+        let cases = [
+            ("LZW with an early change and a predictor", "LZWDecode", Some(early), lzw(&png_rows(&commented, 1), false, true)),
+            ("LZW", "LZWDecode", None, lzw(&commented, true, true)),
+            ("RunLength", "RunLengthDecode", None, run_length(&commented)),
+        ];
+        for (case, filter, params, stored) in cases {
+            let given = params.clone().map_or(Object::Null, Object::Dictionary);
+            assert_eq!(undone(filter, given, &stored), commented, "{case}: the fixture does not decode");
+            let (bytes, id) = pdf_with_picture(Object::Array(vec![name(filter), name("JBIG2Decode")]), stored, |_, _| {
+                params.map(|p| Object::Array(vec![Object::Dictionary(p), Object::Null]))
+            });
+            let out = assert_stripped_to(&bytes, id, &clean, case);
+            let picture = stream_in(&out, id);
+            assert_eq!(picture.dict.get(b"Filter").unwrap(), &flate_then("JBIG2Decode"), "{case}: not stored under Flate");
+            assert!(!picture.dict.has(b"DecodeParms"), "{case}: kept parameters for bytes it no longer holds");
+        }
+    }
+
+    /// An outer filter is undone only when it reaches its own end: Flate
+    /// its checksum, LZW and RunLength their end-of-data codes, ASCII hex
+    /// and base-85 their end markers. The decoders keep whatever came out
+    /// before an error or the end of the bytes, so a stream cut short whose
+    /// partial output ends on a segment boundary walked as a whole picture
+    /// and was stored again as a complete stream.
+    #[test]
+    fn an_outer_filter_that_does_not_reach_its_end_is_refused() {
+        let commented = [jb2_page(1), jb2_ascii_comment(2, 1), jb2_generic(3)].concat();
+        assert!(commented.len() <= 118, "the fixture no longer fits one run with room to claim more");
+        let (whole, cut) = zlib_two_blocks(&commented, &jb2_generic(5));
+        let mut bad_sum = zlib_stored(&commented);
+        *bad_sum.last_mut().unwrap() ^= 1;
+        let mut short_run = run_length(&commented);
+        short_run.pop();
+        short_run[0] += 10;
+        let hex = ahx(&commented);
+        let base85 = a85(&commented);
+        let cases = [
+            ("Flate cut after its first block", "FlateDecode", cut),
+            ("Flate with a wrong checksum", "FlateDecode", bad_sum),
+            ("LZW with no end-of-data code", "LZWDecode", lzw(&commented, true, false)),
+            ("RunLength whose last run claims more than follows", "RunLengthDecode", short_run),
+            ("ASCII hex with no end marker", "ASCIIHexDecode", hex[..hex.len() - 1].to_vec()),
+            ("ASCII base-85 with no end marker", "ASCII85Decode", base85[..base85.len() - 2].to_vec()),
+        ];
+        for (case, filter, stored) in cases {
+            assert_eq!(undone(filter, Object::Null, &stored), commented, "{case}: lopdf does not hand back whole segments");
+            let (bytes, _) = pdf_with_picture(Object::Array(vec![name(filter), name("JBIG2Decode")]), stored, |_, _| None);
+            assert!(strip_or_refusal(&bytes).is_err(), "{case}: Strip reported success");
+            untouched_when_not_strict(&bytes, case);
+        }
+
+        let clean = [jb2_page(1), jb2_generic(3)].concat();
+        let ended = [
+            ("Flate in two blocks", "FlateDecode", whole, [&clean[..], &jb2_generic(5)].concat()),
+            ("LZW", "LZWDecode", lzw(&commented, true, true), clean.clone()),
+            ("RunLength", "RunLengthDecode", run_length(&commented), clean.clone()),
+            ("ASCII hex", "ASCIIHexDecode", hex, clean.clone()),
+            ("ASCII base-85", "ASCII85Decode", base85, clean.clone()),
+        ];
+        for (case, filter, stored, clean) in ended {
+            let (bytes, id) = pdf_with_picture(Object::Array(vec![name(filter), name("JBIG2Decode")]), stored, |_, _| None);
+            assert_stripped_to(&bytes, id, &clean, case);
+        }
+    }
+
+    /// A drawn JBIG2 picture may also be another picture's globals stream.
+    /// Stripped as a picture, it lost a comment the other picture refers
+    /// to, which then failed to draw, though the other picture was left
+    /// alone for that very reason.
+    #[test]
+    fn a_picture_that_is_also_globals_is_left_whole() {
+        let drawn = [jb2_symbols(0), jb2_ascii_comment(1, 0)].concat();
+        let picture = [jb2_page(2), jb2_text(3, &[1])].concat();
+        let mut also = None;
+        let (bytes, id) = pdf_with_picture(name("JBIG2Decode"), picture.clone(), |doc, xobjects| {
+            let g = doc.add_object(Object::Stream(lopdf::Stream::new(
+                dictionary! {
+                    "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 8, "Height" => 1,
+                    "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 1, "Filter" => name("JBIG2Decode"),
+                },
+                drawn.clone(),
+            )));
+            xobjects.set("Im1", Object::Reference(g));
+            also = Some(g);
+            Some(globals_params(g))
+        });
+        assert!(strip_or_refusal(&bytes).is_err(), "Strip reported success");
+        untouched_when_not_strict(&bytes, "a picture that is also another's globals");
+        let out = rewrite(&bytes, Mode::Fast, 0.0, 75.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stream_in(&out.data, also.unwrap()).content, drawn, "Fast changed the picture another draws on");
+        assert_eq!(stream_in(&out.data, id).content, picture, "Fast changed the picture that refers to it");
+    }
+
+    /// A stream is a picture whatever its dictionary calls it when one of
+    /// its filters is a picture format, and a /Subtype given by reference
+    /// is followed. Only a direct /Subtype /Image was looked inside, so
+    /// these kept their metadata while Strip reported success.
+    #[test]
+    fn a_picture_is_found_by_its_format_whatever_its_subtype() {
+        let jpx = jp2_with(&[jp2_box_bytes(b"xml ", JB2_CANARY.as_bytes())], &codestream(&[], &[]));
+        let cases = [
+            ("DCTDecode", jpeg_with_exif(), SCAN_ONLY.to_vec()),
+            ("JPXDecode", jpx, jp2_with(&[], &codestream(&[], &[]))),
+            ("JBIG2Decode", [jb2_page(1), jb2_ascii_comment(2, 1), jb2_generic(3)].concat(), [jb2_page(1), jb2_generic(3)].concat()),
+        ];
+        for (format, content, clean) in cases {
+            for by_reference in [true, false] {
+                let case = format!("{format}, /Subtype {}", if by_reference { "by reference" } else { "absent" });
+                let mut doc = Document::with_version("1.5");
+                let mut dict = dictionary! {
+                    "Type" => name("XObject"), "Width" => 8, "Height" => 1,
+                    "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 1, "Filter" => name(format),
+                };
+                if by_reference {
+                    dict.set("Subtype", Object::Reference(doc.add_object(name("Image"))));
+                }
+                let id = doc.add_object(Object::Stream(lopdf::Stream::new(dict, content.clone())));
+                one_page(
+                    &mut doc,
+                    dictionary! { "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => Object::Reference(id) } } },
+                    dictionary! { "MediaBox" => rect(612, 792) },
+                );
+                let mut bytes = Vec::new();
+                doc.save_to(&mut bytes).unwrap();
+                let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(stream_in(&out.data, id).content, clean, "{case}: the metadata survived");
+            }
+        }
+    }
+
+    /// /JBIG2Globals may be named from /FDecodeParms, which a stream with an
+    /// external file uses, or from the misspelt /DecodeParams. Either way the
+    /// stream it names is written out with the file, so it loses its
+    /// comments too. A stream whose data is an external file is not inside
+    /// the PDF to look at, so Strip refuses it, and its globals stay whole.
+    #[test]
+    fn globals_named_outside_decode_parms_lose_their_comments_too() {
+        let mut named = Vec::new();
+        let (bytes, id) = pdf_with_picture(name("DCTDecode"), jpeg_with_exif(), |doc, xobjects| {
+            let from_f = add_stream(doc, [jb2_symbols(0), jb2_ascii_comment(1, 0)].concat());
+            let misspelt = add_stream(doc, [jb2_symbols(0), jb2_ucs2_comment(1)].concat());
+            let form = doc.add_object(Object::Stream(lopdf::Stream::new(
+                dictionary! {
+                    "Type" => name("XObject"), "Subtype" => name("Form"), "BBox" => rect(1, 1),
+                    "FDecodeParms" => globals_params(from_f), "DecodeParams" => globals_params(misspelt),
+                },
+                Vec::new(),
+            )));
+            xobjects.set("Fm0", Object::Reference(form));
+            named.extend([from_f, misspelt]);
+            None
+        });
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!has(&out.data, JB2_CANARY.as_bytes()) && !has(&out.data, &ucs2(JB2_CANARY)), "a globals comment survived");
+        for globals in named {
+            assert_eq!(stream_in(&out.data, globals).content, jb2_symbols(0));
+        }
+        assert_eq!(stream_in(&out.data, id).content, SCAN_ONLY, "the picture's EXIF survived");
+
+        let (bytes, _) = pdf_with_picture(name("JBIG2Decode"), [jb2_page(1), jb2_generic(2)].concat(), |doc, xobjects| {
+            let globals = add_stream(doc, [jb2_symbols(0), jb2_ascii_comment(1, 0)].concat());
+            let external = doc.add_object(Object::Stream(lopdf::Stream::new(
+                dictionary! {
+                    "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 8, "Height" => 1,
+                    "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 1,
+                    "F" => Object::string_literal("scan.jb2"), "FFilter" => name("JBIG2Decode"),
+                    "FDecodeParms" => globals_params(globals),
+                },
+                Vec::new(),
+            )));
+            xobjects.set("Im1", Object::Reference(external));
+            None
+        });
+        assert!(strip_or_refusal(&bytes).is_err(), "a stream drawn from an external file: Strip reported success");
+        untouched_when_not_strict(&bytes, "a stream drawn from an external file");
+    }
+
+    /// Fast re-encodes a JPEG found under Flate as it re-encodes a bare one.
+    /// Once its EXIF had gone it was stored under Flate again, and the
+    /// re-encoding read the deflated bytes as a JPEG, failed, and left it.
+    #[test]
+    fn fast_re_encodes_a_jpeg_found_under_flate() {
+        let side = 128;
+        let rgb: Vec<u8> = (0..side * side * 3).map(|i| (i * 7919 % 251) as u8).collect();
+        let jpeg = crate::encode_jpeg(&Image::from_rgb8(&rgb, side, side), 95.0, None).unwrap();
+        let exif = [&b"Exif\0\0"[..], &[b'x'; 400], b"GPS 33.4484N 112.0740W"].concat();
+        let with_exif = [&jpeg[..2], &[0xFF, 0xE1], &((exif.len() + 2) as u16).to_be_bytes(), &exif, &jpeg[2..]].concat();
+        let mut doc = Document::with_version("1.5");
+        let id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! {
+                "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => side as i64, "Height" => side as i64,
+                "ColorSpace" => name("DeviceRGB"), "BitsPerComponent" => 8,
+                "Filter" => Object::Array(vec![name("FlateDecode"), name("DCTDecode")]),
+            },
+            deflated(&with_exif),
+        )));
+        one_page(
+            &mut doc,
+            dictionary! { "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => Object::Reference(id) } } },
+            dictionary! { "MediaBox" => rect(612, 792) },
+        );
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let out = rewrite(&bytes, Mode::Fast, 0.0, 40.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out.images_rewritten, 1, "the picture was not re-encoded");
+        let picture = stream_in(&out.data, id);
+        assert_eq!(picture.dict.get(b"Filter").unwrap(), &name("DCTDecode"));
+        assert!(!has(&out.data, b"GPS 33.4484N") && !has(&picture.content, b"Exif"), "the EXIF survived");
+        assert!(Image::decode(&picture.content).is_ok(), "the re-encoded picture does not decode");
+    }
+
+    /// Bytes the current thread has allocated and not freed, and the most
+    /// there have been since the peak was last set, so a test can measure
+    /// what one call holds at once while other tests run on other threads.
+    struct Counting;
+
+    thread_local! {
+        static HELD: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        static PEAK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn count(change: isize) {
+        let _ = HELD.try_with(|held| {
+            let now = held.get() + change;
+            held.set(now);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
+
+    // SAFETY: every call goes to `System` with the arguments it was given,
+    // so `System`'s guarantees are this allocator's.
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count(layout.size() as isize);
+            // SAFETY: the caller's guarantees for `layout` pass on unchanged.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count(layout.size() as isize);
+            // SAFETY: the caller's guarantees for `layout` pass on unchanged.
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            count(-(layout.size() as isize));
+            // SAFETY: `ptr` came from `System` with `layout`, since every
+            // allocation here is `System`'s.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: `ptr` came from `System` with `layout`, and the caller's
+            // guarantees for `new_size` pass on unchanged.
+            let moved = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
+            if !moved.is_null() {
+                count(new_size as isize - layout.size() as isize);
+            }
+            moved
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// Metadata is taken out of one stream at a time. Every picture's
+    /// cleaned bytes were held until all were written, so a small file of
+    /// pictures that each inflate to hundreds of megabytes held all of them
+    /// at once.
+    #[test]
+    fn pictures_are_stripped_one_at_a_time() {
+        const REGION: usize = 2 << 20;
+        const PICTURES: usize = 24;
+        let region = jb2(&jb2_header(3, &[0x26, 0x00, 0x01]), &vec![0; REGION]);
+        let picture = deflated(&[jb2_page(1), jb2_ascii_comment(2, 1), region].concat());
+        let chain = Object::Array(vec![name("FlateDecode"), name("JBIG2Decode")]);
+        let bytes = pdf_with_jbig2(&chain, &vec![picture; PICTURES], None);
+        let mut doc = Document::load_mem(&bytes).unwrap();
+        let before = HELD.with(std::cell::Cell::get);
+        PEAK.with(|peak| peak.set(before));
+        let removed = strip_image_metadata(&mut doc, true).unwrap_or_else(|e| panic!("{e}"));
+        let held = PEAK.with(std::cell::Cell::get) - before;
+        assert_eq!(removed, PICTURES, "not every picture lost its comment");
+        assert!(held < (8 * REGION) as isize, "stripping held {held} bytes at once for {PICTURES} pictures of {REGION} bytes each");
     }
 
     /// A one-page PDF with an AcroForm signature field. `signature` is the
