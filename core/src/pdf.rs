@@ -3005,6 +3005,106 @@ mod tests {
         }
     }
 
+    /// A one-page PDF whose page contents are `q Q` in a stream whose
+    /// dictionary also holds `entries`, written as they are stored.
+    fn page_contents_with(entries: &str) -> Vec<u8> {
+        let content = b"q Q";
+        hand_written(
+            &[
+                (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+                (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 612 792]>>".to_vec()),
+                (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R>>".to_vec()),
+                (4, [format!("<</Length {}{entries}>>\nstream\n", content.len()).as_bytes(), content, b"\nendstream"].concat()),
+            ],
+            "/Root 1 0 R",
+        )
+    }
+
+    /// pdf.js and MuPDF read /F as /Filter when a stream has no /Filter, and
+    /// pdf.js reads it first even when it has one, and /DP as /DecodeParms.
+    /// The standard gives /F on a stream a file specification, a string or a
+    /// dictionary, instead. Strip refuses a document with any stream whose
+    /// /F holds a name or an array, or that has /DP, since what such a
+    /// stream decodes to depends on the viewer; Fast and Quality do not.
+    #[test]
+    fn strip_refuses_a_filter_named_under_an_abbreviated_key() {
+        let commented = [jb2_page(1), jb2_comment(2, 1, 0x2000_0000), jb2_generic(3)].concat();
+        let refused: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "/F /JBIG2Decode and no /Filter, over a comment",
+                jb2_pdf(std::slice::from_ref(&commented), None, &|_, dict, _| {
+                    dict.remove(b"Filter");
+                    dict.set("F", name("JBIG2Decode"));
+                })
+                .0,
+            ),
+            (
+                "/Filter /FlateDecode and /F /JBIG2Decode, over a comment",
+                jb2_pdf(&[zlib_stored(&commented)], None, &|_, dict, _| {
+                    dict.set("Filter", name("FlateDecode"));
+                    dict.set("F", name("JBIG2Decode"));
+                })
+                .0,
+            ),
+            (
+                "/F /DCTDecode and no /Filter, over a JPEG with EXIF",
+                jb2_pdf(&[jpeg_with_exif()], None, &|_, dict, _| {
+                    dict.remove(b"Filter");
+                    dict.set("F", name("DCTDecode"));
+                })
+                .0,
+            ),
+            (
+                "/F [/JBIG2Decode] and no /Filter, over a comment",
+                jb2_pdf(std::slice::from_ref(&commented), None, &|_, dict, _| {
+                    dict.remove(b"Filter");
+                    dict.set("F", vec![name("JBIG2Decode")]);
+                })
+                .0,
+            ),
+            (
+                "/F naming /JBIG2Decode through a reference, over a comment",
+                jb2_pdf(std::slice::from_ref(&commented), None, &|doc, dict, _| {
+                    dict.remove(b"Filter");
+                    dict.set("F", Object::Reference(doc.add_object(name("JBIG2Decode"))));
+                })
+                .0,
+            ),
+            (
+                "/DP on a JPEG picture",
+                jb2_pdf(&[jpeg_with_exif()], None, &|_, dict, _| {
+                    dict.set("Filter", name("DCTDecode"));
+                    dict.set("DP", dictionary! {});
+                })
+                .0,
+            ),
+            ("/F /FlateDecode on a page's contents", page_contents_with("/F/FlateDecode")),
+        ];
+        let accepted = [
+            ("/F a file specification string on a page's contents", page_contents_with("/F(notes.txt)")),
+            ("/F a file specification dictionary on a page's contents", page_contents_with("/F<</Type/Filespec/F(notes.txt)>>")),
+            ("an ordinary document", pdf_with_image(name("DCTDecode"), jpeg_with_exif())),
+        ];
+        let reason = "a stream in this PDF names its filter with an abbreviated key, which viewers read in different ways, so its metadata cannot be shown to be removed";
+        let mut wrong = Vec::new();
+        for (case, bytes) in &refused {
+            match strip_or_refusal(bytes) {
+                Ok(_) => wrong.push(format!("{case}: Strip reported success")),
+                Err(e) if !e.to_string().contains(reason) => wrong.push(format!("{case}: refused for another reason: {e}")),
+                Err(_) => {}
+            }
+            if let Err(e) = rewrite(bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)) {
+                wrong.push(format!("{case}: Fast refused: {e}"));
+            }
+        }
+        for (case, bytes) in &accepted {
+            if let Err(e) = strip_or_refusal(bytes) {
+                wrong.push(format!("{case}: refused: {e}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} cases wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     /// A filter may be named through a reference. It still names DCTDecode.
     #[test]
     fn a_filter_given_by_reference_is_followed() {
