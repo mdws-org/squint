@@ -500,6 +500,9 @@ pub fn rewrite(
     if signed {
         return Err(Error::Signed);
     }
+    // Strip writes every JBIG2 stream out byte for byte, so each is checked
+    // before anything changes, and again before the save.
+    let jbig2 = if mode == Mode::Strip { jbig2_streams(&doc)? } else { Vec::new() };
     drop_usage_rights(&mut doc);
     let orphaned = drop_orphaned_signatures(&mut doc, &reached, &rights);
 
@@ -513,6 +516,11 @@ pub fn rewrite(
     // document's own metadata has already gone, and so has the EXIF inside its
     // JPEG pictures; their scans keep every byte they arrived with.
     if mode == Mode::Strip {
+        // Removing metadata must not have changed or removed a JBIG2 stream
+        // or a globals stream one draws on.
+        if jbig2_streams(&doc)? != jbig2 {
+            return Err(uninspectable(b"JBIG2Decode"));
+        }
         // An object nothing refers to any more is still written out by the
         // save, so a removed reference would leave its target (an annotation's
         // author, an editor's private data) in the file.
@@ -1418,19 +1426,13 @@ fn refresh_file_id(doc: &mut Document) {
 /// their codestream comments the same way.
 ///
 /// With `strict`, which Strip asks for, a picture whose filters cannot be
-/// undone, whose JPEG or JPEG 2000 data does not walk, or which is stored in
-/// a form this cannot look inside (JBIG2, which carries comment segments, or
-/// a filter it does not know) refuses the document, because what it carries
-/// cannot be shown to be gone. Returns the number of pictures that lost
-/// metadata.
+/// undone, whose JPEG or JPEG 2000 data does not walk, or which is stored
+/// under a filter this does not know refuses the document, because what it
+/// carries cannot be shown to be gone. A JBIG2 picture is left as it is:
+/// Strip has checked it already (`jbig2_streams`). Returns the number of
+/// pictures that lost metadata.
 fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error> {
     let unreadable = || Error::Decode("a picture inside this PDF could not be read, so its metadata cannot be shown to be removed".into());
-    let uninspectable = |filter: &[u8]| {
-        Error::Decode(format!(
-            "a picture inside this PDF is stored as {}, which squint cannot look inside, so its metadata cannot be shown to be removed",
-            String::from_utf8_lossy(filter)
-        ))
-    };
     let mut work = Vec::new();
     for (id, object) in &doc.objects {
         let Ok(stream) = object.as_stream() else { continue };
@@ -1449,6 +1451,7 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
             None => {}
             Some(b"DCTDecode" | b"JPXDecode") => work.push((*id, filters)),
             Some(last) if decodes_to_samples(last) => {}
+            Some(b"JBIG2Decode") if strict => {}
             Some(last) if strict => return Err(uninspectable(last)),
             Some(_) => {}
         }
@@ -1715,6 +1718,271 @@ fn filter_names(doc: &Document, dict: &lopdf::Dictionary) -> Option<Vec<Vec<u8>>
             .collect(),
         _ => None,
     }
+}
+
+/// The refusal for a picture stored as `filter`, a form whose content this
+/// cannot show to be clean.
+fn uninspectable(filter: &[u8]) -> Error {
+    Error::Decode(format!(
+        "a picture inside this PDF is stored as {}, which squint cannot look inside, so its metadata cannot be shown to be removed",
+        String::from_utf8_lossy(filter)
+    ))
+}
+
+/// What of a JBIG2 or globals stream Strip writes out unchanged: its id,
+/// its bytes, and its /Filter, /DecodeParms and /Length.
+type Jbig2Kept = (ObjectId, Vec<u8>, [Option<Object>; 3]);
+
+/// Every JBIG2 stream in the document and every stream named anywhere as
+/// /JBIG2Globals, when each holds nothing but what a decoder draws a page
+/// from; anything else refuses the document, since Strip keeps them byte
+/// for byte.
+///
+/// A JBIG2 stream is any stream one of whose filters is JBIG2Decode,
+/// whatever its /Subtype says. It must be stored under that filter alone
+/// (`jbig2_picture_stored`), a globals stream bare or under one Flate
+/// (`jbig2_globals_bytes`), and the segments of each must pass
+/// `jbig2_segments_clean`.
+fn jbig2_streams(doc: &Document) -> Result<Vec<Jbig2Kept>, Error> {
+    let kept = |id: ObjectId, stream: &lopdf::Stream| -> Jbig2Kept {
+        let entry = |key: &[u8]| stream.dict.get(key).ok().cloned();
+        (id, stream.content.clone(), [entry(b"Filter"), entry(b"DecodeParms"), entry(b"Length")])
+    };
+    let mut found = Vec::new();
+    for (id, object) in &doc.objects {
+        let Ok(stream) = object.as_stream() else { continue };
+        if names_jbig2(doc, &stream.dict) {
+            if !jbig2_picture_stored(doc, stream) {
+                return Err(uninspectable(b"JBIG2Decode"));
+            }
+            jbig2_segments_clean(&stream.content)?;
+            found.push(kept(*id, stream));
+        }
+    }
+    let mut budget = MAX_DECODED;
+    for id in jbig2_globals_named(doc) {
+        let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { continue };
+        let segments = jbig2_globals_bytes(doc, stream, &mut budget).ok_or_else(|| uninspectable(b"JBIG2Decode"))?;
+        jbig2_segments_clean(&segments)?;
+        found.push(kept(id, stream));
+    }
+    Ok(found)
+}
+
+/// Whether any filter a stream names, through references, is JBIG2Decode.
+fn names_jbig2(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    let is_jbig2 = |o: &Object| doc.dereference(o).is_ok_and(|(_, o)| o.as_name().is_ok_and(|n| n == b"JBIG2Decode"));
+    match dict.get(b"Filter").and_then(|f| doc.dereference(f)) {
+        Ok((_, Object::Array(filters))) => filters.iter().any(is_jbig2),
+        Ok((_, filter)) => is_jbig2(filter),
+        Err(_) => false,
+    }
+}
+
+/// Every stream a /JBIG2Globals entry anywhere in the document names.
+fn jbig2_globals_named(doc: &Document) -> BTreeSet<ObjectId> {
+    let mut named = BTreeSet::new();
+    let mut stack: Vec<&Object> = doc.objects.values().chain(doc.trailer.iter().map(|(_, v)| v)).collect();
+    while let Some(object) = stack.pop() {
+        let dict = match object {
+            Object::Array(items) => {
+                stack.extend(items);
+                continue;
+            }
+            Object::Dictionary(d) => d,
+            Object::Stream(s) => &s.dict,
+            _ => continue,
+        };
+        if let Ok((Some(id), Object::Stream(_))) = dict.get(b"JBIG2Globals").and_then(|g| doc.dereference(g)) {
+            named.insert(id);
+        }
+        stack.extend(dict.iter().map(|(_, v)| v));
+    }
+    named
+}
+
+/// Keys that have a reader take a stream's data or its decoding from
+/// somewhere other than its bytes, /Filter and /DecodeParms: an external
+/// file and its filters, the /DP abbreviation pdf.js reads, and the
+/// /DecodeParams misspelling some writers use.
+const JBIG2_REFUSED_KEYS: [&[u8]; 5] = [b"F", b"FFilter", b"FDecodeParms", b"DP", b"DecodeParams"];
+
+/// Whether a stream holds none of `JBIG2_REFUSED_KEYS` and its /Length is
+/// the number of bytes it holds, so the bytes checked are the ones a reader
+/// takes.
+fn jbig2_plain(doc: &Document, stream: &lopdf::Stream) -> bool {
+    let length = stream.dict.get(b"Length").and_then(|l| doc.dereference(l)).and_then(|(_, l)| l.as_i64());
+    length.is_ok_and(|l| usize::try_from(l).is_ok_and(|l| l == stream.content.len()))
+        && !JBIG2_REFUSED_KEYS.iter().any(|key| stream.dict.has(key))
+}
+
+/// Whether a JBIG2 stream is stored the one way Strip keeps: JBIG2Decode
+/// its only filter, `jbig2_plain`, and /DecodeParms absent, null, or a
+/// dictionary, alone or in a one-element array, whose /JBIG2Globals, if it
+/// has one, names a stream.
+fn jbig2_picture_stored(doc: &Document, stream: &lopdf::Stream) -> bool {
+    let only_jbig2 = matches!(filter_names(doc, &stream.dict).as_deref(), Some([only]) if only == b"JBIG2Decode");
+    if !only_jbig2 || !jbig2_plain(doc, stream) {
+        return false;
+    }
+    let Ok(params) = stream.dict.get(b"DecodeParms") else { return true };
+    let params = match doc.dereference(params).ok().map(|(_, o)| o) {
+        Some(Object::Array(items)) if items.len() == 1 => doc.dereference(&items[0]).ok().map(|(_, o)| o),
+        Some(Object::Array(_)) => None,
+        other => other,
+    };
+    match params {
+        Some(Object::Null) => true,
+        Some(Object::Dictionary(params)) => match params.get(b"JBIG2Globals") {
+            Ok(globals) => matches!(doc.dereference(globals), Ok((Some(_), Object::Stream(_)))),
+            Err(_) => true,
+        },
+        _ => false,
+    }
+}
+
+/// A globals stream's segments: its bytes when it names no filter, or what
+/// they inflate to when Flate is its one filter and the zlib stream is
+/// whole (`inflate_whole`), within what is left of `budget`, which that
+/// uses up. `None` for any other filter, for decode parameters of any
+/// kind, and when `jbig2_plain` fails.
+fn jbig2_globals_bytes(doc: &Document, stream: &lopdf::Stream, budget: &mut usize) -> Option<Vec<u8>> {
+    if stream.dict.has(b"DecodeParms") || !jbig2_plain(doc, stream) {
+        return None;
+    }
+    if !stream.dict.has(b"Filter") {
+        return Some(stream.content.clone());
+    }
+    if !matches!(filter_names(doc, &stream.dict).as_deref(), Some([only]) if only == b"FlateDecode") {
+        return None;
+    }
+    let inflated = inflate_whole(&stream.content, *budget)?;
+    *budget = budget.saturating_sub(inflated.len());
+    Some(inflated)
+}
+
+/// `stored` inflated, when it is a whole zlib stream (`zlib_intact`) that
+/// inflates to at most `limit` bytes.
+fn inflate_whole(stored: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut dict = lopdf::Dictionary::new();
+    dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+    let inflated = lopdf::Stream::new(dict, stored.to_vec()).decompressed_content_with_limit(limit).ok()?;
+    zlib_intact(stored, &inflated).then_some(inflated)
+}
+
+/// Whether `stored` is a zlib stream (RFC 1950) that ends with the checksum
+/// of `inflated`, which is what lopdf made of it: a header naming deflate,
+/// a window zlib allows and no preset dictionary, and the Adler-32 of
+/// `inflated` as its last four bytes, or as four bytes followed only by
+/// white space. lopdf hands back whatever it inflated before an error or
+/// the end of the input, so a stream cut off before its final block, or
+/// damaged, fails here unless its last four bytes happen to be the checksum
+/// of what came out. The checksum's own bytes may be white space, so each
+/// length of trailing white space is tried.
+fn zlib_intact(stored: &[u8], inflated: &[u8]) -> bool {
+    let &[method, flags, ..] = stored else { return false };
+    let header = method & 0x0F == 8 && method >> 4 <= 7 && flags & 0x20 == 0 && u16::from_be_bytes([method, flags]) % 31 == 0;
+    let sum = adler32(inflated).to_be_bytes();
+    let trailing = stored.iter().rev().take_while(|b| b.is_ascii_whitespace()).count();
+    header && (0..=trailing).any(|n| stored[..stored.len() - n].ends_with(&sum))
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let (mut a, mut b) = (1u32, 0u32);
+    // The most bytes that can be summed before `b` could overflow.
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
+    }
+    (b << 16) | a
+}
+
+/// Segment types a decoder draws a page from (T.88 7.3): symbol and pattern
+/// dictionaries, text, halftone, generic and refinement regions, and code
+/// tables.
+const JBIG2_DRAWN: [u8; 15] = [0, 4, 6, 7, 16, 20, 22, 23, 36, 38, 39, 40, 42, 43, 53];
+
+/// Check that `data`, a JBIG2 stream in the embedded organisation PDF uses
+/// (T.88 D.3, ISO 32000-1 7.4.7), is segments one after another to its
+/// last byte (`jbig2_segment`), each of a type in `JBIG2_DRAWN`, or page
+/// information, end of stripe, end of page or end of file with the data
+/// length T.88 7.4.8 to 7.4.11 gives it, and nothing after end of file. An
+/// extension segment (type 62), where comments are kept, has a refusal of
+/// its own; profiles (52), the reserved types and everything else that
+/// fails have the general one.
+fn jbig2_segments_clean(data: &[u8]) -> Result<(), Error> {
+    const END_OF_FILE: u8 = 51;
+    let mut i = 0;
+    while i < data.len() {
+        let (kind, body) = jbig2_segment(data, i).ok_or_else(|| uninspectable(b"JBIG2Decode"))?;
+        let drawn = match kind {
+            62 => {
+                return Err(Error::Decode(
+                    "a JBIG2 picture inside this PDF holds a comment or other extension segment, so its metadata cannot be shown to be removed".into(),
+                ))
+            }
+            48 => body.len() == 19,
+            50 => body.len() == 4,
+            49 => body.is_empty(),
+            END_OF_FILE => body.is_empty() && body.end == data.len(),
+            kind => JBIG2_DRAWN.contains(&kind),
+        };
+        if !drawn {
+            return Err(uninspectable(b"JBIG2Decode"));
+        }
+        i = body.end;
+    }
+    Ok(())
+}
+
+/// The type and the data of the segment whose header starts at `at`
+/// (T.88 7.2), or `None` when the header does not fit, its short-form
+/// referred-to count is 5 or 6, a segment it refers to is not numbered
+/// below its own number (T.88 7.2.5), its data length is the unknown-length
+/// value 0xFFFFFFFF, or its data runs past the end of `data`. Referred-to
+/// numbers are one, two or four bytes wide as the segment's own number is
+/// at most 256, at most 65536 or larger. They are read where they lie, so
+/// a count, however large, allocates nothing.
+fn jbig2_segment(data: &[u8], at: usize) -> Option<(u8, std::ops::Range<usize>)> {
+    let read = |from: usize, width: usize| data.get(from..from.checked_add(width)?).map(big_endian);
+    let number = read(at, 4)?;
+    let flags = *data.get(at + 4)?;
+    // Three bits of count with five retain bits, or in the long form 29 bits
+    // of count then one retain bit for this segment and each it refers to.
+    let (count, refs_at) = match *data.get(at + 5)? >> 5 {
+        short @ 0..=4 => (usize::from(short), at + 6),
+        7 => {
+            let count = (read(at + 5, 4)? & 0x1FFF_FFFF) as usize;
+            (count, at + 9 + (count + 1).div_ceil(8))
+        }
+        _ => return None,
+    };
+    let width = match number {
+        0..=256 => 1,
+        257..=65536 => 2,
+        _ => 4,
+    };
+    let refers = data.get(refs_at..refs_at.checked_add(count.checked_mul(width)?)?)?;
+    if refers.chunks(width).any(|n| big_endian(n) >= number) {
+        return None;
+    }
+    let length_at = refs_at + refers.len() + if flags & 0x40 != 0 { 4 } else { 1 };
+    let length = read(length_at, 4)?;
+    if length == u32::MAX {
+        return None;
+    }
+    let start = length_at + 4;
+    let end = start.checked_add(usize::try_from(length).ok()?)?;
+    (end <= data.len()).then_some((flags & 0x3F, start..end))
+}
+
+fn big_endian(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0, |n, b| (n << 8) | u32::from(*b))
 }
 
 /// Pages a document declares, for the harness to report.
