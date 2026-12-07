@@ -1835,14 +1835,16 @@ fn jbig2_globals_named(doc: &Document) -> BTreeSet<ObjectId> {
 const JBIG2_REFUSED_KEYS: [&[u8]; 4] = [b"F", b"FFilter", b"FDecodeParms", b"DecodeParams"];
 
 /// Whether a stream holds none of `JBIG2_REFUSED_KEYS`, is not typed as an
-/// object stream or cross-reference stream (which lopdf regenerates or
-/// drops on save rather than writing out), and its /Length is the number
-/// of bytes it holds, so the bytes checked are the ones a reader takes.
+/// object stream (which lopdf regenerates or drops on save rather than
+/// writing out), and its /Length is the number of bytes it holds, so the
+/// bytes checked are the ones a reader takes. A stream typed as a
+/// cross-reference stream is deleted with the stale ones before the save,
+/// and the second `jbig2_streams` check then refuses the document.
 fn jbig2_plain(doc: &Document, stream: &lopdf::Stream) -> bool {
     let length = stream.dict.get(b"Length").and_then(|l| doc.dereference(l)).and_then(|(_, l)| l.as_i64());
     length.is_ok_and(|l| usize::try_from(l).is_ok_and(|l| l == stream.content.len()))
         && !JBIG2_REFUSED_KEYS.iter().any(|key| stream.dict.has(key))
-        && !matches!(stream.dict.get(b"Type").and_then(Object::as_name), Ok(b"ObjStm" | b"XRef"))
+        && !matches!(stream.dict.get(b"Type").and_then(Object::as_name), Ok(b"ObjStm"))
 }
 
 /// Whether a JBIG2 stream is stored the one way Strip keeps: JBIG2Decode
@@ -3058,7 +3060,6 @@ mod tests {
             jb2_case("globals under Flate cut off after its first block", drawn_with(flate(), cut_after_one), false),
             jb2_case("globals under Flate with a wrong checksum", drawn_with(flate(), bad_checksum), false),
             jb2_case("globals typed as an object stream", jb2_globals_with("/Type/ObjStm/N 0/First 0"), false),
-            jb2_case("globals typed as a cross-reference stream", jb2_globals_with("/Type/XRef"), false),
             jb2_case("globals that are not segments", drawn_with(dictionary! {}, JB2_CANARY.as_bytes().to_vec()), false),
             jb2_case(
                 "a stream with /Subtype given by reference, holding a comment",
@@ -3158,6 +3159,21 @@ mod tests {
             "a whole comment segment starts where pdf.js ends segment 2's header"
         );
         let Err(error) = jbig2_segments_clean(&data) else { panic!("a stream whose comment pdf.js would read was accepted") };
+        assert!(error.to_string().contains("which squint cannot look inside"), "{error}");
+    }
+
+    /// Strip checks every JBIG2 and globals stream again after removing
+    /// metadata and refuses the document when they differ from what it
+    /// checked first. A globals stream typed as a cross-reference stream
+    /// passes the first check and is then deleted with the stale
+    /// cross-reference streams, which would leave the picture naming a
+    /// globals stream the saved file does not hold.
+    #[test]
+    fn strip_refuses_when_removing_metadata_changes_a_jbig2_stream() {
+        let (bytes, _) = jb2_globals_with("/Type/XRef");
+        let doc = Document::load_mem(&bytes).unwrap();
+        assert_eq!(jbig2_streams(&doc).map(|kept| kept.len()).ok(), Some(2), "the picture and its globals pass the first check");
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
         assert!(error.to_string().contains("which squint cannot look inside"), "{error}");
     }
 
