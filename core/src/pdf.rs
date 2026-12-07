@@ -37,13 +37,6 @@ pub const DEFAULT_MAX_DPI: f32 = 150.0;
 /// icon or a rule three pixels tall is not where a document's bytes are.
 const MIN_IMAGE_DIM: usize = crate::MIN_PERCEPTUAL_DIM;
 
-/// A ceiling on what one decompressed image may occupy.
-///
-/// A stream declares its own decompressed length and a file may declare
-/// anything. `lopdf` will honour the declaration, so the limit is given here
-/// rather than discovered when the machine starts swapping.
-const MAX_IMAGE_BYTES: usize = 512 * 1024 * 1024;
-
 /// The long side of US Letter in points, used when a page declares no box.
 const FALLBACK_PAGE_LONG_PT: f32 = 792.0;
 
@@ -223,8 +216,10 @@ fn longest_page_pt(doc: &Document) -> f32 {
 /// files most worth rewriting: an 11 MB product sheet, one uncompressed image,
 /// was passed over for this reason.
 ///
-/// CMYK is left alone deliberately. Converting it to RGB without honouring the
-/// profile changes the colours, and this module has no colour management.
+/// CMYK, a four-channel profile, the calibrated spaces and every space not
+/// named here give `None`, and a picture in one of them is not re-encoded:
+/// the re-encode writes three channels with no colour management, so their
+/// colours would change.
 fn colour_components(doc: &Document, space: &Object) -> Option<usize> {
     match space {
         Object::Name(name) => match name.as_slice() {
@@ -260,19 +255,28 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
         return None;
     }
 
+    // Only the two colour spaces a scanner produces are read; anything
+    // indexed, separated or in a colour space this cannot name is left alone
+    // rather than guessed at.
+    let components = colour_components(doc, stream.dict.get(b"ColorSpace").ok()?)?;
     match filter {
         // The stream is a JPEG exactly as it would be on disk, so it goes
-        // through the same decoder every other JPEG here does.
-        Some(b"DCTDecode") => Image::decode(&stream.content).ok(),
-        // Raw samples, possibly deflated. Only the two colour spaces a scanner
-        // produces are read; anything indexed, separated or in a colour space
-        // this cannot name is left alone rather than guessed at.
+        // through the same decoder every other JPEG here does. Its own
+        // channel count must be the colour space's, and /DecodeParms, whose
+        // /ColorTransform says how a reader takes three channels, must be
+        // absent.
+        Some(b"DCTDecode") => {
+            if stream.dict.has(b"DecodeParms") || jpeg_components(&stream.content)? != components {
+                return None;
+            }
+            Image::decode(&stream.content).ok()
+        }
+        // Raw samples, possibly deflated.
         None | Some(b"FlateDecode") | Some(b"LZWDecode") | Some(b"RunLengthDecode") => {
             if stream.dict.get(b"BitsPerComponent").ok()?.as_i64().ok()? != 8 {
                 return None;
             }
-            let components = colour_components(doc, stream.dict.get(b"ColorSpace").ok()?)?;
-            let raw = stream.decompressed_content_with_limit(MAX_IMAGE_BYTES).ok()?;
+            let raw = decoded(doc, stream)?;
             if raw.len() < width * height * components {
                 return None;
             }
@@ -287,6 +291,58 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
         }
         _ => None,
     }
+}
+
+/// The number of components a JPEG's frame header declares, or `None` when
+/// the markers do not lead to one.
+fn jpeg_components(data: &[u8]) -> Option<usize> {
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut i = 2;
+    loop {
+        if *data.get(i)? != 0xFF {
+            return None;
+        }
+        let marker = *data.get(i + 1)?;
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            return data.get(i + 9).map(|n| usize::from(*n));
+        }
+        if matches!(marker, 0xD9 | 0xDA) {
+            return None;
+        }
+        i += 2 + usize::from(u16::from_be_bytes([*data.get(i + 2)?, *data.get(i + 3)?]));
+    }
+}
+
+/// The inline-image abbreviations a picture's own dictionary may carry.
+/// pdf.js reads each before the full key, so a picture carrying one is not
+/// described by what this module reads.
+const ABBREVIATIONS: [&[u8]; 9] = [b"BPC", b"CS", b"D", b"DP", b"F", b"H", b"I", b"IM", b"W"];
+
+/// Whether Fast and Quality may re-encode a picture without changing what is
+/// drawn. A re-encode is lossy and writes three channels, or keeps a profile
+/// over three, so the picture must say nothing that such samples would make
+/// untrue: no /Decode, no /ImageMask, no colour-key /Mask (a /Mask that is a
+/// stream is a stencil and stays as it is), no /SMaskInData but 0, and none
+/// of the abbreviations. A soft mask with /Matte must keep its picture's
+/// size and holds colours pre-blended with the picture's, which a lossy
+/// re-encode would no longer match, so its picture is left alone too. The
+/// colour space is checked where the picture is decoded.
+fn reencodable(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    let mask_is_stream = !dict.has(b"Mask") || matches!(followed(doc, dict, b"Mask"), Some(Object::Stream(_)));
+    let data_alpha = dict.has(b"SMaskInData") && !matches!(followed(doc, dict, b"SMaskInData"), Some(Object::Integer(0)));
+    let matte = matches!(followed(doc, dict, b"SMask"), Some(Object::Stream(mask)) if mask.dict.has(b"Matte"));
+    mask_is_stream
+        && !data_alpha
+        && !matte
+        && !dict.has(b"Decode")
+        && !dict.has(b"ImageMask")
+        && !ABBREVIATIONS.iter().any(|key| dict.has(key))
 }
 
 /// The image XObjects that carry a picture, in the order they sit in the file.
@@ -547,7 +603,7 @@ pub fn rewrite(
         let Ok(object) = doc.get_object(id) else { continue };
         let Ok(stream) = object.as_stream() else { continue };
         let filter = outermost_filter(stream);
-        if filter.as_deref().map(is_untouchable_filter).unwrap_or(false) {
+        if filter.as_deref().map(is_untouchable_filter).unwrap_or(false) || !reencodable(&doc, &stream.dict) {
             continue;
         }
         let original_len = stream.content.len();
@@ -637,10 +693,10 @@ pub fn rewrite(
 fn refuse_inline_pictures(doc: &Document) -> Result<(), Error> {
     for id in content_streams(doc) {
         let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { continue };
-        let found = match stream.decompressed_content_with_limit(MAX_DECODED) {
-            Ok(data) if !names_inline_image(&data) => continue,
-            Ok(data) => inline_filter_refusal(&data),
-            Err(_) => Err(()),
+        let found = match decoded(doc, stream) {
+            Some(data) if !names_inline_image(&data) => continue,
+            Some(data) => inline_filter_refusal(&data),
+            None => Err(()),
         };
         match found {
             Ok(None) => {}
@@ -661,15 +717,16 @@ fn refuse_inline_pictures(doc: &Document) -> Result<(), Error> {
 }
 
 /// Every stream the document draws as content: form XObjects and tiling
-/// patterns by their own dictionaries, and whatever a /Contents, /CharProcs
-/// or /AP entry anywhere in the document refers to.
+/// patterns by their own dictionaries, the type followed through a
+/// reference, and whatever a /Contents, /CharProcs or /AP entry anywhere in
+/// the document refers to.
 fn content_streams(doc: &Document) -> BTreeSet<ObjectId> {
     let mut found = BTreeSet::new();
     for (id, object) in &doc.objects {
         match object {
             Object::Stream(s) => {
-                let subtype = s.dict.get(b"Subtype").and_then(Object::as_name).ok();
-                let pattern = s.dict.get(b"PatternType").and_then(Object::as_i64).ok();
+                let subtype = followed(doc, &s.dict, b"Subtype").and_then(|o| o.as_name().ok());
+                let pattern = followed(doc, &s.dict, b"PatternType").and_then(|o| o.as_i64().ok());
                 if subtype == Some(&b"Form"[..]) || pattern == Some(1) {
                     found.insert(*id);
                 }
@@ -1510,8 +1567,9 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
     Ok(stripped)
 }
 
-/// Decoded size allowed for one picture's outer filters, against a stream
-/// built to expand without limit.
+/// Decoded size allowed for each filter a stream is decoded through, against
+/// a stream built to expand without limit: a stream declares its own length
+/// and a file may declare anything.
 const MAX_DECODED: usize = 512 * 1024 * 1024;
 
 /// Filters whose output is image samples and nothing else, so a picture whose
@@ -1715,6 +1773,92 @@ fn filter_names(doc: &Document, dict: &lopdf::Dictionary) -> Option<Vec<Vec<u8>>
             .collect(),
         _ => None,
     }
+}
+
+/// The value at `key`, followed through references; `None` when it is absent
+/// or a reference leads nowhere.
+fn followed<'a>(doc: &'a Document, dict: &'a lopdf::Dictionary, key: &[u8]) -> Option<&'a Object> {
+    doc.dereference(dict.get(key).ok()?).ok().map(|(_, o)| o)
+}
+
+/// Filters lopdf undoes, by the names a stream's dictionary gives them.
+const UNDONE: [&[u8]; 5] = [b"FlateDecode", b"LZWDecode", b"ASCII85Decode", b"ASCIIHexDecode", b"RunLengthDecode"];
+
+/// A stream's data with its filters undone the way pdf.js and MuPDF undo
+/// them, or `None` when that cannot be done with confidence.
+///
+/// Those readers take /F for /Filter and /DP for /DecodeParms, and follow a
+/// reference wherever one is written; `lopdf` reads neither abbreviation,
+/// takes /Filter only as a name or an array of names, and treats parameters
+/// it cannot read as none. So a stream with /F or /DP is not read, the
+/// filters and their parameters are resolved here and handed to `lopdf`
+/// written out directly, and a filter or a predictor it does not implement,
+/// or a value that does not resolve, gives `None`. A /Filter of null or an
+/// empty array is no filter at all.
+fn decoded(doc: &Document, stream: &lopdf::Stream) -> Option<Vec<u8>> {
+    if stream.dict.has(b"F") || stream.dict.has(b"DP") {
+        return None;
+    }
+    let (filters, as_array) = match stream.dict.get(b"Filter") {
+        Err(_) => (Vec::new(), false),
+        Ok(given) => match doc.dereference(given).ok()?.1 {
+            Object::Null => (Vec::new(), false),
+            Object::Array(_) => (filter_names(doc, &stream.dict)?, true),
+            _ => (filter_names(doc, &stream.dict)?, false),
+        },
+    };
+    if filters.is_empty() {
+        return Some(stream.content.clone());
+    }
+    if !filters.iter().all(|f| UNDONE.contains(&f.as_slice())) {
+        return None;
+    }
+    let params = decode_params(doc, &stream.dict, filters.len(), as_array)?;
+    let mut written = lopdf::Dictionary::new();
+    written.set("Filter", filters.into_iter().map(Object::Name).collect::<Vec<_>>());
+    written.set("DecodeParms", params);
+    lopdf::Stream::new(written, stream.content.clone()).decompressed_content_with_limit(MAX_DECODED).ok()
+}
+
+/// The decode parameters of each of `count` filters, resolved, as a reader
+/// pairs them: one dictionary for a single filter name, an array with an
+/// entry or null for each filter of an array. Any other form, which pdf.js
+/// and `lopdf` would pair differently, gives `None`.
+fn decode_params(doc: &Document, dict: &lopdf::Dictionary, count: usize, as_array: bool) -> Option<Vec<Object>> {
+    let mut params = match dict.get(b"DecodeParms") {
+        Err(_) => Vec::new(),
+        Ok(given) => match (doc.dereference(given).ok()?.1, as_array) {
+            (Object::Null, _) => Vec::new(),
+            (one @ Object::Dictionary(_), false) => vec![resolved_params(doc, one)?],
+            (Object::Array(items), true) => items.iter().take(count).map(|p| resolved_params(doc, p)).collect::<Option<_>>()?,
+            _ => return None,
+        },
+    };
+    params.resize(count, Object::Null);
+    Some(params)
+}
+
+/// One filter's parameters with every value resolved, or `None` when one
+/// does not resolve, a number `lopdf` reads is not an integer, or the
+/// predictor is one it does not apply (it applies 2 and 10 to 15, and 1 or
+/// less is none, as in pdf.js).
+fn resolved_params(doc: &Document, given: &Object) -> Option<Object> {
+    let dict = match doc.dereference(given).ok()?.1 {
+        Object::Null => return Some(Object::Null),
+        Object::Dictionary(d) => d,
+        _ => return None,
+    };
+    let mut clean = lopdf::Dictionary::new();
+    for (key, value) in dict.iter() {
+        clean.set(key.clone(), doc.dereference(value).ok()?.1.clone());
+    }
+    for key in [&b"Predictor"[..], b"Columns", b"Colors", b"BitsPerComponent", b"EarlyChange"] {
+        if clean.has(key) && clean.get(key).and_then(Object::as_i64).is_err() {
+            return None;
+        }
+    }
+    let predictor = clean.get(b"Predictor").and_then(Object::as_i64).unwrap_or(1);
+    (predictor <= 2 || (10..=15).contains(&predictor)).then_some(Object::Dictionary(clean))
 }
 
 /// Pages a document declares, for the harness to report.
