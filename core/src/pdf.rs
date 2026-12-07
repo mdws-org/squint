@@ -1967,27 +1967,25 @@ fn jbig2_segments_clean(data: &[u8]) -> Result<(), Error> {
 }
 
 /// The type and the data of the segment whose header starts at `at`
-/// (T.88 7.2), or `None` when the header does not fit, its short-form
-/// referred-to count is 5 or 6, a segment it refers to is not numbered
+/// (T.88 7.2), or `None` when the header does not fit, its referred-to
+/// count is 5 or 6 or in the long form, a segment it refers to is not numbered
 /// below its own number (T.88 7.2.5), its data length is the unknown-length
 /// value 0xFFFFFFFF, or its data runs past the end of `data`. Referred-to
 /// numbers are one, two or four bytes wide as the segment's own number is
-/// at most 256, at most 65536 or larger. They are read where they lie, so
-/// a count, however large, allocates nothing.
+/// at most 256, at most 65536 or larger.
 fn jbig2_segment(data: &[u8], at: usize) -> Option<(u8, std::ops::Range<usize>)> {
     let read = |from: usize, width: usize| data.get(from..from.checked_add(width)?).map(big_endian);
     let number = read(at, 4)?;
     let flags = *data.get(at + 4)?;
-    // Three bits of count with five retain bits, or in the long form 29 bits
-    // of count then one retain bit for this segment and each it refers to.
-    let (count, refs_at) = match *data.get(at + 5)? >> 5 {
-        short @ 0..=4 => (usize::from(short), at + 6),
-        7 => {
-            let count = (read(at + 5, 4)? & 0x1FFF_FFFF) as usize;
-            (count, at + 9 + (count + 1).div_ceil(8))
-        }
+    // Three bits of count with five retain bits. The long form (top three
+    // bits all set) is refused: jbig2dec reads one retain byte fewer than
+    // T.88 gives for many counts, and pdf.js reads the form as a short one,
+    // so each finds the next segment header somewhere else.
+    let count = match *data.get(at + 5)? >> 5 {
+        short @ 0..=4 => usize::from(short),
         _ => return None,
     };
+    let refs_at = at + 6;
     let width = match number {
         0..=256 => 1,
         257..=65536 => 2,
