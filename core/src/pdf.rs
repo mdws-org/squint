@@ -262,11 +262,13 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
     match filter {
         // The stream is a JPEG exactly as it would be on disk, so it goes
         // through the same decoder every other JPEG here does. Its own
-        // channel count must be the colour space's, and /DecodeParms, whose
+        // channel count must be the colour space's, /DecodeParms, whose
         // /ColorTransform says how a reader takes three channels, must be
-        // absent.
+        // absent, and readers must agree on what its three channels are.
         Some(b"DCTDecode") => {
-            if stream.dict.has(b"DecodeParms") || jpeg_components(&stream.content)? != components {
+            let markers = jpeg_markers(&stream.content)?;
+            let agreed = components != 3 || readers_agree(&markers);
+            if stream.dict.has(b"DecodeParms") || markers.ids.len() != components || !agreed {
                 return None;
             }
             Image::decode(&stream.content).ok()
@@ -293,30 +295,59 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
     }
 }
 
-/// The number of components a JPEG's frame header declares, or `None` when
-/// the markers do not lead to one.
-fn jpeg_components(data: &[u8]) -> Option<usize> {
+/// What a JPEG's markers up to its first scan say about its samples: the
+/// ids its frame header gives its components, and the colour transform of
+/// its last Adobe segment.
+struct JpegMarkers {
+    ids: Vec<u8>,
+    adobe: Option<u8>,
+}
+
+/// `None` when the markers do not lead to a frame header and then a scan.
+fn jpeg_markers(data: &[u8]) -> Option<JpegMarkers> {
     if !data.starts_with(&[0xFF, 0xD8]) {
         return None;
     }
+    let (mut ids, mut adobe) = (None, None);
     let mut i = 2;
     loop {
         if *data.get(i)? != 0xFF {
             return None;
         }
         let marker = *data.get(i + 1)?;
-        if marker == 0xFF {
-            i += 1;
-            continue;
+        match marker {
+            0xFF => {
+                i += 1;
+                continue;
+            }
+            0xDA => return Some(JpegMarkers { ids: ids?, adobe }),
+            0xD9 => return None,
+            _ => {}
         }
-        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-            return data.get(i + 9).map(|n| usize::from(*n));
+        let length = usize::from(u16::from_be_bytes([*data.get(i + 2)?, *data.get(i + 3)?]));
+        let segment = data.get(i + 4..i + 2 + length)?;
+        match marker {
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) && ids.is_none() => {
+                let count = usize::from(*segment.get(5)?);
+                ids = Some((0..count).map(|k| segment.get(6 + 3 * k).copied()).collect::<Option<Vec<u8>>>()?);
+            }
+            0xEE if segment.starts_with(b"Adobe") => adobe = Some(*segment.get(11)?),
+            _ => {}
         }
-        if matches!(marker, 0xD9 | 0xDA) {
-            return None;
-        }
-        i += 2 + usize::from(u16::from_be_bytes([*data.get(i + 2)?, *data.get(i + 3)?]));
+        i += 2 + length;
     }
+}
+
+/// Whether zune-jpeg, which decodes a three-channel JPEG here, takes its
+/// samples as RGB or YCbCr the way pdf.js does. zune-jpeg takes RGB when
+/// the component ids are 'R', 'G', 'B' or an Adobe segment says transform
+/// 0; pdf.js lets an Adobe segment decide, then the ids. libjpeg decides as
+/// pdf.js does once a JFIF segment, which every mode removes before this
+/// is asked, is gone.
+fn readers_agree(markers: &JpegMarkers) -> bool {
+    let rgb_ids = markers.ids == b"RGB";
+    let zune = rgb_ids || markers.adobe == Some(0);
+    zune == markers.adobe.map_or(rgb_ids, |transform| transform == 0)
 }
 
 /// The inline-image abbreviations a picture's own dictionary may carry.
@@ -4175,16 +4206,12 @@ mod tests {
         [&[0xFF, 0xEE, 0x00, 0x0E][..], b"Adobe", &[0, 100, 0, 0, 0, 0, transform]].concat()
     }
 
-    fn jfif() -> Vec<u8> {
-        [&[0xFF, 0xE0, 0x00, 0x10][..], b"JFIF\0", &[1, 1, 0, 0, 1, 0, 1, 0, 0]].concat()
-    }
-
     /// Whether a three-channel JPEG's samples are YCbCr or RGB is decided by
     /// its markers, and readers decide differently: zune-jpeg, which Fast
     /// decodes with, takes component ids R, G, B as RGB over an Adobe
-    /// segment; pdf.js lets the Adobe segment decide; libjpeg lets a JFIF
-    /// segment decide before either. A JPEG they would read in different
-    /// colours is left alone; one they agree on is still re-encoded.
+    /// segment; pdf.js lets the Adobe segment decide. A JPEG they would read
+    /// in different colours is left alone; one they agree on is still
+    /// re-encoded.
     #[test]
     fn fast_leaves_alone_a_jpeg_that_readers_read_in_different_colours() {
         const RGB: [u8; 3] = *b"RGB";
@@ -4192,9 +4219,7 @@ mod tests {
         let cases = [
             ("adobe_ycc_with_rgb_ids", RGB, vec![adobe(1)], false),
             ("adobe_ycck_with_rgb_ids", RGB, vec![adobe(2)], false),
-            ("jfif_and_adobe_rgb", NUMBERED, vec![jfif(), adobe(0)], false),
             ("numbered_ids", NUMBERED, vec![], true),
-            ("jfif", NUMBERED, vec![jfif()], true),
             ("adobe_ycc", NUMBERED, vec![adobe(1)], true),
             ("rgb_ids", RGB, vec![], true),
             ("adobe_rgb_with_rgb_ids", RGB, vec![adobe(0)], true),
