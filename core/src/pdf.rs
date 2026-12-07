@@ -806,8 +806,9 @@ fn not_content_named(doc: &Document, object: &Object, known: &mut BTreeSet<Objec
 /// Every stream the document draws as content: form XObjects and tiling
 /// patterns by their own dictionaries, the type followed through a
 /// reference, whatever a /Contents, /CharProcs or /AP entry anywhere in
-/// the document refers to, and the group /G of every soft mask (/S of
-/// /Alpha or /Luminosity), which pdf.js draws whatever its /Subtype says.
+/// the document refers to, and the group /G of every dictionary that is an
+/// /SMask value or names an /S, which pdf.js draws as a form whatever the
+/// /S and whatever the group's own dictionary say.
 fn content_streams(doc: &Document) -> BTreeSet<ObjectId> {
     let mut found = BTreeSet::new();
     for (id, object) in &doc.objects {
@@ -845,9 +846,14 @@ fn content_streams_named(doc: &Document, dict: &lopdf::Dictionary, found: &mut B
             found.extend(streams_at(doc, value, true, 6));
         }
     }
-    let soft_mask = matches!(followed(doc, dict, b"S").and_then(|o| o.as_name().ok()), Some(b"Alpha" | b"Luminosity"));
-    if let (true, Ok(group)) = (soft_mask, dict.get(b"G")) {
+    let has_kind = followed(doc, dict, b"S").is_some_and(|o| o.as_name().is_ok());
+    if let (true, Ok(group)) = (has_kind, dict.get(b"G")) {
         found.extend(streams_at(doc, group, false, 4));
+    }
+    if let Some(Object::Dictionary(mask)) = followed(doc, dict, b"SMask") {
+        if let Ok(group) = mask.get(b"G") {
+            found.extend(streams_at(doc, group, false, 4));
+        }
     }
     dict.iter().for_each(|(_, v)| content_streams_in(doc, v, found));
 }
