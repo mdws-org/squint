@@ -2915,6 +2915,29 @@ mod tests {
         }
     }
 
+    /// An appearance stream is a form XObject, but readers draw one whose
+    /// dictionary does not say so as well, so it is found through the /AP
+    /// that names it rather than by its /Subtype.
+    #[test]
+    fn an_appearance_stream_without_a_subtype_is_still_read() {
+        let mut doc = Document::with_version("1.5");
+        let ap = doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! { "BBox" => rect(10, 10) },
+            inline_image("/F /DCT", &jpeg_with_exif()),
+        )));
+        let annot = doc.add_object(dictionary! {
+            "Type" => name("Annot"), "Subtype" => name("Square"), "Rect" => rect(10, 10),
+            "AP" => dictionary! { "N" => Object::Reference(ap) },
+        });
+        one_page(&mut doc, dictionary! { "Annots" => vec![Object::Reference(annot)] }, dictionary! { "MediaBox" => rect(612, 792) });
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        match rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None) {
+            Ok(_) => panic!("Strip reported success"),
+            Err(e) => assert!(e.to_string().contains("inline"), "refused for another reason: {e}"),
+        }
+    }
+
     /// Only Strip claims the metadata is gone; the other modes leave inline
     /// images as they found them, as before.
     #[test]
