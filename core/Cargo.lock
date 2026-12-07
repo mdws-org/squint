@@ -1078,6 +1078,7 @@ name = "squint-core"
 version = "0.9.10"
 dependencies = [
  "fast-ssim2",
+ "flate2",
  "image",
  "imagequant",
  "lopdf",
@@ -1085,6 +1086,7 @@ dependencies = [
  "oxipng",
  "resvg",
  "rgb",
+ "weezl 0.2.1",
 ]
 
 [[package]]

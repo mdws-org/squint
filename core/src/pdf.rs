@@ -1445,9 +1445,10 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
     Ok(stripped)
 }
 
-/// Decoded size allowed for each filter a stream is decoded through, against
-/// a stream built to expand without limit: a stream declares its own length
-/// and a file may declare anything.
+/// Decoded size allowed for a stream, against one built to expand without
+/// limit: a stream declares its own length and a file may declare anything.
+/// A content stream's filters share it; a picture's outer filters each have
+/// it.
 const MAX_DECODED: usize = 512 * 1024 * 1024;
 
 /// Filters whose output is image samples and nothing else, so a picture whose
@@ -1662,6 +1663,9 @@ fn followed<'a>(doc: &'a Document, dict: &'a lopdf::Dictionary, key: &[u8]) -> O
 /// Filters lopdf undoes, by the names a stream's dictionary gives them.
 const UNDONE: [&[u8]; 5] = [b"FlateDecode", b"LZWDecode", b"ASCII85Decode", b"ASCIIHexDecode", b"RunLengthDecode"];
 
+/// The most filters a stream may name, lopdf's own limit.
+const MAX_FILTERS: usize = 16;
+
 /// A stream's data with its filters undone the way pdf.js and MuPDF undo
 /// them, or `None` when that cannot be done with confidence.
 ///
@@ -1669,38 +1673,199 @@ const UNDONE: [&[u8]; 5] = [b"FlateDecode", b"LZWDecode", b"ASCII85Decode", b"AS
 /// reference wherever one is written; `lopdf` reads neither abbreviation,
 /// takes /Filter only as a name or an array of names, and treats parameters
 /// it cannot read as none. So a stream with /F or /DP is not read, the
-/// filters and their parameters are resolved here and handed to `lopdf`
-/// written out directly, and a filter or a predictor it does not implement,
-/// or a value that does not resolve, gives `None`. A /Filter of null or an
-/// empty array is no filter at all.
+/// filters and their parameters are resolved here, and a filter or a
+/// predictor that is not undone here, or a value that does not resolve,
+/// gives `None`. A /Filter of null or an empty array is no filter at all.
 fn decoded(doc: &Document, stream: &lopdf::Stream) -> Option<Vec<u8>> {
     decoded_within(doc, stream, MAX_DECODED)
 }
 
-/// `decoded`, with `budget` the most bytes decoding may produce.
+/// `decoded`, with `budget` the most bytes all of the stream's filters
+/// together may produce.
 fn decoded_within(doc: &Document, stream: &lopdf::Stream, budget: usize) -> Option<Vec<u8>> {
-    if stream.dict.has(b"F") || stream.dict.has(b"DP") {
+    let (filters, params) = filter_chain(doc, &stream.dict)?;
+    undo_filters(&stream.content, &filters, &params, budget)
+}
+
+/// A stream's filters in decoding order, each with its parameters resolved,
+/// or `None` when they are not read with confidence (see `decoded`).
+fn filter_chain(doc: &Document, dict: &lopdf::Dictionary) -> Option<(Vec<Vec<u8>>, Vec<Object>)> {
+    if dict.has(b"F") || dict.has(b"DP") {
         return None;
     }
-    let (filters, as_array) = match stream.dict.get(b"Filter") {
+    let (filters, as_array) = match dict.get(b"Filter") {
         Err(_) => (Vec::new(), false),
         Ok(given) => match doc.dereference(given).ok()?.1 {
             Object::Null => (Vec::new(), false),
-            Object::Array(_) => (filter_names(doc, &stream.dict)?, true),
-            _ => (filter_names(doc, &stream.dict)?, false),
+            Object::Array(_) => (filter_names(doc, dict)?, true),
+            _ => (filter_names(doc, dict)?, false),
         },
     };
     if filters.is_empty() {
-        return Some(stream.content.clone());
+        return Some((filters, Vec::new()));
     }
-    if !filters.iter().all(|f| UNDONE.contains(&f.as_slice())) {
+    if filters.len() > MAX_FILTERS || !filters.iter().all(|f| UNDONE.contains(&f.as_slice())) {
         return None;
     }
-    let params = decode_params(doc, &stream.dict, filters.len(), as_array)?;
-    let mut written = lopdf::Dictionary::new();
-    written.set("Filter", filters.into_iter().map(Object::Name).collect::<Vec<_>>());
-    written.set("DecodeParms", params);
-    lopdf::Stream::new(written, stream.content.clone()).decompressed_content_with_limit(budget).ok()
+    let params = decode_params(doc, dict, filters.len(), as_array)?;
+    Some((filters, params))
+}
+
+/// `content` with `filters` undone in order, each with the parameters at
+/// its position in `params`, or `None` when one does not undo whole
+/// (`undo_filter`) or all of them together produce more than `budget`
+/// bytes.
+fn undo_filters(content: &[u8], filters: &[Vec<u8>], params: &[Object], budget: usize) -> Option<Vec<u8>> {
+    let mut bytes = content.to_vec();
+    let mut left = budget;
+    for (filter, given) in filters.iter().zip(params) {
+        bytes = undo_filter(filter, given, &bytes, left)?;
+        left = left.checked_sub(bytes.len())?;
+    }
+    Some(bytes)
+}
+
+/// `input` with one filter undone, producing at most `limit` bytes. lopdf
+/// hands back whatever came before a bad byte, a bad code or the end of
+/// the data as if it were all of it, where pdf.js reads on, so each
+/// filter's data must be shown whole first: Flate and LZW are decoded
+/// here, and the others must reach the end their filter marks before lopdf
+/// decodes them. A predictor is applied by lopdf to data already shown
+/// whole.
+fn undo_filter(filter: &[u8], params: &Object, input: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let whole = match filter {
+        b"FlateDecode" => inflate_whole(input, limit)?,
+        b"LZWDecode" => lzw_whole(input, param(params, b"EarlyChange").unwrap_or(1) != 0, limit)?,
+        b"RunLengthDecode" if run_length_ends(input) => through_lopdf(filter, &Object::Null, input, limit)?,
+        b"ASCIIHexDecode" if hex_ends(input) => through_lopdf(filter, &Object::Null, input, limit)?,
+        b"ASCII85Decode" if base85_ends(input) => through_lopdf(filter, &Object::Null, input, limit)?,
+        _ => return None,
+    };
+    let predicted = matches!(filter, b"FlateDecode" | b"LZWDecode") && param(params, b"Predictor").unwrap_or(1) > 1;
+    if predicted {
+        through_lopdf(filter, params, input, limit)
+    } else {
+        Some(whole)
+    }
+}
+
+/// An integer among one filter's parameters.
+fn param(params: &Object, key: &[u8]) -> Option<i64> {
+    params.as_dict().ok()?.get(key).ok()?.as_i64().ok()
+}
+
+fn through_lopdf(filter: &[u8], params: &Object, input: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut dict = lopdf::Dictionary::new();
+    dict.set("Filter", Object::Name(filter.to_vec()));
+    dict.set("DecodeParms", params.clone());
+    lopdf::Stream::new(dict, input.to_vec()).decompressed_content_with_limit(limit).ok()
+}
+
+/// `input` inflated, when it is one whole zlib stream (RFC 1950) and
+/// nothing after it but white space: the deflate data reaches its final
+/// block, and `zlib_intact` holds. `None` past `limit` bytes.
+fn inflate_whole(input: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut inflater = flate2::Decompress::new(true);
+    let mut out = Vec::new();
+    loop {
+        if out.len() > limit {
+            return None;
+        }
+        out.reserve(limit.saturating_add(1).saturating_sub(out.len()).min(1 << 16));
+        let (read, written) = (inflater.total_in(), inflater.total_out());
+        let rest = input.get(usize::try_from(read).ok()?..)?;
+        if inflater.decompress_vec(rest, &mut out, flate2::FlushDecompress::None).ok()? == flate2::Status::StreamEnd {
+            break;
+        }
+        if inflater.total_in() == read && inflater.total_out() == written {
+            return None;
+        }
+    }
+    let end = usize::try_from(inflater.total_in()).ok()?;
+    let trailer_only = input.get(end..)?.iter().all(u8::is_ascii_whitespace);
+    (out.len() <= limit && trailer_only && zlib_intact(input, &out)).then_some(out)
+}
+
+/// Whether `stored` is a zlib stream (RFC 1950) that ends with the checksum
+/// of `inflated`: a header naming deflate, a window zlib allows and no
+/// preset dictionary, and the Adler-32 of `inflated` as its last four
+/// bytes, or as four bytes followed only by white space. The checksum's own
+/// bytes may be white space, so each length of trailing white space is
+/// tried.
+fn zlib_intact(stored: &[u8], inflated: &[u8]) -> bool {
+    let &[method, flags, ..] = stored else { return false };
+    let header = method & 0x0F == 8 && method >> 4 <= 7 && flags & 0x20 == 0 && u16::from_be_bytes([method, flags]) % 31 == 0;
+    let sum = adler32(inflated).to_be_bytes();
+    let trailing = stored.iter().rev().take_while(|b| b.is_ascii_whitespace()).count();
+    header && (0..=trailing).any(|n| stored[..stored.len() - n].ends_with(&sum))
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let (mut a, mut b) = (1u32, 0u32);
+    // The most bytes that can be summed before `b` could overflow.
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
+    }
+    (b << 16) | a
+}
+
+/// LZW data (ISO 32000-1 7.4.4) decoded, when every code is one the table
+/// holds and an end-of-data code is reached. `early` is the /EarlyChange
+/// that lopdf and pdf.js default to 1. `None` past `limit` bytes.
+fn lzw_whole(input: &[u8], early: bool, limit: usize) -> Option<Vec<u8>> {
+    use weezl::{decode::Decoder, BitOrder, LzwStatus};
+    let mut decoder = if early { Decoder::with_tiff_size_switch(BitOrder::Msb, 8) } else { Decoder::new(BitOrder::Msb, 8) };
+    let (mut out, mut buffer, mut at) = (Vec::new(), [0u8; 4096], 0);
+    loop {
+        let result = decoder.decode_bytes(input.get(at..)?, &mut buffer);
+        at += result.consumed_in;
+        out.extend_from_slice(&buffer[..result.consumed_out]);
+        if out.len() > limit {
+            return None;
+        }
+        match result.status.ok()? {
+            LzwStatus::Done => return Some(out),
+            LzwStatus::Ok if result.consumed_in + result.consumed_out > 0 => {}
+            _ => return None,
+        }
+    }
+}
+
+/// Whether RunLength data reaches its end-of-data byte (128) with every
+/// run before it whole.
+fn run_length_ends(input: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(&length) = input.get(at) {
+        match length {
+            128 => return true,
+            0..=127 => at += usize::from(length) + 2,
+            _ => at += 2,
+        }
+    }
+    false
+}
+
+/// Whether ASCII hex data reaches its end marker `>` with nothing before it
+/// but hex digits and white space.
+fn hex_ends(input: &[u8]) -> bool {
+    input
+        .iter()
+        .position(|b| *b == b'>')
+        .is_some_and(|end| input[..end].iter().all(|b| b.is_ascii_hexdigit() || b.is_ascii_whitespace()))
+}
+
+/// Whether base-85 data reaches its end marker `~>` with nothing before it
+/// but base-85 digits, `z`, and the white space both lopdf and pdf.js pass
+/// over (space, tab, carriage return and line feed).
+fn base85_ends(input: &[u8]) -> bool {
+    let digit = |c: u8| matches!(c, b'!'..=b'u' | b'z' | b' ' | b'\t' | b'\r' | b'\n');
+    input.iter().position(|&c| !digit(c)).is_some_and(|end| input[end..].starts_with(b"~>"))
 }
 
 /// The decode parameters of each of `count` filters, resolved, as a reader
