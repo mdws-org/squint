@@ -3,6 +3,15 @@
     <channel>
         <title>Squint</title>
         <item>
+            <title>0.9.10</title>
+            <pubDate>Mon, 07 Dec 2026 08:00:29 -0700</pubDate>
+            <sparkle:version>27</sparkle:version>
+            <sparkle:shortVersionString>0.9.10</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/mdws-org/squint/releases/download/v0.9.10/Squint-0.9.10.zip" length="7824611" type="application/octet-stream" sparkle:edSignature="QzJaoxzEKoFDX7YjV4R8TsayMBw6+JLzj8vKYzlGZay6L22Q5tVUgO7wLpnVik/28VRSz/u1pB6YAkSVWPtOCA=="/>
+        </item>
+        <item>
             <title>0.9.9</title>
             <pubDate>Sat, 07 Nov 2026 11:47:34 -0700</pubDate>
             <sparkle:version>26</sparkle:version>
@@ -19,15 +28,6 @@
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <enclosure url="https://github.com/mdws-org/squint/releases/download/v0.9.8/Squint-0.9.8.zip" length="7394148" type="application/octet-stream" sparkle:edSignature="87ETyCUIg7DO1q8sHryKlJaJNdvfsDVDaE5GNzAG29xsiE7QTvzUw7Y1z5DbdGivBvd5s6IoVszoFRjSch9LBA=="/>
-        </item>
-        <item>
-            <title>0.9.7</title>
-            <pubDate>Sat, 24 Oct 2026 08:45:16 -0500</pubDate>
-            <sparkle:version>24</sparkle:version>
-            <sparkle:shortVersionString>0.9.7</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/mdws-org/squint/releases/download/v0.9.7/Squint-0.9.7.zip" length="7393881" type="application/octet-stream" sparkle:edSignature="saMJBVUInUX0MnZEiJrNTbquQ6sqRHJnXeiYcnn7edfaGMTP+NGpnAaOfy+kWAVP1Hp7DpsVt0gPt/tUqod/BA=="/>
         </item>
     </channel>
 </rss>
