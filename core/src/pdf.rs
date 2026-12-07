@@ -1829,9 +1829,10 @@ fn jbig2_globals_named(doc: &Document) -> BTreeSet<ObjectId> {
 
 /// Keys that have a reader take a stream's data or its decoding from
 /// somewhere other than its bytes, /Filter and /DecodeParms: an external
-/// file and its filters, the /DP abbreviation pdf.js reads, and the
-/// /DecodeParams misspelling some writers use.
-const JBIG2_REFUSED_KEYS: [&[u8]; 5] = [b"F", b"FFilter", b"FDecodeParms", b"DP", b"DecodeParams"];
+/// file and its filters, and the /DecodeParams misspelling some writers
+/// use. /DP, which pdf.js reads as /DecodeParms, refuses the document
+/// before this is reached (`refuse_abbreviated_filters`).
+const JBIG2_REFUSED_KEYS: [&[u8]; 4] = [b"F", b"FFilter", b"FDecodeParms", b"DecodeParams"];
 
 /// Whether a stream holds none of `JBIG2_REFUSED_KEYS`, is not typed as an
 /// object stream or cross-reference stream (which lopdf regenerates or
@@ -3026,7 +3027,6 @@ mod tests {
             jb2_case("/F on the picture", shaped(&|_, dict, _| dict.set("F", Object::string_literal("scan.jb2"))), false),
             jb2_case("/FFilter on the picture", shaped(&|_, dict, _| dict.set("FFilter", name("JBIG2Decode"))), false),
             jb2_case("/FDecodeParms on the picture", shaped(&|_, dict, _| dict.set("FDecodeParms", dictionary! {})), false),
-            jb2_case("/DP on the picture", shaped(&|_, dict, g| dict.set("DP", dictionary! { "JBIG2Globals" => Object::Reference(g.unwrap()) })), false),
             jb2_case("/DecodeParams on the picture", shaped(&|_, dict, g| dict.set("DecodeParams", dictionary! { "JBIG2Globals" => Object::Reference(g.unwrap()) })), false),
             jb2_case(
                 "/DecodeParms of two entries",
@@ -3059,7 +3059,6 @@ mod tests {
             jb2_case("globals under Flate with a wrong checksum", drawn_with(flate(), bad_checksum), false),
             jb2_case("globals typed as an object stream", jb2_globals_with("/Type/ObjStm/N 0/First 0"), false),
             jb2_case("globals typed as a cross-reference stream", jb2_globals_with("/Type/XRef"), false),
-            jb2_case("globals carrying /DP", drawn_with(dictionary! { "DP" => dictionary! {} }, jb2_symbols(0)), false),
             jb2_case("globals that are not segments", drawn_with(dictionary! {}, JB2_CANARY.as_bytes().to_vec()), false),
             jb2_case(
                 "a stream with /Subtype given by reference, holding a comment",
@@ -3250,6 +3249,14 @@ mod tests {
                 })
                 .0,
             ),
+            (
+                "/DP on a clean JBIG2 picture",
+                jb2_pdf(&[jb2_drawing()], Some((dictionary! {}, jb2_symbols(0))), &|_, dict, g| {
+                    dict.set("DP", dictionary! { "JBIG2Globals" => Object::Reference(g.unwrap()) });
+                })
+                .0,
+            ),
+            ("/DP on a clean JBIG2 globals stream", jb2_pdf(&[jb2_drawing()], Some((dictionary! { "DP" => dictionary! {} }, jb2_symbols(0))), KEEP).0),
             ("/F /FlateDecode on a page's contents", page_contents_with("/F/FlateDecode")),
         ];
         let accepted = [
