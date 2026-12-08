@@ -820,19 +820,29 @@ const INLINE_DICTIONARY_LIMIT: usize = 16 * 1024;
 /// whatever byte comes before it (pdf.js takes `cmBI` to end in the
 /// operator), after syntax a reader passes over, and inside another inline
 /// picture's data, since readers do not agree on where that data ends.
+/// `None` too when the dictionaries together take more reading than four
+/// times the stream's length and four windows, which no real stream does.
 fn draws_compressed_inline(data: &[u8]) -> Option<bool> {
+    inline_search(data, 4 * data.len() + 4 * INLINE_DICTIONARY_LIMIT).0
+}
+
+/// `draws_compressed_inline`, reading at most `budget` bytes for all the
+/// dictionaries together, with the bytes it read.
+fn inline_search(data: &[u8], budget: usize) -> (Option<bool>, usize) {
+    let mut examined = 0;
     for (i, _) in data.windows(2).enumerate().filter(|(_, pair)| *pair == b"BI") {
-        let end = data.len().min(i + INLINE_DICTIONARY_LIMIT);
+        let end = data.len().min(i + INLINE_DICTIONARY_LIMIT.min(budget - examined));
         let window = Scan::new(&data[..end]);
         let refused = inline_filter_refused(&window, skip_space(&window, i + 2));
+        examined += window.far.get().min(end) - i;
         if window.far.get() > end && end < data.len() {
-            return None;
+            return (None, examined);
         }
         if refused == Some(true) {
-            return Some(true);
+            return (Some(true), examined);
         }
     }
-    Some(false)
+    (Some(false), examined)
 }
 
 /// Bytes read as content syntax, and one past the furthest index reading
