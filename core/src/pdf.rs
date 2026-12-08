@@ -772,39 +772,103 @@ fn opens_inline_picture(data: &[u8]) -> bool {
     })
 }
 
-/// Streams known to hold something other than content: pictures, by their
-/// own /Subtype; embedded files, XMP packets, object streams and
-/// cross-reference streams, by their /Type; sampled functions, by their
-/// /FunctionType 0; and by the entries that name them, font programs,
-/// embedded files, colour profiles, XMP packets, pictures (masks and
-/// thumbnails), JBIG2 global segments and CID font tables (`NAMED_NOT_CONTENT`,
-/// /EF, the stream of an ICCBased colour space).
+/// Streams known to hold something other than content: attached files
+/// (`embedded_files`); those whose own dictionary says so (`holds_data`);
+/// those the catalog names as data (`catalog_data`); and by the entries
+/// that name them, font programs, colour profiles, XMP packets, pictures
+/// (masks and thumbnails), JBIG2 global segments, CID font tables and
+/// sounds (`NAMED_NOT_CONTENT`, the stream of an ICCBased colour space).
 fn not_content(doc: &Document) -> BTreeSet<ObjectId> {
-    let mut known = BTreeSet::new();
+    let mut known = embedded_files(doc);
+    known.extend(catalog_data(doc));
     for (id, object) in &doc.objects {
-        if let Object::Stream(s) = object {
-            let name_at = |key: &[u8]| followed(doc, &s.dict, key).and_then(|o| o.as_name().ok());
-            let sampled = followed(doc, &s.dict, b"FunctionType").and_then(|o| o.as_i64().ok()) == Some(0);
-            if name_at(b"Subtype") == Some(&b"Image"[..])
-                || sampled
-                || matches!(name_at(b"Type"), Some(b"EmbeddedFile" | b"Metadata" | b"ObjStm" | b"XRef"))
-            {
-                known.insert(*id);
-            }
+        if matches!(object, Object::Stream(s) if holds_data(doc, &s.dict)) {
+            known.insert(*id);
         }
         not_content_named(doc, object, &mut known);
     }
     known
 }
 
+/// Whether a stream's own dictionary, its values followed through
+/// references, says it holds data: a picture (/Subtype /Image); a sampled
+/// function (/FunctionType 0); the vertices of a mesh shading (/ShadingType
+/// 4 to 7, ISO 32000-1 8.7.4.5.5 to 8.7.4.5.8); a threshold array
+/// (/HalftoneType 6, 10 or 16, 10.5.5.3 to 10.5.5.5); and, by its /Type, an
+/// XMP packet, an object or cross-reference stream, 3D artwork (13.6.3) or a
+/// sound (13.3).
+fn holds_data(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    let name_at = |key: &[u8]| followed(doc, dict, key).and_then(|o| o.as_name().ok());
+    let number_at = |key: &[u8]| followed(doc, dict, key).and_then(|o| o.as_i64().ok());
+    name_at(b"Subtype") == Some(&b"Image"[..])
+        || number_at(b"FunctionType") == Some(0)
+        || matches!(number_at(b"ShadingType"), Some(4..=7))
+        || matches!(number_at(b"HalftoneType"), Some(6 | 10 | 16))
+        || matches!(name_at(b"Type"), Some(b"Metadata" | b"ObjStm" | b"XRef" | b"3D" | b"Sound"))
+}
+
+/// Streams the catalog names as data: the XML packets of an XFA form, which
+/// /AcroForm /XFA gives as one stream or an array of names and streams (ISO
+/// 32000-1 12.7.8), and every stream a document security store reaches,
+/// its certificates, OCSP responses, CRLs and timestamps (/DSS and its /VRI
+/// entries, ISO 32000-2 12.8.4.3).
+fn catalog_data(doc: &Document) -> Vec<ObjectId> {
+    let Ok(catalog) = doc.catalog() else { return Vec::new() };
+    let mut found = Vec::new();
+    if let Some(Object::Dictionary(form)) = followed(doc, catalog, b"AcroForm") {
+        if let Ok(xfa) = form.get(b"XFA") {
+            found.extend(streams_at(doc, xfa, false, 4));
+        }
+    }
+    if let Ok(store) = catalog.get(b"DSS") {
+        found.extend(streams_at(doc, store, true, 10));
+    }
+    found
+}
+
+/// Streams that hold an attached file: those whose /Type is EmbeddedFile,
+/// and those an /EF dictionary anywhere names, since /Type on them is
+/// optional. No mode reads or changes them.
+fn embedded_files(doc: &Document) -> BTreeSet<ObjectId> {
+    let mut files = BTreeSet::new();
+    for (id, object) in &doc.objects {
+        if let Object::Stream(s) = object {
+            if followed(doc, &s.dict, b"Type").and_then(|o| o.as_name().ok()) == Some(&b"EmbeddedFile"[..]) {
+                files.insert(*id);
+            }
+        }
+        embedded_files_named(doc, object, &mut files);
+    }
+    files
+}
+
+/// Add to `files` the streams that the /EF dictionaries written inside
+/// `object` name.
+fn embedded_files_named(doc: &Document, object: &Object, files: &mut BTreeSet<ObjectId>) {
+    let dict = match object {
+        Object::Array(items) => {
+            items.iter().for_each(|o| embedded_files_named(doc, o, files));
+            return;
+        }
+        Object::Dictionary(d) => d,
+        Object::Stream(s) => &s.dict,
+        _ => return,
+    };
+    if let Some(Object::Dictionary(ef)) = followed(doc, dict, b"EF") {
+        files.extend(ef.iter().filter_map(|(_, v)| v.as_reference().ok()));
+    }
+    dict.iter().for_each(|(_, v)| embedded_files_named(doc, v, files));
+}
+
 /// Entries whose stream holds something other than content: font programs,
 /// an output profile, an XMP packet, a picture's soft mask or stencil mask,
-/// a page's thumbnail picture, JBIG2 global segments, and a CID font's
-/// glyph map and glyph set. An /SMask that is a dictionary is a soft-mask
-/// group, whose /G is drawn content (`content_streams`).
-const NAMED_NOT_CONTENT: [&[u8]; 11] = [
+/// a page's thumbnail picture, JBIG2 global segments, a CID font's glyph
+/// map and glyph set, and the sound of a sound annotation or action (ISO
+/// 32000-1 12.5.6.16, 12.6.4.8). An /SMask that is a dictionary is a
+/// soft-mask group, whose /G is drawn content (`content_streams`).
+const NAMED_NOT_CONTENT: [&[u8]; 12] = [
     b"FontFile", b"FontFile2", b"FontFile3", b"DestOutputProfile", b"Metadata", b"SMask", b"Mask", b"Thumb", b"JBIG2Globals",
-    b"CIDToGIDMap", b"CIDSet",
+    b"CIDToGIDMap", b"CIDSet", b"Sound",
 ];
 
 /// Add to `known` the streams that the arrays and dictionaries written
@@ -825,9 +889,6 @@ fn not_content_named(doc: &Document, object: &Object, known: &mut BTreeSet<Objec
     };
     for key in NAMED_NOT_CONTENT {
         known.extend(dict.get(key).ok().and_then(|o| o.as_reference().ok()));
-    }
-    if let Some(Object::Dictionary(files)) = followed(doc, dict, b"EF") {
-        known.extend(files.iter().filter_map(|(_, v)| v.as_reference().ok()));
     }
     dict.iter().for_each(|(_, v)| not_content_named(doc, v, known));
 }
