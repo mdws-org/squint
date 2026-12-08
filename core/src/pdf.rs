@@ -1135,8 +1135,9 @@ fn regular_end(data: &Scan, mut i: usize) -> usize {
 /// Where the object that starts at `i` ends: a name, a literal or hex
 /// string, an array, a dictionary, a reference (`5 0 R`), a brace, or a run
 /// of regular characters (a number, `true`, `null`, or a word pdf.js would
-/// take as a command). `None` for anything else, and for an array or
-/// dictionary nested past 32 levels.
+/// take as a command). A hex string ends at its first `>` whatever comes
+/// before it, since pdf.js skips bytes that are not hex digits. `None` for
+/// anything else, and for an array or dictionary nested past 32 levels.
 fn value_end(data: &Scan, i: usize, depth: usize) -> Option<usize> {
     if depth > 32 {
         return None;
@@ -1150,7 +1151,7 @@ fn value_end(data: &Scan, i: usize, depth: usize) -> Option<usize> {
             while *data.get(close)? != b'>' {
                 close += 1;
             }
-            data.bytes[i + 1..close].iter().all(|b| b.is_ascii_hexdigit() || is_white(*b)).then_some(close + 1)
+            Some(close + 1)
         }
         b'[' => elements_end(data, i + 1, b"]", depth),
         b'{' | b'}' => Some(i + 1),
