@@ -3789,8 +3789,15 @@ mod tests {
             [ascii85(&plain[..8]), b" \r\n".to_vec(), ascii85(&plain[8..]), b"~>".to_vec()].concat(), false);
         content("lzw_with_an_invalid_code", |_| dictionary! { "Filter" => name("LZWDecode") },
             lzw_codes(&[&[256][..], &literal_codes(b"q Q\n"), &[400], &literal_codes(&dct), &[257]].concat()), true);
-        content("lzw_without_its_end", |_| dictionary! { "Filter" => name("LZWDecode") },
-            lzw_codes(&[&[256][..], &literal_codes(&plain)].concat()), true);
+        // pdf.js and MuPDF stop at the end of the data where a code would
+        // start, so that ends it when the bits left are padding.
+        content("lzw_cut_after_its_last_code", |_| dictionary! { "Filter" => name("LZWDecode") },
+            lzw_codes(&[&[256][..], &literal_codes(&plain)].concat()), false);
+        content("lzw_cut_in_bits_that_are_not_padding", |_| dictionary! { "Filter" => name("LZWDecode") }, {
+            let mut stored = lzw_codes(&[&[256][..], &literal_codes(&plain)].concat());
+            *stored.last_mut().unwrap() |= 1;
+            stored
+        }, true);
         content("lzw_whole", |_| dictionary! { "Filter" => name("LZWDecode") },
             lzw_codes(&[&[256][..], &literal_codes(&plain), &[257]].concat()), false);
         content("flate_with_a_wrong_checksum", |_| dictionary! { "Filter" => name("FlateDecode") }, {
@@ -4732,7 +4739,15 @@ mod tests {
         let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(out.images_rewritten, 1, "the picture was not re-encoded");
         assert!(!has(&out.data, b"GPS 33.4484N"), "the EXIF survived");
-        assert!(stream_in(&out.data, id).content.len() < bytes.len(), "test premise");
+        let (stream, filter, _) = picture_entries(&out.data, id);
+        let jpeg = match filter {
+            Some(Object::Name(n)) if n == b"DCTDecode" => Some(stream.content.clone()),
+            Some(f) if f == Object::from(vec![name("FlateDecode"), name("DCTDecode")]) => inflate_whole(&stream.content, MAX_DECODED),
+            other => panic!("the picture ended under /Filter {other:?}"),
+        };
+        let jpeg = jpeg.expect("the stored bytes do not undo through the /Filter they are under");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]), "the stored bytes under /Filter are not a JPEG");
+        assert!(jpeg != noise_jpeg(3, 128) && jpeg != with_exif(&noise_jpeg(3, 128)), "the picture was not re-encoded");
     }
 
     /// A small JPEG under Flate is stored bare when bare is smaller, its own
@@ -4777,5 +4792,288 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// A stream of data a fixture adds, and the entries the page and the
+    /// catalog get to name it.
+    type Placed = (ObjectId, lopdf::Dictionary, lopdf::Dictionary);
+    type Place = fn(&mut Document) -> Placed;
+
+    /// A one-page PDF holding the stream `place` adds, its page drawing
+    /// `PLAIN_CONTENT` or, with `drawn`, that stream as its /Contents.
+    fn holding_data(place: Place, drawn: bool) -> Vec<u8> {
+        let mut doc = Document::with_version("1.7");
+        let (data, mut page, entries) = place(&mut doc);
+        let contents = if drawn { data } else { doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, PLAIN_CONTENT.to_vec()))) };
+        page.set("Contents", Object::Reference(contents));
+        one_page(&mut doc, page, dictionary! { "MediaBox" => rect(612, 792) });
+        let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let catalog = doc.get_object_mut(root).unwrap().as_dict_mut().unwrap();
+        for (key, value) in entries.iter() {
+            catalog.set(key.clone(), value.clone());
+        }
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// Each stream of data, holding what an inline picture opens with, does
+    /// not refuse Strip in the place it holds data, and does when the same
+    /// stream is also a page's content.
+    fn data_read_only_when_drawn(cases: &[(&str, Place)]) {
+        let mut wrong = Vec::new();
+        for (case, place) in cases {
+            if let Err(e) = rewrite(&holding_data(*place, false), Mode::Strip, 0.0, 0.0, 0, None) {
+                wrong.push(format!("{case}: refused: {e}"));
+            }
+            if rewrite(&holding_data(*place, true), Mode::Strip, 0.0, 0.0, 0, None).is_ok() {
+                wrong.push(format!("{case}: drawn as page content, Strip reported success"));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// XFA packets with a logo in base64, where `BI/` falls in the text.
+    const XFA_WITH_BASE64: &[u8] =
+        b"<?xml version=\"1.0\"?><template><field><value><image contentType=\"image/png\">iVBORw0KGgoAAAANSUhEUgABI/W8AAAAfFcSJAAAA</image></value></field></template>";
+
+    fn xfa_stream(doc: &mut Document) -> ObjectId {
+        doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, XFA_WITH_BASE64.to_vec())))
+    }
+
+    /// An AcroForm's /XFA holds XML that viewers parse as XML, never as
+    /// content; LiveCycle and AEM forms embed pictures in it as base64, whose
+    /// alphabet holds B, I and /. Such a form was refused.
+    #[test]
+    fn an_xfa_form_is_not_read_as_content_unless_drawn() {
+        data_read_only_when_drawn(&[
+            ("xfa_stream", |d| {
+                let xfa = xfa_stream(d);
+                (xfa, dictionary! {}, dictionary! { "AcroForm" => dictionary! { "Fields" => Object::Array(vec![]), "XFA" => Object::Reference(xfa) } })
+            }),
+            ("xfa_array_of_packets", |d| {
+                let (preamble, template) = (d.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, b"<xdp:xdp>".to_vec()))), xfa_stream(d));
+                let packets = vec![Object::string_literal("preamble"), Object::Reference(preamble), Object::string_literal("template"), Object::Reference(template)];
+                (template, dictionary! {}, dictionary! { "AcroForm" => dictionary! { "Fields" => Object::Array(vec![]), "XFA" => packets } })
+            }),
+            ("xfa_array_and_form_by_reference", |d| {
+                let template = xfa_stream(d);
+                let packets = d.add_object(vec![Object::string_literal("template"), Object::Reference(template)]);
+                let form = d.add_object(dictionary! { "Fields" => Object::Array(vec![]), "XFA" => Object::Reference(packets) });
+                (template, dictionary! {}, dictionary! { "AcroForm" => Object::Reference(form) })
+            }),
+        ]);
+    }
+
+    /// Mesh vertex data that holds `BI /W`.
+    const MESH_DATA: &[u8] = b"\x00\x10\x7f\x03 BI /W \x01\x02\xfe\x80";
+
+    fn mesh_shading(doc: &mut Document, kind: Object) -> Placed {
+        let shading = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {
+            "ShadingType" => kind, "ColorSpace" => name("DeviceRGB"), "BitsPerCoordinate" => 8, "BitsPerComponent" => 8,
+            "BitsPerFlag" => 8, "VerticesPerRow" => 2, "Decode" => vec![0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()],
+        }, MESH_DATA.to_vec())));
+        (shading, dictionary! { "Resources" => dictionary! { "Shading" => dictionary! { "Sh0" => Object::Reference(shading) } } }, dictionary! {})
+    }
+
+    /// Shadings of types 4 to 7 are streams of binary vertex data, often
+    /// megabytes, written by matplotlib, cairo, Illustrator and Mathematica.
+    #[test]
+    fn a_mesh_shading_is_not_read_as_content_unless_drawn() {
+        data_read_only_when_drawn(&[
+            ("free_form_triangles", |d| mesh_shading(d, 4.into())),
+            ("lattice_triangles", |d| mesh_shading(d, 5.into())),
+            ("coons_patches", |d| mesh_shading(d, 6.into())),
+            ("tensor_patches", |d| mesh_shading(d, 7.into())),
+            ("type_by_reference", |d| {
+                let kind = d.add_object(6);
+                mesh_shading(d, Object::Reference(kind))
+            }),
+        ]);
+    }
+
+    fn data_stream(doc: &mut Document, dict: lopdf::Dictionary) -> ObjectId {
+        doc.add_object(Object::Stream(lopdf::Stream::new(dict, MESH_DATA.to_vec())))
+    }
+
+    fn halftone(doc: &mut Document, kind: i64) -> Placed {
+        let screen = data_stream(doc, dictionary! { "Type" => name("Halftone"), "HalftoneType" => kind, "Width" => 4, "Height" => 4,
+            "Width2" => 2, "Height2" => 2, "Xsquare" => 2, "Ysquare" => 2 });
+        let state = doc.add_object(dictionary! { "Type" => name("ExtGState"), "HT" => Object::Reference(screen) });
+        (screen, dictionary! { "Resources" => dictionary! { "ExtGState" => dictionary! { "GS0" => Object::Reference(state) } } }, dictionary! {})
+    }
+
+    /// 3D artwork, sounds, threshold-array halftones and the certificates,
+    /// OCSP responses, CRLs and timestamps of a document security store are
+    /// binary data, never content.
+    #[test]
+    fn three_d_sound_halftone_and_validation_data_are_not_read_as_content_unless_drawn() {
+        data_read_only_when_drawn(&[
+            ("three_d_artwork", |d| {
+                let art = data_stream(d, dictionary! { "Type" => name("3D"), "Subtype" => name("U3D") });
+                let annot = d.add_object(dictionary! { "Type" => name("Annot"), "Subtype" => name("3D"), "Rect" => rect(10, 10), "3DD" => Object::Reference(art) });
+                (art, dictionary! { "Annots" => vec![Object::Reference(annot)] }, dictionary! {})
+            }),
+            ("typed_sound", |d| {
+                let sound = data_stream(d, dictionary! { "Type" => name("Sound"), "R" => 8000 });
+                (sound, dictionary! { "SQUINTSound" => Object::Reference(sound) }, dictionary! {})
+            }),
+            ("sound_of_an_annotation", |d| {
+                let sound = data_stream(d, dictionary! { "R" => 8000 });
+                let annot = d.add_object(dictionary! { "Type" => name("Annot"), "Subtype" => name("Sound"), "Rect" => rect(10, 10), "Sound" => Object::Reference(sound) });
+                (sound, dictionary! { "Annots" => vec![Object::Reference(annot)] }, dictionary! {})
+            }),
+            ("halftone_type_6", |d| halftone(d, 6)),
+            ("halftone_type_10", |d| halftone(d, 10)),
+            ("halftone_type_16", |d| halftone(d, 16)),
+            ("security_store_certificate", |d| {
+                let cert = data_stream(d, dictionary! {});
+                (cert, dictionary! {}, dictionary! { "DSS" => dictionary! { "Certs" => vec![Object::Reference(cert)] } })
+            }),
+            ("security_store_ocsp_and_crl", |d| {
+                let (ocsp, crl) = (data_stream(d, dictionary! {}), data_stream(d, dictionary! {}));
+                let store = d.add_object(dictionary! { "OCSPs" => vec![Object::Reference(ocsp)], "CRLs" => vec![Object::Reference(crl)] });
+                (crl, dictionary! {}, dictionary! { "DSS" => Object::Reference(store) })
+            }),
+            ("security_store_validation_entry", |d| {
+                let (cert, stamp) = (data_stream(d, dictionary! {}), data_stream(d, dictionary! {}));
+                let certs = d.add_object(vec![Object::Reference(cert)]);
+                let entry = d.add_object(dictionary! { "Cert" => Object::Reference(certs), "TS" => Object::Reference(stamp) });
+                let store = dictionary! { "VRI" => dictionary! { "0A1B2C" => Object::Reference(entry) } };
+                (cert, dictionary! {}, dictionary! { "DSS" => store })
+            }),
+        ]);
+    }
+
+    /// LZW codes of the widths given, packed most significant bit first.
+    fn lzw_packed(codes: &[(usize, usize)]) -> Vec<u8> {
+        let bits: Vec<bool> = codes.iter().flat_map(|&(code, width)| (0..width).rev().map(move |b| (code >> b) & 1 == 1)).collect();
+        bits.chunks(8).map(|byte| byte.iter().enumerate().fold(0u8, |acc, (k, &bit)| acc | (u8::from(bit) << (7 - k)))).collect()
+    }
+
+    /// `data` LZW-coded with no clear code at all: once the table holds
+    /// 4096 codes it stops growing and the codes stay 12 bits wide. Each
+    /// code's width is the one a reader holds when it comes to it.
+    fn lzw_without_clears(data: &[u8], early: usize) -> Vec<(usize, usize)> {
+        let mut table: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+        let mut codes = Vec::new();
+        let mut width = 9;
+        let mut emit = |codes: &mut Vec<(usize, usize)>, code: usize| {
+            codes.push((code, width));
+            let read_table = (codes.len() - 1).min(4096 - 258);
+            if width < 12 && 258 + read_table + early >= 1 << width {
+                width += 1;
+            }
+        };
+        let mut word: Vec<u8> = Vec::new();
+        for &byte in data {
+            let longer = [&word[..], &[byte]].concat();
+            if longer.len() == 1 || table.contains_key(&longer) {
+                word = longer;
+                continue;
+            }
+            emit(&mut codes, if word.len() == 1 { usize::from(word[0]) } else { table[&word] });
+            if 258 + table.len() < 4096 {
+                table.insert(longer, 258 + table.len());
+            }
+            word = vec![byte];
+        }
+        emit(&mut codes, if word.len() == 1 { usize::from(word[0]) } else { table[&word] });
+        emit(&mut codes, 257);
+        codes
+    }
+
+    /// The end of LZW data where a code would start, with only zero bits
+    /// left, ends it as an end-of-data code does: pdf.js and MuPDF stop
+    /// there. An invalid code, a first code after a clear that the table
+    /// does not hold, bits that are not padding, and anything but white
+    /// space after an end-of-data code are still refused.
+    #[test]
+    fn lzw_ends_where_its_data_does() {
+        let text = b"q 1 0 0 1 0 0 cm 0 0 10 10 re f Q".to_vec();
+        let literal = |data: &[u8]| -> Vec<(usize, usize)> { data.iter().map(|b| (usize::from(*b), 9)).collect() };
+        let clear = [(256usize, 9usize)];
+        let cut = lzw_packed(&[&clear[..], &literal(&text)].concat());
+        assert_eq!(lzw_whole(&cut, 1, MAX_DECODED).as_deref(), Some(&text[..]), "data cut after its last code");
+        let ended = lzw_packed(&[&clear[..], &literal(&text), &[(257, 9)]].concat());
+        assert_ne!((clear.len() + text.len() + 1) * 9 % 8, 0, "test premise: the end-of-data code ends inside a byte");
+        assert_eq!(lzw_whole(&[&ended[..], b"\r\n"].concat(), 1, MAX_DECODED).as_deref(), Some(&text[..]), "end-of-data code, then white space");
+        let mut state = 0x2545_F491u32;
+        let long: Vec<u8> = (0..60_000).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            b"q Q cm re f BT ET Tj "[(state >> 24) as usize % 21]
+        }).collect();
+        for early in [0, 1] {
+            let codes = lzw_without_clears(&long, early);
+            assert!(codes.iter().filter(|(_, width)| *width == 12).count() > 4096, "test premise: the table fills and coding goes on");
+            assert_eq!(lzw_whole(&lzw_packed(&codes), early, MAX_DECODED).as_deref(), Some(&long[..]), "EarlyChange {early}: a full table with no clear code");
+        }
+        let refused: [(&str, Vec<u8>); 4] = [
+            ("garbage_after_the_end", [&ended[..], b"x"].concat()),
+            ("an_invalid_code", lzw_packed(&[&clear[..], &literal(b"q"), &[(400, 9)], &literal(b" Q")].concat())),
+            ("a_first_code_the_table_does_not_hold", lzw_packed(&[&clear[..], &[(258, 9)], &literal(b"q Q")].concat())),
+            ("bits_left_that_are_not_padding", {
+                let mut dirty = cut.clone();
+                *dirty.last_mut().unwrap() |= 1;
+                dirty
+            }),
+        ];
+        assert_ne!(cut.len() * 8 - (clear.len() + text.len()) * 9, 0, "test premise: the cut data ends in padding bits");
+        for (case, stored) in refused {
+            assert_eq!(lzw_whole(&stored, 1, MAX_DECODED), None, "{case}");
+        }
+    }
+
+    /// An attached file is never read or changed, in any mode, even when its
+    /// stream names a JPEG or JPEG 2000 filter or calls itself a picture.
+    #[test]
+    fn an_attached_file_stored_as_a_picture_is_not_changed() {
+        let jpx = jp2_with(&[jp2_box_bytes(b"xml ", b"<exif:GPSLatitude>SQUINT-CANARY-GPS</exif:GPSLatitude>")], &codestream(&[], &[]));
+        let cases: [(&str, lopdf::Dictionary, Vec<u8>); 4] = [
+            ("typed_jpeg", dictionary! { "Type" => name("EmbeddedFile"), "Filter" => name("DCTDecode") }, jpeg_with_exif()),
+            ("untyped_jpeg", dictionary! { "Filter" => name("DCTDecode") }, jpeg_with_exif()),
+            ("jpeg_2000", dictionary! { "Type" => name("EmbeddedFile"), "Filter" => name("JPXDecode") }, jpx),
+            ("calling_itself_a_picture", dictionary! { "Type" => name("EmbeddedFile"), "Subtype" => name("Image"), "Width" => 128, "Height" => 128,
+                "ColorSpace" => name("DeviceRGB"), "BitsPerComponent" => 8, "Filter" => name("DCTDecode") }, with_exif(&noise_jpeg(3, 128))),
+        ];
+        let mut wrong = Vec::new();
+        for (case, dict, body) in cases {
+            let mut file = None;
+            let bytes = pdf_with_filespecs(|d| {
+                let id = d.add_object(Object::Stream(lopdf::Stream::new(dict.clone(), body.clone())));
+                file = Some(id);
+                vec![filespec(d, dictionary! { "F" => Object::Reference(id) })]
+            });
+            let file = file.unwrap();
+            let before = stream_in(&bytes, file);
+            for mode in [Mode::Strip, Mode::Fast, Mode::Quality] {
+                match rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)) {
+                    Err(e) => wrong.push(format!("{case}: {mode:?}: {e}")),
+                    Ok(out) => {
+                        let after = stream_in(&out.data, file);
+                        if after.content != body || format!("{:?}", after.dict) != format!("{:?}", before.dict) {
+                            wrong.push(format!("{case}: {mode:?} changed the attached file, {} bytes to {}", body.len(), after.content.len()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// An ICC profile's /N may be given by reference, and a picture tagged
+    /// with such a profile is still re-encoded.
+    #[test]
+    fn fast_reads_a_profiles_component_count_given_by_reference() {
+        let (bytes, id) = pdf_with_picture(128, 612, |d| {
+            let count = d.add_object(3);
+            let profile = d.add_object(Object::Stream(lopdf::Stream::new(dictionary! { "N" => Object::Reference(count) }, vec![])));
+            dictionary! { "ColorSpace" => vec![name("ICCBased"), Object::Reference(profile)], "Filter" => name("DCTDecode") }
+        }, noise_jpeg(3, 128));
+        let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out.images_rewritten, 1, "the picture was not re-encoded");
+        assert!(stream_in(&out.data, id).content != noise_jpeg(3, 128), "the stream did not change");
     }
 }
