@@ -742,6 +742,8 @@ pub fn rewrite(
 /// is known to hold something else (`not_content`), since a reader may
 /// draw it in a way not listed there. One that does not decode is passed
 /// over, a JBIG2 picture among them: `decoded` does not undo JBIG2Decode.
+/// The streams of a /Contents array are searched joined as well
+/// (`contents_arrays`).
 fn refuse_inline_pictures(doc: &Document) -> Result<(), Error> {
     let drawn = content_streams(doc);
     let known = not_content(doc);
@@ -756,7 +758,27 @@ fn refuse_inline_pictures(doc: &Document) -> Result<(), Error> {
             None => {}
         }
     }
+    for streams in contents_arrays(doc) {
+        let parts: Option<Vec<Vec<u8>>> =
+            streams.iter().map(|id| decoded(doc, doc.get_object(*id).ok()?.as_stream().ok()?)).collect();
+        if let Some(parts) = parts {
+            inline_pictures_allowed(&parts.join(&b'\n'))?;
+        }
+    }
     Ok(())
+}
+
+/// The streams of every /Contents array written as an object of its own,
+/// in order. A page draws them as one stream, joined by newlines (ISO
+/// 32000-1 7.8.2), so an inline picture may start in one and go on in the
+/// next.
+fn contents_arrays(doc: &Document) -> Vec<Vec<ObjectId>> {
+    doc.objects
+        .values()
+        .filter_map(|o| followed(doc, o.as_dict().ok()?, b"Contents"))
+        .filter(|contents| matches!(contents, Object::Array(_)))
+        .map(|contents| streams_at(doc, contents, false, 4))
+        .collect()
 }
 
 /// Refuse `data` when it draws an inline picture squint cannot look inside,
