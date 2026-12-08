@@ -1538,55 +1538,51 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
 
     let mut stripped = 0;
     for (id, filters) in work {
-        let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { continue };
-        let outer = &filters[..filters.len() - 1];
-        let jpeg = if outer.is_empty() {
-            Some(stream.content.clone())
-        } else {
-            filter_chain(doc, &stream.dict)
-                .and_then(|(_, params)| undo_filters(&stream.content, outer, &params[..outer.len()], MAX_DECODED))
-        };
-        let Some(jpeg) = jpeg else {
-            if strict {
-                return Err(unreadable());
-            }
-            continue;
-        };
-        let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut) else { continue };
-        let last = &filters[filters.len() - 1];
-        let clean = if last == b"JPXDecode" {
-            match strip_jpx(&jpeg) {
-                Some(clean) => clean,
-                None if strict => return Err(unreadable()),
-                None => continue,
-            }
-        } else {
-            match crate::strip_jpeg_file(&jpeg, 1) {
-                Ok(Some((clean, _))) => clean,
-                Ok(None) if strict => return Err(unreadable()),
-                Err(e) if strict => return Err(e),
-                _ => continue,
-            }
-        };
-        if clean == jpeg {
-            continue;
-        }
-        let inner_params = match stream.dict.get(b"DecodeParms") {
-            Ok(Object::Array(params)) => params.last().filter(|p| p.as_dict().is_ok()).cloned(),
-            Ok(params @ Object::Dictionary(_)) if outer.is_empty() => Some(params.clone()),
-            _ => None,
-        };
-        stream.dict.set("Filter", Object::Name(last.clone()));
-        match inner_params {
-            Some(params) => stream.dict.set("DecodeParms", params),
-            None => {
-                stream.dict.remove(b"DecodeParms");
-            }
-        }
-        stream.set_content(clean);
-        stripped += 1;
+        stripped += usize::from(clean_picture(doc, id, &filters, strict)?);
     }
     Ok(stripped)
+}
+
+/// Remove the metadata of picture `id`, whose filters are `filters` and the
+/// last of them DCTDecode or JPXDecode, and store it bare under that filter
+/// with the parameters given for it, resolved. Whether anything was
+/// removed; with `strict`, an error when the picture cannot be read.
+fn clean_picture(doc: &mut Document, id: ObjectId, filters: &[Vec<u8>], strict: bool) -> Result<bool, Error> {
+    let unreadable = || Error::Decode("a picture inside this PDF could not be read, so its metadata cannot be shown to be removed".into());
+    let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { return Ok(false) };
+    let (outer, last) = filters.split_at(filters.len() - 1);
+    let read = filter_chain(doc, &stream.dict).and_then(|(_, params)| {
+        let data = undo_filters(&stream.content, outer, &params[..outer.len()], MAX_DECODED)?;
+        Some((data, params.last().cloned().unwrap_or(Object::Null)))
+    });
+    let Some((data, own)) = read else { return if strict { Err(unreadable()) } else { Ok(false) } };
+    let clean = if last[0] == b"JPXDecode" {
+        strip_jpx(&data)
+    } else {
+        match crate::strip_jpeg_file(&data, 1) {
+            Ok(found) => found.map(|(clean, _)| clean),
+            Err(e) if strict => return Err(e),
+            Err(_) => return Ok(false),
+        }
+    };
+    let clean = match clean {
+        Some(clean) => clean,
+        None if strict => return Err(unreadable()),
+        None => return Ok(false),
+    };
+    if clean == data {
+        return Ok(false);
+    }
+    let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut) else { return Ok(false) };
+    stream.dict.set("Filter", Object::Name(last[0].clone()));
+    match own {
+        own @ Object::Dictionary(_) => stream.dict.set("DecodeParms", own),
+        _ => {
+            stream.dict.remove(b"DecodeParms");
+        }
+    }
+    stream.set_content(clean);
+    Ok(true)
 }
 
 /// Whether a stream is an image XObject, its /Subtype followed through a
