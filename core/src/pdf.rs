@@ -5003,6 +5003,23 @@ mod tests {
         }
     }
 
+    /// A stream where every `BI` starts a dictionary that is read far, here
+    /// a string holding the strings of the `BI`s after it, before it fails
+    /// short of the window would cost the window's length for each `BI`, and
+    /// such a stream compresses to almost nothing. Reading stops once the
+    /// bytes read for all its dictionaries pass a budget, and Strip refuses
+    /// the stream as unreadable.
+    #[test]
+    fn reading_a_streams_inline_dictionaries_stops_at_a_budget() {
+        let data = ["BI/a(".repeat(2000), ")".repeat(2000)].concat().repeat(16).into_bytes();
+        let budget = 4 * data.len();
+        let (found, examined) = inline_search(&data, budget);
+        assert_eq!(found, None, "{examined} bytes read for a budget of {budget}");
+        assert!(examined <= budget, "{examined} bytes read for a budget of {budget}");
+        let refusal = rewrite(&drawn_in("page_contents", &data), Mode::Strip, 0.0, 0.0, 0, None).err().expect("Strip reported success");
+        assert!(refusal.to_string().contains("could not be read to its end"), "{refusal}");
+    }
+
     /// Only Strip claims the metadata is gone; the other modes leave inline
     /// images as they found them, as before.
     #[test]
