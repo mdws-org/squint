@@ -1900,7 +1900,7 @@ fn undo_filters(content: &[u8], filters: &[Vec<u8>], params: &[Object], budget: 
 fn undo_filter(filter: &[u8], params: &Object, input: &[u8], limit: usize) -> Option<Vec<u8>> {
     let whole = match filter {
         b"FlateDecode" => inflate_whole(input, limit)?,
-        b"LZWDecode" => lzw_whole(input, param(params, b"EarlyChange").unwrap_or(1) != 0, limit)?,
+        b"LZWDecode" => lzw_whole(input, usize::try_from(param(params, b"EarlyChange").unwrap_or(1)).ok()?, limit)?,
         b"RunLengthDecode" if run_length_ends(input) => through_lopdf(filter, &Object::Null, input, limit)?,
         b"ASCIIHexDecode" if hex_ends(input) => through_lopdf(filter, &Object::Null, input, limit)?,
         b"ASCII85Decode" if base85_ends(input) => through_lopdf(filter, &Object::Null, input, limit)?,
@@ -1980,26 +1980,70 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// LZW data (ISO 32000-1 7.4.4) decoded, when every code is one the table
-/// holds and an end-of-data code is reached. `early` is the /EarlyChange
-/// that lopdf and pdf.js default to 1. `None` past `limit` bytes.
-fn lzw_whole(input: &[u8], early: bool, limit: usize) -> Option<Vec<u8>> {
-    use weezl::{decode::Decoder, BitOrder, LzwStatus};
-    let mut decoder = if early { Decoder::with_tiff_size_switch(BitOrder::Msb, 8) } else { Decoder::new(BitOrder::Msb, 8) };
-    let (mut out, mut buffer, mut at) = (Vec::new(), [0u8; 4096], 0);
+/// LZW data (ISO 32000-1 7.4.4) decoded the way pdf.js decodes it, when
+/// every code is one the table holds, an end-of-data code is reached, and
+/// nothing follows the byte that code ends in but white space. `early` is
+/// /EarlyChange, 0 or 1. `None` past `limit` bytes.
+///
+/// Each entry the table adds is the string the previous code wrote and the
+/// first byte of the next, which sit next to each other in the output, so
+/// an entry is kept as where it starts there and how long it is.
+fn lzw_whole(input: &[u8], early: usize, limit: usize) -> Option<Vec<u8>> {
+    const CLEAR: usize = 256;
+    const END: usize = 257;
+    let mut table: Vec<(usize, usize)> = Vec::new();
+    let mut out = Vec::new();
+    let (mut at, mut width, mut previous) = (0usize, 9usize, None::<(usize, usize)>);
     loop {
-        let result = decoder.decode_bytes(input.get(at..)?, &mut buffer);
-        at += result.consumed_in;
-        out.extend_from_slice(&buffer[..result.consumed_out]);
+        let code = lzw_code(input, at, width)?;
+        at += width;
+        if code == CLEAR {
+            (table, width, previous) = (Vec::new(), 9, None);
+            continue;
+        }
+        if code == END {
+            break;
+        }
+        let (start, next) = (out.len(), 258 + table.len());
+        let length = match code {
+            0..=255 => {
+                out.push(code as u8);
+                1
+            }
+            _ if code < next => {
+                let (from, length) = table[code - 258];
+                out.extend_from_within(from..from + length);
+                length
+            }
+            _ if code == next => {
+                let (from, length) = previous?;
+                out.extend_from_within(from..from + length);
+                out.push(out[from]);
+                length + 1
+            }
+            _ => return None,
+        };
         if out.len() > limit {
             return None;
         }
-        match result.status.ok()? {
-            LzwStatus::Done => return Some(out),
-            LzwStatus::Ok if result.consumed_in + result.consumed_out > 0 => {}
-            _ => return None,
+        if let (Some((from, length)), true) = (previous, next < 4096) {
+            table.push((from, length + 1));
+        }
+        previous = Some((start, length));
+        if width < 12 && 258 + table.len() + early >= 1 << width {
+            width += 1;
         }
     }
+    input[at.div_ceil(8)..].iter().all(|b| is_white(*b)).then_some(out)
+}
+
+/// The `width`-bit code starting `at` bits into `input`, most significant
+/// bit first, or `None` when the data ends before it does.
+fn lzw_code(input: &[u8], at: usize, width: usize) -> Option<usize> {
+    (at..at + width).try_fold(0usize, |code, bit| {
+        let byte = *input.get(bit / 8)?;
+        Some(code << 1 | usize::from(byte >> (7 - bit % 8) & 1))
+    })
 }
 
 /// Whether RunLength data reaches its end-of-data byte (128) with every
@@ -2052,9 +2096,11 @@ fn decode_params(doc: &Document, dict: &lopdf::Dictionary, count: usize, as_arra
 }
 
 /// One filter's parameters with every value resolved, or `None` when one
-/// does not resolve, a number `lopdf` reads is not an integer, or the
+/// does not resolve, a number `lopdf` reads is not an integer, the
 /// predictor is one it does not apply (it applies 2 and 10 to 15, and 1 or
-/// less is none, as in pdf.js).
+/// less is none, as in pdf.js), or /EarlyChange is not 0 or 1: pdf.js
+/// widens its codes at the table size plus the value as given, so any
+/// other value is read differently from here.
 fn resolved_params(doc: &Document, given: &Object) -> Option<Object> {
     let dict = match doc.dereference(given).ok()?.1 {
         Object::Null => return Some(Object::Null),
@@ -2071,7 +2117,8 @@ fn resolved_params(doc: &Document, given: &Object) -> Option<Object> {
         }
     }
     let predictor = clean.get(b"Predictor").and_then(Object::as_i64).unwrap_or(1);
-    (predictor <= 2 || (10..=15).contains(&predictor)).then_some(Object::Dictionary(clean))
+    let early_change = clean.get(b"EarlyChange").and_then(Object::as_i64).unwrap_or(1);
+    ((predictor <= 2 || (10..=15).contains(&predictor)) && (0..=1).contains(&early_change)).then_some(Object::Dictionary(clean))
 }
 
 /// Pages a document declares, for the harness to report.
@@ -3824,6 +3871,28 @@ mod tests {
             .flat_map(|n| (b'a'..=b'z').map(move |letter| [PLAIN_CONTENT, &vec![b' '; n], &[b'%', letter]].concat()))
             .find(|content| zlib_stored(content).last().is_some_and(u8::is_ascii_whitespace))
             .expect("a padding ends the checksum in white space")
+    }
+
+    /// What an LZW encoder writes decodes to what it was given, through
+    /// table references, every code width and the clear codes a full table
+    /// brings, with /EarlyChange 1 and 0.
+    #[test]
+    fn lzw_reads_what_an_encoder_writes() {
+        let mut state = 0x2545_F491u32;
+        let data: Vec<u8> = (0..200_000).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            b"q Q cm re f BT ET Tj "[(state >> 24) as usize % 21]
+        }).collect();
+        for (early, mut encoder) in [
+            (1, weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)),
+            (0, weezl::encode::Encoder::new(weezl::BitOrder::Msb, 8)),
+        ] {
+            let stored = encoder.encode(&data).unwrap();
+            assert_eq!(lzw_whole(&stored, early, MAX_DECODED).as_deref(), Some(&data[..]), "EarlyChange {early}");
+            assert_eq!(lzw_whole(&stored, 1 - early, MAX_DECODED).as_deref() == Some(&data[..]), false, "read with the other EarlyChange");
+        }
     }
 
     /// Decoding a stream through several filters is held to one size limit

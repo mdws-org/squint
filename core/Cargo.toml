@@ -15,8 +15,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 resvg = "0.50"
 lopdf = { version = "0.47", default-features = false }
 # Already in the tree through lopdf; used directly to require that a
-# Flate or LZW stream is decoded whole.
+# Flate stream is decoded whole, and to store a cleaned JPEG compressed.
 flate2 = "1.1"
+
+[dev-dependencies]
+# Already in the tree through lopdf; its encoder checks the LZW decoder.
 weezl = "0.2"
 
 [features]

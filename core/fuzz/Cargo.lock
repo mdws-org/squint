@@ -1102,7 +1102,6 @@ dependencies = [
  "oxipng",
  "resvg",
  "rgb",
- "weezl 0.2.1",
 ]
 
 [[package]]
