@@ -1927,8 +1927,10 @@ fn through_lopdf(filter: &[u8], params: &Object, input: &[u8], limit: usize) -> 
 }
 
 /// `input` inflated, when it is one whole zlib stream (RFC 1950) and
-/// nothing after it but white space: the deflate data reaches its final
-/// block, and `zlib_intact` holds. `None` past `limit` bytes.
+/// nothing after it but PDF white space (`is_white`, NUL among it): the
+/// deflate data reaches its final block, and `zlib_intact` holds. A second
+/// zlib stream after the first is refused, not passed over, in case a
+/// reader reads on into it. `None` past `limit` bytes.
 fn inflate_whole(input: &[u8], limit: usize) -> Option<Vec<u8>> {
     let mut inflater = flate2::Decompress::new(true);
     let mut out = Vec::new();
@@ -1947,7 +1949,7 @@ fn inflate_whole(input: &[u8], limit: usize) -> Option<Vec<u8>> {
         }
     }
     let end = usize::try_from(inflater.total_in()).ok()?;
-    let trailer_only = input.get(end..)?.iter().all(u8::is_ascii_whitespace);
+    let trailer_only = input.get(end..)?.iter().all(|b| is_white(*b));
     (out.len() <= limit && trailer_only && zlib_intact(input, &out)).then_some(out)
 }
 
@@ -1961,7 +1963,7 @@ fn zlib_intact(stored: &[u8], inflated: &[u8]) -> bool {
     let &[method, flags, ..] = stored else { return false };
     let header = method & 0x0F == 8 && method >> 4 <= 7 && flags & 0x20 == 0 && u16::from_be_bytes([method, flags]) % 31 == 0;
     let sum = adler32(inflated).to_be_bytes();
-    let trailing = stored.iter().rev().take_while(|b| b.is_ascii_whitespace()).count();
+    let trailing = stored.iter().rev().take_while(|b| is_white(**b)).count();
     header && (0..=trailing).any(|n| stored[..stored.len() - n].ends_with(&sum))
 }
 
