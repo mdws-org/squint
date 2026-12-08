@@ -394,9 +394,10 @@ fn reencodable(doc: &Document, dict: &lopdf::Dictionary) -> bool {
 /// its dictionary says, so handing it back as a three-channel JPEG paints the
 /// wrong opacity over the picture it belongs to. Any stream another image
 /// names as its `/SMask` or `/Mask` is therefore left with the bytes it
-/// arrived with, however it happens to be encoded.
+/// arrived with, however it happens to be encoded. So is an attached file
+/// (`embedded_files`), whatever its dictionary says.
 fn image_candidates(doc: &Document) -> Vec<ObjectId> {
-    let mut masks: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut left_alone = embedded_files(doc);
     let mut pictures = Vec::new();
     for (id, object) in doc.objects.iter() {
         let Ok(stream) = object.as_stream() else { continue };
@@ -405,7 +406,7 @@ fn image_candidates(doc: &Document) -> Vec<ObjectId> {
         }
         for key in [&b"SMask"[..], b"Mask"] {
             if let Ok(Object::Reference(mask)) = stream.dict.get(key) {
-                masks.insert(*mask);
+                left_alone.insert(*mask);
             }
         }
         let is_stencil = stream
@@ -417,7 +418,7 @@ fn image_candidates(doc: &Document) -> Vec<ObjectId> {
             pictures.push(*id);
         }
     }
-    pictures.retain(|id| !masks.contains(id));
+    pictures.retain(|id| !left_alone.contains(id));
     pictures
 }
 
@@ -1552,7 +1553,9 @@ fn refresh_file_id(doc: &mut Document) {
 /// A picture is an image XObject, or any stream whose filters name JPEG,
 /// JPEG 2000 or JBIG2: pdf.js decodes a /SMask or /Mask as a picture
 /// without asking for /Subtype, and a thumbnail is a picture by where it
-/// sits. Only image XObjects are re-encoded (`image_candidates`).
+/// sits. Only image XObjects are re-encoded (`image_candidates`). An
+/// attached file (`embedded_files`) is not a picture, whatever its
+/// dictionary says, and is neither read nor changed.
 ///
 /// With `strict`, which Strip asks for, a picture whose filters cannot be
 /// undone, whose JPEG or JPEG 2000 data does not walk, or which is stored in
@@ -1572,9 +1575,13 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<(usize, Vec<
             String::from_utf8_lossy(filter)
         ))
     };
+    let files = embedded_files(doc);
     let mut work = Vec::new();
     for (id, object) in &doc.objects {
         let Ok(stream) = object.as_stream() else { continue };
+        if files.contains(id) {
+            continue;
+        }
         let picture = is_image(doc, &stream.dict) || names_coded_picture(doc, &stream.dict);
         if picture && (stream.dict.has(b"F") || stream.dict.has(b"DP")) {
             if strict {
