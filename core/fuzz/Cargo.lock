@@ -1094,6 +1094,7 @@ name = "squint-core"
 version = "0.9.10"
 dependencies = [
  "fast-ssim2",
+ "flate2",
  "image",
  "imagequant",
  "lopdf",

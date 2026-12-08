@@ -17,6 +17,7 @@
 //! matrix covers the same area at a lower resolution. That is what makes a
 //! resolution cap possible without rewriting a single content stream.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use lopdf::{Document, Object, ObjectId};
@@ -36,13 +37,6 @@ pub const DEFAULT_MAX_DPI: f32 = 150.0;
 /// The perceptual metric is not meaningful under `MIN_PERCEPTUAL_DIM`, and an
 /// icon or a rule three pixels tall is not where a document's bytes are.
 const MIN_IMAGE_DIM: usize = crate::MIN_PERCEPTUAL_DIM;
-
-/// A ceiling on what one decompressed image may occupy.
-///
-/// A stream declares its own decompressed length and a file may declare
-/// anything. `lopdf` will honour the declaration, so the limit is given here
-/// rather than discovered when the machine starts swapping.
-const MAX_IMAGE_BYTES: usize = 512 * 1024 * 1024;
 
 /// The long side of US Letter in points, used when a page declares no box.
 const FALLBACK_PAGE_LONG_PT: f32 = 792.0;
@@ -223,8 +217,10 @@ fn longest_page_pt(doc: &Document) -> f32 {
 /// files most worth rewriting: an 11 MB product sheet, one uncompressed image,
 /// was passed over for this reason.
 ///
-/// CMYK is left alone deliberately. Converting it to RGB without honouring the
-/// profile changes the colours, and this module has no colour management.
+/// CMYK, a four-channel profile, the calibrated spaces and every space not
+/// named here give `None`, and a picture in one of them is not re-encoded:
+/// the re-encode writes three channels with no colour management, so their
+/// colours would change.
 fn colour_components(doc: &Document, space: &Object) -> Option<usize> {
     match space {
         Object::Name(name) => match name.as_slice() {
@@ -241,7 +237,7 @@ fn colour_components(doc: &Document, space: &Object) -> Option<usize> {
                 Object::Stream(stream) => &stream.dict,
                 _ => return None,
             };
-            match dict.get(b"N").ok()?.as_i64().ok()? {
+            match followed(doc, dict, b"N")?.as_i64().ok()? {
                 1 => Some(1),
                 3 => Some(3),
                 _ => None,
@@ -260,19 +256,40 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
         return None;
     }
 
+    // Only the two colour spaces a scanner produces are read; anything
+    // indexed, separated or in a colour space this cannot name is left alone
+    // rather than guessed at. One channel is read only as DeviceGray: the
+    // re-encode writes DeviceRGB, and grey a one-channel profile defined
+    // would no longer be read through it.
+    let space = stream.dict.get(b"ColorSpace").ok()?;
+    let components = colour_components(doc, space)?;
+    if components == 1 && doc.dereference(space).ok()?.1.as_name().ok() != Some(&b"DeviceGray"[..]) {
+        return None;
+    }
     match filter {
-        // The stream is a JPEG exactly as it would be on disk, so it goes
-        // through the same decoder every other JPEG here does.
-        Some(b"DCTDecode") => Image::decode(&stream.content).ok(),
-        // Raw samples, possibly deflated. Only the two colour spaces a scanner
-        // produces are read; anything indexed, separated or in a colour space
-        // this cannot name is left alone rather than guessed at.
+        // DCTDecode alone: the stream is a JPEG exactly as it would be on
+        // disk, so it goes through the same decoder every other JPEG here
+        // does. Under another filter it is not, and is left alone. Its own
+        // channel count must be the colour space's, /DecodeParms, whose
+        // /ColorTransform says how a reader takes three channels, must be
+        // absent, and readers must agree on what its three channels are.
+        Some(b"DCTDecode") => {
+            if filter_names(doc, &stream.dict)?.len() != 1 {
+                return None;
+            }
+            let markers = jpeg_markers(&stream.content)?;
+            let agreed = components != 3 || readers_agree(&markers);
+            if stream.dict.has(b"DecodeParms") || markers.ids.len() != components || !agreed {
+                return None;
+            }
+            Image::decode(&stream.content).ok()
+        }
+        // Raw samples, possibly deflated.
         None | Some(b"FlateDecode") | Some(b"LZWDecode") | Some(b"RunLengthDecode") => {
             if stream.dict.get(b"BitsPerComponent").ok()?.as_i64().ok()? != 8 {
                 return None;
             }
-            let components = colour_components(doc, stream.dict.get(b"ColorSpace").ok()?)?;
-            let raw = stream.decompressed_content_with_limit(MAX_IMAGE_BYTES).ok()?;
+            let raw = decoded(doc, stream)?;
             if raw.len() < width * height * components {
                 return None;
             }
@@ -289,6 +306,87 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
     }
 }
 
+/// What a JPEG's markers up to its first scan say about its samples: the
+/// ids its frame header gives its components, and the colour transform of
+/// its last Adobe segment.
+struct JpegMarkers {
+    ids: Vec<u8>,
+    adobe: Option<u8>,
+}
+
+/// `None` when the markers do not lead to a frame header and then a scan.
+fn jpeg_markers(data: &[u8]) -> Option<JpegMarkers> {
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let (mut ids, mut adobe) = (None, None);
+    let mut i = 2;
+    loop {
+        if *data.get(i)? != 0xFF {
+            return None;
+        }
+        let marker = *data.get(i + 1)?;
+        match marker {
+            0xFF => {
+                i += 1;
+                continue;
+            }
+            0xDA => return Some(JpegMarkers { ids: ids?, adobe }),
+            0xD9 => return None,
+            _ => {}
+        }
+        let length = usize::from(u16::from_be_bytes([*data.get(i + 2)?, *data.get(i + 3)?]));
+        let segment = data.get(i + 4..i + 2 + length)?;
+        match marker {
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) && ids.is_none() => {
+                let count = usize::from(*segment.get(5)?);
+                ids = Some((0..count).map(|k| segment.get(6 + 3 * k).copied()).collect::<Option<Vec<u8>>>()?);
+            }
+            0xEE if segment.starts_with(b"Adobe") => adobe = Some(*segment.get(11)?),
+            _ => {}
+        }
+        i += 2 + length;
+    }
+}
+
+/// Whether zune-jpeg, which decodes a three-channel JPEG here, takes its
+/// samples as RGB or YCbCr the way pdf.js does. zune-jpeg takes RGB when
+/// the component ids are 'R', 'G', 'B' or an Adobe segment says transform
+/// 0; pdf.js lets an Adobe segment decide, then the ids. libjpeg decides as
+/// pdf.js does once a JFIF segment, which every mode removes before this
+/// is asked, is gone.
+fn readers_agree(markers: &JpegMarkers) -> bool {
+    let rgb_ids = markers.ids == b"RGB";
+    let zune = rgb_ids || markers.adobe == Some(0);
+    zune == markers.adobe.map_or(rgb_ids, |transform| transform == 0)
+}
+
+/// The inline-image abbreviations a picture's own dictionary may carry.
+/// pdf.js reads each before the full key, so a picture carrying one is not
+/// described by what this module reads.
+const ABBREVIATIONS: [&[u8]; 9] = [b"BPC", b"CS", b"D", b"DP", b"F", b"H", b"I", b"IM", b"W"];
+
+/// Whether Fast and Quality may re-encode a picture without changing what is
+/// drawn. A re-encode is lossy and writes three channels, or keeps a profile
+/// over three, so the picture must say nothing that such samples would make
+/// untrue: no /Decode, no /ImageMask, no colour-key /Mask (a /Mask that is a
+/// stream is a stencil and stays as it is), no /SMaskInData but 0, and none
+/// of the abbreviations. A soft mask with /Matte must keep its picture's
+/// size and holds colours pre-blended with the picture's, which a lossy
+/// re-encode would no longer match, so its picture is left alone too. The
+/// colour space is checked where the picture is decoded.
+fn reencodable(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    let mask_is_stream = !dict.has(b"Mask") || matches!(followed(doc, dict, b"Mask"), Some(Object::Stream(_)));
+    let data_alpha = dict.has(b"SMaskInData") && !matches!(followed(doc, dict, b"SMaskInData"), Some(Object::Integer(0)));
+    let matte = matches!(followed(doc, dict, b"SMask"), Some(Object::Stream(mask)) if mask.dict.has(b"Matte"));
+    mask_is_stream
+        && !data_alpha
+        && !matte
+        && !dict.has(b"Decode")
+        && !dict.has(b"ImageMask")
+        && !ABBREVIATIONS.iter().any(|key| dict.has(key))
+}
+
 /// The image XObjects that carry a picture, in the order they sit in the file.
 ///
 /// Two kinds of image are not pictures. A stencil mask (`/ImageMask true`)
@@ -297,24 +395,19 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
 /// its dictionary says, so handing it back as a three-channel JPEG paints the
 /// wrong opacity over the picture it belongs to. Any stream another image
 /// names as its `/SMask` or `/Mask` is therefore left with the bytes it
-/// arrived with, however it happens to be encoded.
+/// arrived with, however it happens to be encoded. So is an attached file
+/// (`embedded_files`), whatever its dictionary says.
 fn image_candidates(doc: &Document) -> Vec<ObjectId> {
-    let mut masks: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut left_alone = embedded_files(doc);
     let mut pictures = Vec::new();
     for (id, object) in doc.objects.iter() {
         let Ok(stream) = object.as_stream() else { continue };
-        let is_image = stream
-            .dict
-            .get(b"Subtype")
-            .and_then(|o| o.as_name())
-            .map(|n| n == b"Image")
-            .unwrap_or(false);
-        if !is_image {
+        if !is_image(doc, &stream.dict) {
             continue;
         }
         for key in [&b"SMask"[..], b"Mask"] {
             if let Ok(Object::Reference(mask)) = stream.dict.get(key) {
-                masks.insert(*mask);
+                left_alone.insert(*mask);
             }
         }
         let is_stencil = stream
@@ -326,7 +419,7 @@ fn image_candidates(doc: &Document) -> Vec<ObjectId> {
             pictures.push(*id);
         }
     }
-    pictures.retain(|id| !masks.contains(id));
+    pictures.retain(|id| !left_alone.contains(id));
     pictures
 }
 
@@ -512,17 +605,18 @@ pub fn rewrite(
     let orphaned = drop_orphaned_signatures(&mut doc, &reached, &rights);
 
     let scripts = remove_scripts(&mut doc);
-    let metadata_removed = orphaned
-        + scripts
-        + strip_document_metadata(&mut doc)
-        + strip_image_metadata(&mut doc, mode == Mode::Strip)?;
+    let document_metadata = strip_document_metadata(&mut doc);
+    let (pictures_cleaned, found_compressed) = strip_image_metadata(&mut doc, mode == Mode::Strip)?;
+    let metadata_removed = orphaned + scripts + document_metadata + pictures_cleaned;
 
     // Strip means the pixels are not touched, in a PDF as anywhere else. The
     // document's own metadata has already gone, and so has the EXIF inside its
     // JPEG pictures; their scans keep every byte they arrived with.
     if mode == Mode::Strip {
-        // Removing metadata must not have changed or removed a JBIG2 stream
-        // or a globals stream one draws on.
+        compress_where_smaller(&mut doc, &found_compressed);
+        // Removing metadata and storing the cleaned pictures must not have
+        // changed or removed a JBIG2 stream or a globals stream one draws
+        // on. Pruning, next, removes only what nothing refers to.
         if jbig2_streams(&doc)? != jbig2 {
             return Err(uninspectable(b"JBIG2Decode"));
         }
@@ -560,15 +654,14 @@ pub fn rewrite(
         let Ok(object) = doc.get_object(id) else { continue };
         let Ok(stream) = object.as_stream() else { continue };
         let filter = outermost_filter(stream);
-        if filter.as_deref().map(is_untouchable_filter).unwrap_or(false) {
+        if filter.as_deref().map(is_untouchable_filter).unwrap_or(false) || !reencodable(&doc, &stream.dict) {
             continue;
         }
         let original_len = stream.content.len();
         // A space that names a profile over three components still describes
         // the samples after re-encoding, because nothing here converts colour:
         // the profile stays with the picture, which is the rule for every
-        // other format. A single-component source comes back as three, and a
-        // profile for one channel says nothing true about those.
+        // other format. A DeviceGray source comes back as three channels.
         let keeps_space = stream
             .dict
             .get(b"ColorSpace")
@@ -614,6 +707,8 @@ pub fn rewrite(
         stream.dict.remove(b"DecodeParams");
         images_rewritten += 1;
     }
+    // After re-encoding, which reads a JPEG only when it is stored bare.
+    compress_where_smaller(&mut doc, &found_compressed);
 
     // Written the way a current producer writes: the small objects packed
     // into object streams and the cross-reference table as a stream. Written
@@ -635,54 +730,348 @@ pub fn rewrite(
     })
 }
 
-/// Refuse, for Strip, a document that draws a picture inline in a content
-/// stream (`BI` … `ID` … `EI`, ISO 32000-1 8.9.7) under a filter that is not
-/// one of the sample filters: a JPEG, JPEG 2000 or JBIG2 picture carries its
-/// metadata inside the data, where nothing here reaches. The standard allows
-/// only DCT among those inline, but a writer can name any filter. A content
-/// stream that cannot be decoded or read to its end is refused too, since an
-/// inline picture in it could not be ruled out.
+/// Refuse, for Strip, a document that draws a picture inline (`BI` … `ID`
+/// … `EI`, ISO 32000-1 8.9.7) under a filter that can carry metadata inside
+/// the picture's data: DCTDecode, JPXDecode, JBIG2Decode, or any filter
+/// that is not one of `SAMPLE_FILTERS`. A picture under none of those
+/// holds its samples and nothing else.
 ///
-/// The content streams are those a reader draws: a page's /Contents, a form
-/// XObject (an annotation's appearance among them), a tiling pattern, and a
-/// Type 3 font's glyph procedures. `lopdf`'s own content parser is not used:
-/// it drops the dictionary of every inline image that has a filter.
+/// Every stream drawn as content (`content_streams`) is searched, whatever
+/// its own dictionary says it is, and refuses the document when it cannot
+/// be decoded. Every other stream that decodes is searched too, unless it
+/// is known to hold something else (`not_content`), since a reader may
+/// draw it in a way not listed there. One that does not decode is passed
+/// over, a JBIG2 picture among them: `decoded` does not undo JBIG2Decode.
+/// The streams of a /Contents array are searched joined as well
+/// (`contents_arrays`).
 fn refuse_inline_pictures(doc: &Document) -> Result<(), Error> {
-    for id in content_streams(doc) {
-        let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { continue };
-        let found = match stream.decompressed_content_with_limit(MAX_DECODED) {
-            Ok(data) if !names_inline_image(&data) => continue,
-            Ok(data) => inline_filter_refusal(&data),
-            Err(_) => Err(()),
-        };
-        match found {
-            Ok(None) => {}
-            Ok(Some(filter)) => {
-                return Err(Error::Decode(format!(
-                    "a picture drawn inline in this PDF is stored as {}, which squint cannot look inside, so its metadata cannot be shown to be removed",
-                    String::from_utf8_lossy(&filter)
-                )))
-            }
-            Err(()) => {
-                return Err(Error::Decode(
-                    "a content stream in this PDF could not be read to its end, so a picture drawn inline in it cannot be shown to be free of metadata".into(),
-                ))
-            }
+    let drawn = content_streams(doc);
+    let known = not_content(doc);
+    for (id, object) in &doc.objects {
+        let Object::Stream(stream) = object else { continue };
+        if !drawn.contains(id) && known.contains(id) {
+            continue;
+        }
+        match decoded(doc, stream) {
+            Some(data) => inline_pictures_allowed(&data)?,
+            None if drawn.contains(id) => return Err(unread_content()),
+            None => {}
+        }
+    }
+    for streams in contents_arrays(doc) {
+        let parts: Option<Vec<Vec<u8>>> =
+            streams.iter().map(|id| decoded(doc, doc.get_object(*id).ok()?.as_stream().ok()?)).collect();
+        if let Some(parts) = parts {
+            inline_pictures_allowed(&parts.join(&b'\n'))?;
         }
     }
     Ok(())
 }
 
+/// The streams of every /Contents array written as an object of its own,
+/// in order. A page draws them as one stream, joined by newlines (ISO
+/// 32000-1 7.8.2), so an inline picture may start in one and go on in the
+/// next.
+fn contents_arrays(doc: &Document) -> Vec<Vec<ObjectId>> {
+    doc.objects
+        .values()
+        .filter_map(|o| followed(doc, o.as_dict().ok()?, b"Contents"))
+        .filter(|contents| matches!(contents, Object::Array(_)))
+        .map(|contents| streams_at(doc, contents, false, 4))
+        .collect()
+}
+
+/// Refuse `data` when it draws an inline picture squint cannot look inside,
+/// or when its inline dictionaries could not be read (`draws_compressed_inline`).
+fn inline_pictures_allowed(data: &[u8]) -> Result<(), Error> {
+    match draws_compressed_inline(data) {
+        Some(false) => Ok(()),
+        Some(true) => Err(Error::Decode(
+            "a page of this PDF draws a picture inline stored as JPEG, JPEG 2000, JBIG2 or a format squint does not know, which squint cannot look inside, so its metadata cannot be shown to be removed".into(),
+        )),
+        None => Err(unread_content()),
+    }
+}
+
+fn unread_content() -> Error {
+    Error::Decode(
+        "a content stream in this PDF could not be read to its end, so a picture drawn inline in it cannot be shown to be free of metadata".into(),
+    )
+}
+
+/// The filters that only unpack samples, by full and abbreviated name (ISO
+/// 32000-1 Table 6 and Table 94).
+const SAMPLE_FILTERS: [&[u8]; 12] = [
+    b"FlateDecode", b"Fl", b"LZWDecode", b"LZW", b"RunLengthDecode", b"RL", b"ASCIIHexDecode", b"AHx", b"ASCII85Decode",
+    b"A85", b"CCITTFaxDecode", b"CCF",
+];
+
+/// The most bytes from a `BI` that its dictionary is read through, which
+/// keeps a stream holding many `BI /` from being read over and over to its
+/// end. A real inline dictionary is at most a few kilobytes, the largest
+/// entry an Indexed CMYK colour table written in hex, about 2 KB.
+const INLINE_DICTIONARY_LIMIT: usize = 16 * 1024;
+
+/// Whether `data` holds an inline picture's dictionary naming a filter
+/// other than `SAMPLE_FILTERS` (`inline_filter_refused`); `None` when a
+/// dictionary is still being read `INLINE_DICTIONARY_LIMIT` bytes on, which
+/// no real one is. The bytes are not read as content syntax: every `BI`
+/// followed by white space and comments or none, then `/`, is tried,
+/// whatever byte comes before it (pdf.js takes `cmBI` to end in the
+/// operator), after syntax a reader passes over, and inside another inline
+/// picture's data, since readers do not agree on where that data ends.
+/// `None` too when the dictionaries together take more reading than four
+/// times the stream's length and four windows, which no real stream does.
+fn draws_compressed_inline(data: &[u8]) -> Option<bool> {
+    inline_search(data, 4 * data.len() + 4 * INLINE_DICTIONARY_LIMIT).0
+}
+
+/// `draws_compressed_inline`, reading at most `budget` bytes for all the
+/// dictionaries together, with the bytes it read.
+fn inline_search(data: &[u8], budget: usize) -> (Option<bool>, usize) {
+    let mut examined = 0;
+    for (i, _) in data.windows(2).enumerate().filter(|(_, pair)| *pair == b"BI") {
+        let end = data.len().min(i + INLINE_DICTIONARY_LIMIT.min(budget - examined));
+        let window = Scan::new(&data[..end]);
+        let refused = inline_filter_refused(&window, skip_space(&window, i + 2));
+        examined += window.far.get().min(end) - i;
+        if window.far.get() > end && end < data.len() {
+            return (None, examined);
+        }
+        if refused == Some(true) {
+            return (Some(true), examined);
+        }
+    }
+    (Some(false), examined)
+}
+
+/// Bytes read as content syntax, and one past the furthest index reading
+/// asked for, which is past their end when reading ran out of them.
+struct Scan<'a> {
+    bytes: &'a [u8],
+    far: Cell<usize>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Scan { bytes, far: Cell::new(0) }
+    }
+
+    fn get(&self, i: usize) -> Option<&'a u8> {
+        self.far.set(self.far.get().max(i + 1));
+        self.bytes.get(i)
+    }
+}
+
+/// Read an inline picture's dictionary from `i`: name keys and their values
+/// up to the `ID` that ends it. `None` when it does not read that way, so
+/// is not a dictionary; otherwise whether any /F or /Filter entry is other
+/// than a name or array of names from `SAMPLE_FILTERS` (a reference, a
+/// number, another filter). An inline dictionary cannot hold a reference,
+/// but pdf.js follows one.
+fn inline_filter_refused(data: &Scan, mut i: usize) -> Option<bool> {
+    if data.get(i) != Some(&b'/') {
+        return None;
+    }
+    let mut refused = false;
+    loop {
+        i = skip_space(data, i);
+        if data.get(i) != Some(&b'/') {
+            return (data.bytes[i..regular_end(data, i)] == *b"ID").then_some(refused);
+        }
+        let key_end = regular_end(data, i + 1);
+        let start = skip_space(data, key_end);
+        let end = value_end(data, start, 0)?;
+        if matches!(&unescaped_name(&data.bytes[i + 1..key_end])[..], b"F" | b"Filter") {
+            refused |= !sample_filters_only(&data.bytes[start..end]);
+        }
+        i = end;
+    }
+}
+
+/// Whether a filter value is a name, or an array of names, all of them
+/// `SAMPLE_FILTERS`.
+fn sample_filters_only(value: &[u8]) -> bool {
+    let is_sample = |raw: &[u8]| SAMPLE_FILTERS.contains(&&unescaped_name(raw)[..]);
+    let read = Scan::new(value);
+    match value.first() {
+        Some(b'/') => is_sample(&value[1..]),
+        Some(b'[') => {
+            let mut i = 1;
+            loop {
+                i = skip_space(&read, i);
+                match value.get(i) {
+                    Some(b']') => return true,
+                    Some(b'/') => {
+                        let end = regular_end(&read, i + 1);
+                        if !is_sample(&value[i + 1..end]) {
+                            return false;
+                        }
+                        i = end;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+/// A name's characters with each `#` and two hex digits replaced by the
+/// byte they stand for (ISO 32000-1 7.3.5).
+fn unescaped_name(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while let Some(&b) = raw.get(i) {
+        let hex = raw.get(i + 1..i + 3).filter(|h| h.iter().all(u8::is_ascii_hexdigit));
+        match hex.and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()) {
+            Some(byte) if b == b'#' => {
+                out.push(byte);
+                i += 3;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Streams known to hold something other than content: attached files
+/// (`embedded_files`); those whose own dictionary says so (`holds_data`);
+/// those the catalog names as data (`catalog_data`); and by the entries
+/// that name them, font programs, colour profiles, XMP packets, pictures
+/// (masks and thumbnails), JBIG2 global segments, CID font tables and
+/// sounds (`NAMED_NOT_CONTENT`, the stream of an ICCBased colour space).
+fn not_content(doc: &Document) -> BTreeSet<ObjectId> {
+    let mut known = embedded_files(doc);
+    known.extend(catalog_data(doc));
+    for (id, object) in &doc.objects {
+        if matches!(object, Object::Stream(s) if holds_data(doc, &s.dict)) {
+            known.insert(*id);
+        }
+        not_content_named(doc, object, &mut known);
+    }
+    known
+}
+
+/// Whether a stream's own dictionary, its values followed through
+/// references, says it holds data: a picture (/Subtype /Image); a sampled
+/// function (/FunctionType 0); the vertices of a mesh shading (/ShadingType
+/// 4 to 7, ISO 32000-1 8.7.4.5.5 to 8.7.4.5.8); a threshold array
+/// (/HalftoneType 6, 10 or 16, 10.5.5.3 to 10.5.5.5); and, by its /Type, an
+/// XMP packet, an object or cross-reference stream, 3D artwork (13.6.3) or a
+/// sound (13.3).
+fn holds_data(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    let name_at = |key: &[u8]| followed(doc, dict, key).and_then(|o| o.as_name().ok());
+    let number_at = |key: &[u8]| followed(doc, dict, key).and_then(|o| o.as_i64().ok());
+    name_at(b"Subtype") == Some(&b"Image"[..])
+        || number_at(b"FunctionType") == Some(0)
+        || matches!(number_at(b"ShadingType"), Some(4..=7))
+        || matches!(number_at(b"HalftoneType"), Some(6 | 10 | 16))
+        || matches!(name_at(b"Type"), Some(b"Metadata" | b"ObjStm" | b"XRef" | b"3D" | b"Sound"))
+}
+
+/// Streams the catalog names as data: the XML packets of an XFA form, which
+/// /AcroForm /XFA gives as one stream or an array of names and streams (ISO
+/// 32000-1 12.7.8), and every stream a document security store reaches,
+/// its certificates, OCSP responses, CRLs and timestamps (/DSS and its /VRI
+/// entries, ISO 32000-2 12.8.4.3).
+fn catalog_data(doc: &Document) -> Vec<ObjectId> {
+    let Ok(catalog) = doc.catalog() else { return Vec::new() };
+    let mut found = Vec::new();
+    if let Some(Object::Dictionary(form)) = followed(doc, catalog, b"AcroForm") {
+        if let Ok(xfa) = form.get(b"XFA") {
+            found.extend(streams_at(doc, xfa, false, 4));
+        }
+    }
+    if let Ok(store) = catalog.get(b"DSS") {
+        found.extend(streams_at(doc, store, true, 10));
+    }
+    found
+}
+
+/// Streams that hold an attached file: those whose /Type is EmbeddedFile,
+/// and those an /EF dictionary anywhere names, since /Type on them is
+/// optional. No mode reads or changes them.
+fn embedded_files(doc: &Document) -> BTreeSet<ObjectId> {
+    let mut files = BTreeSet::new();
+    for (id, object) in &doc.objects {
+        if let Object::Stream(s) = object {
+            if followed(doc, &s.dict, b"Type").and_then(|o| o.as_name().ok()) == Some(&b"EmbeddedFile"[..]) {
+                files.insert(*id);
+            }
+        }
+        embedded_files_named(doc, object, &mut files);
+    }
+    files
+}
+
+/// Add to `files` the streams that the /EF dictionaries written inside
+/// `object` name.
+fn embedded_files_named(doc: &Document, object: &Object, files: &mut BTreeSet<ObjectId>) {
+    let dict = match object {
+        Object::Array(items) => {
+            items.iter().for_each(|o| embedded_files_named(doc, o, files));
+            return;
+        }
+        Object::Dictionary(d) => d,
+        Object::Stream(s) => &s.dict,
+        _ => return,
+    };
+    if let Some(Object::Dictionary(ef)) = followed(doc, dict, b"EF") {
+        files.extend(ef.iter().filter_map(|(_, v)| v.as_reference().ok()));
+    }
+    dict.iter().for_each(|(_, v)| embedded_files_named(doc, v, files));
+}
+
+/// Entries whose stream holds something other than content: font programs,
+/// an output profile, an XMP packet, a picture's soft mask or stencil mask,
+/// a page's thumbnail picture, JBIG2 global segments, a CID font's glyph
+/// map and glyph set, and the sound of a sound annotation or action (ISO
+/// 32000-1 12.5.6.16, 12.6.4.8). An /SMask that is a dictionary is a
+/// soft-mask group, whose /G is drawn content (`content_streams`).
+const NAMED_NOT_CONTENT: [&[u8]; 12] = [
+    b"FontFile", b"FontFile2", b"FontFile3", b"DestOutputProfile", b"Metadata", b"SMask", b"Mask", b"Thumb", b"JBIG2Globals",
+    b"CIDToGIDMap", b"CIDSet", b"Sound",
+];
+
+/// Add to `known` the streams that the arrays and dictionaries written
+/// inside `object` name as holding something other than content.
+fn not_content_named(doc: &Document, object: &Object, known: &mut BTreeSet<ObjectId>) {
+    let dict = match object {
+        Object::Array(items) => {
+            let first = items.first().and_then(|o| doc.dereference(o).ok()).and_then(|(_, o)| o.as_name().ok());
+            if first == Some(&b"ICCBased"[..]) {
+                known.extend(items.get(1).and_then(|o| o.as_reference().ok()));
+            }
+            items.iter().for_each(|o| not_content_named(doc, o, known));
+            return;
+        }
+        Object::Dictionary(d) => d,
+        Object::Stream(s) => &s.dict,
+        _ => return,
+    };
+    for key in NAMED_NOT_CONTENT {
+        known.extend(dict.get(key).ok().and_then(|o| o.as_reference().ok()));
+    }
+    dict.iter().for_each(|(_, v)| not_content_named(doc, v, known));
+}
+
 /// Every stream the document draws as content: form XObjects and tiling
-/// patterns by their own dictionaries, and whatever a /Contents, /CharProcs
-/// or /AP entry anywhere in the document refers to.
+/// patterns by their own dictionaries, the type followed through a
+/// reference, whatever a /Contents, /CharProcs or /AP entry anywhere in
+/// the document refers to, and the group /G of every dictionary that is an
+/// /SMask value or names an /S, which pdf.js draws as a form whatever the
+/// /S and whatever the group's own dictionary say.
 fn content_streams(doc: &Document) -> BTreeSet<ObjectId> {
     let mut found = BTreeSet::new();
     for (id, object) in &doc.objects {
         match object {
             Object::Stream(s) => {
-                let subtype = s.dict.get(b"Subtype").and_then(Object::as_name).ok();
-                let pattern = s.dict.get(b"PatternType").and_then(Object::as_i64).ok();
+                let subtype = followed(doc, &s.dict, b"Subtype").and_then(|o| o.as_name().ok());
+                let pattern = followed(doc, &s.dict, b"PatternType").and_then(|o| o.as_i64().ok());
                 if subtype == Some(&b"Form"[..]) || pattern == Some(1) {
                     found.insert(*id);
                 }
@@ -713,6 +1102,15 @@ fn content_streams_named(doc: &Document, dict: &lopdf::Dictionary, found: &mut B
             found.extend(streams_at(doc, value, true, 6));
         }
     }
+    let has_kind = followed(doc, dict, b"S").is_some_and(|o| o.as_name().is_ok());
+    if let (true, Ok(group)) = (has_kind, dict.get(b"G")) {
+        found.extend(streams_at(doc, group, false, 4));
+    }
+    if let Some(Object::Dictionary(mask)) = followed(doc, dict, b"SMask") {
+        if let Ok(group) = mask.get(b"G") {
+            found.extend(streams_at(doc, group, false, 4));
+        }
+    }
     dict.iter().for_each(|(_, v)| content_streams_in(doc, v, found));
 }
 
@@ -732,16 +1130,6 @@ fn streams_at(doc: &Document, object: &Object, through_dicts: bool, hops: usize)
     }
 }
 
-/// Content stream operators (ISO 32000-1, Annex A) other than the three an
-/// inline image is written with.
-const OPERATORS: [&[u8]; 70] = [
-    b"b", b"B", b"b*", b"B*", b"BDC", b"BMC", b"BT", b"BX", b"c", b"cm", b"CS", b"cs", b"d", b"d0", b"d1", b"Do",
-    b"DP", b"EMC", b"ET", b"EX", b"f", b"F", b"f*", b"G", b"g", b"gs", b"h", b"i", b"j", b"J", b"K", b"k", b"l",
-    b"m", b"M", b"MP", b"n", b"q", b"Q", b"re", b"RG", b"rg", b"ri", b"s", b"S", b"SC", b"sc", b"SCN", b"scn",
-    b"sh", b"T*", b"Tc", b"Td", b"TD", b"Tf", b"Tj", b"TJ", b"TL", b"Tm", b"Tr", b"Ts", b"Tw", b"Tz", b"v", b"w",
-    b"W", b"W*", b"y", b"'", b"\"",
-];
-
 fn is_white(b: u8) -> bool {
     matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
 }
@@ -754,233 +1142,101 @@ fn is_regular(b: u8) -> bool {
     !is_white(b) && !is_delimiter(b)
 }
 
-/// Whether `data` holds `BI` as a token of its own anywhere, which every
-/// inline image starts with. Without one there is nothing to parse.
-fn names_inline_image(data: &[u8]) -> bool {
-    data.windows(2).enumerate().any(|(i, w)| {
-        w == b"BI" && (i == 0 || !is_regular(data[i - 1])) && data.get(i + 2).is_none_or(|b| !is_regular(*b))
-    })
-}
-
-/// The first filter, of any inline image in a content stream, that is not
-/// a sample filter; `Ok(None)` when there is none, and `Err` when the stream
-/// cannot be read to its end.
-///
-/// Where an inline image's data ends is not recorded. It is taken to end at
-/// the first `EI` between white space or delimiters after which the content
-/// reads as content up to the next inline image or the end, so the bytes
-/// `EI` inside the data are passed over.
-fn inline_filter_refusal(data: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-    let mut scan = ContentScan { data, budget: data.len().saturating_mul(8).saturating_add(4096) };
-    let (mut at, mut compat) = (0, 0);
-    while let Some(after_bi) = scan.segment(at, &mut compat)? {
-        let (filters, start) = scan.inline_dictionary(after_bi)?;
-        if let Some(filter) = filters.into_iter().find(|f| !decodes_to_samples(f)) {
-            return Ok(Some(filter));
-        }
-        at = (start..data.len().saturating_sub(1))
-            .filter(|&p| {
-                data[p..p + 2] == *b"EI"
-                    && !is_regular(data[p - 1])
-                    && data.get(p + 2).is_none_or(|b| !is_regular(*b))
-            })
-            .find(|&p| {
-                let mut trial = compat;
-                scan.segment(p + 2, &mut trial).is_ok()
-            })
-            .ok_or(())?
-            + 2;
-    }
-    Ok(None)
-}
-
-/// A value an operand or an inline image's dictionary holds, as far as the
-/// scan needs to know it.
-enum Operand {
-    Name(Vec<u8>),
-    Array(Vec<Operand>),
-    Other,
-}
-
-enum Token<'a> {
-    Operand(Operand),
-    Keyword(&'a [u8]),
-}
-
-/// A reader of content stream syntax, bounded by a number of tokens so that
-/// trying where an inline image ends cannot run away.
-struct ContentScan<'a> {
-    data: &'a [u8],
-    budget: usize,
-}
-
-impl<'a> ContentScan<'a> {
-    fn skip_space(&self, mut i: usize) -> usize {
-        loop {
-            while self.data.get(i).is_some_and(|b| is_white(*b)) {
-                i += 1;
-            }
-            if self.data.get(i) != Some(&b'%') {
-                return i;
-            }
-            while self.data.get(i).is_some_and(|b| *b != b'\n' && *b != b'\r') {
-                i += 1;
-            }
-        }
-    }
-
-    fn regular_end(&self, mut i: usize) -> usize {
-        while self.data.get(i).is_some_and(|b| is_regular(*b)) {
+/// Past white space and comments from `i`.
+fn skip_space(data: &Scan, mut i: usize) -> usize {
+    loop {
+        while data.get(i).is_some_and(|b| is_white(*b)) {
             i += 1;
         }
-        i
-    }
-
-    /// Read operators and operands from `i` up to the next `BI`, returning
-    /// where its dictionary starts, or `None` at the end of the stream. An
-    /// operator this does not know, outside a `BX`/`EX` section, or anything
-    /// that is not content syntax, is an error.
-    fn segment(&mut self, mut i: usize, compat: &mut usize) -> Result<Option<usize>, ()> {
-        loop {
-            i = self.skip_space(i);
-            if i >= self.data.len() {
-                return Ok(None);
-            }
-            let (token, end) = self.token(i, 0).ok_or(())?;
-            i = end;
-            match token {
-                Token::Operand(_) => {}
-                Token::Keyword(b"BI") => return Ok(Some(i)),
-                Token::Keyword(b"BX") => *compat += 1,
-                Token::Keyword(b"EX") => *compat = compat.saturating_sub(1),
-                Token::Keyword(word) if OPERATORS.contains(&word) || (*compat > 0 && word != b"ID" && word != b"EI") => {}
-                Token::Keyword(_) => return Err(()),
-            }
+        if data.get(i) != Some(&b'%') {
+            return i;
         }
-    }
-
-    /// An inline image's dictionary from `i` to its `ID`: the filters it
-    /// names, and where its data starts, after the one white-space byte that
-    /// follows `ID`.
-    fn inline_dictionary(&mut self, mut i: usize) -> Result<(Vec<Vec<u8>>, usize), ()> {
-        let mut filters = Vec::new();
-        loop {
-            i = self.skip_space(i);
-            let (key, end) = self.token(i, 0).ok_or(())?;
-            i = end;
-            let key = match key {
-                Token::Keyword(b"ID") => break,
-                Token::Operand(Operand::Name(key)) => key,
-                _ => return Err(()),
-            };
-            i = self.skip_space(i);
-            let (Token::Operand(value), end) = self.token(i, 0).ok_or(())? else { return Err(()) };
-            i = end;
-            if key == b"F" || key == b"Filter" {
-                match value {
-                    Operand::Name(n) => filters.push(n),
-                    Operand::Array(items) => {
-                        for item in items {
-                            let Operand::Name(n) = item else { return Err(()) };
-                            filters.push(n);
-                        }
-                    }
-                    Operand::Other => return Err(()),
-                }
-            }
-        }
-        // `i` is just past `ID`, and the data starts one white-space byte on.
-        match self.data.get(i) {
-            Some(b) if is_white(*b) => Ok((filters, i + 1)),
-            _ => Err(()),
-        }
-    }
-
-    /// One token starting at `i`: an operand, read whole when it is an
-    /// array or a dictionary, or a keyword. `None` for what is not content
-    /// syntax.
-    fn token(&mut self, i: usize, depth: usize) -> Option<(Token<'a>, usize)> {
-        self.budget = self.budget.checked_sub(1)?;
-        if depth > 32 {
-            return None;
-        }
-        let data = self.data;
-        match *data.get(i)? {
-            b'/' => {
-                let end = self.regular_end(i + 1);
-                Some((Token::Operand(Operand::Name(data[i + 1..end].to_vec())), end))
-            }
-            b'(' => Some((Token::Operand(Operand::Other), self.string_end(i)?)),
-            b'<' if data.get(i + 1) == Some(&b'<') => self.dictionary(i + 2, depth),
-            b'<' => {
-                let close = i + 1 + data[i + 1..].iter().position(|b| *b == b'>')?;
-                let hex = data[i + 1..close].iter().all(|b| b.is_ascii_hexdigit() || is_white(*b));
-                hex.then_some((Token::Operand(Operand::Other), close + 1))
-            }
-            b'[' => self.array(i + 1, depth),
-            b')' | b'>' | b']' | b'{' | b'}' => None,
-            _ => {
-                let end = self.regular_end(i);
-                let word = &data[i..end];
-                let operand = is_number(word) || matches!(word, b"true" | b"false" | b"null");
-                Some((if operand { Token::Operand(Operand::Other) } else { Token::Keyword(word) }, end))
-            }
-        }
-    }
-
-    fn array(&mut self, mut i: usize, depth: usize) -> Option<(Token<'a>, usize)> {
-        let mut items = Vec::new();
-        loop {
-            i = self.skip_space(i);
-            if *self.data.get(i)? == b']' {
-                return Some((Token::Operand(Operand::Array(items)), i + 1));
-            }
-            let (Token::Operand(item), end) = self.token(i, depth + 1)? else { return None };
-            items.push(item);
-            i = end;
-        }
-    }
-
-    fn dictionary(&mut self, mut i: usize, depth: usize) -> Option<(Token<'a>, usize)> {
-        loop {
-            i = self.skip_space(i);
-            if self.data.get(i..i + 2)? == b">>" {
-                return Some((Token::Operand(Operand::Other), i + 2));
-            }
-            let (Token::Operand(_), end) = self.token(i, depth + 1)? else { return None };
-            i = end;
-        }
-    }
-
-    /// Where the literal string opening at `i` ends, balanced parentheses
-    /// and backslash escapes taken into account.
-    fn string_end(&self, i: usize) -> Option<usize> {
-        let mut depth = 0usize;
-        let mut j = i;
-        loop {
-            match *self.data.get(j)? {
-                b'\\' => j += 1,
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(j + 1);
-                    }
-                }
-                _ => {}
-            }
-            j += 1;
+        while data.get(i).is_some_and(|b| *b != b'\n' && *b != b'\r') {
+            i += 1;
         }
     }
 }
 
-/// Whether a token is a number: an optional sign, then digits with at most
-/// one decimal point among them.
-fn is_number(word: &[u8]) -> bool {
-    let digits = word.strip_prefix(b"+").or_else(|| word.strip_prefix(b"-")).unwrap_or(word);
-    digits.iter().any(u8::is_ascii_digit)
-        && digits.iter().all(|b| b.is_ascii_digit() || *b == b'.')
-        && digits.iter().filter(|b| **b == b'.').count() <= 1
+fn regular_end(data: &Scan, mut i: usize) -> usize {
+    while data.get(i).is_some_and(|b| is_regular(*b)) {
+        i += 1;
+    }
+    i
+}
+
+/// Where the object that starts at `i` ends: a name, a literal or hex
+/// string, an array, a dictionary, a reference (`5 0 R`), a brace, or a run
+/// of regular characters (a number, `true`, `null`, or a word pdf.js would
+/// take as a command). A hex string ends at its first `>` whatever comes
+/// before it, since pdf.js skips bytes that are not hex digits. `None` for
+/// anything else, and for an array or dictionary nested past 32 levels.
+fn value_end(data: &Scan, i: usize, depth: usize) -> Option<usize> {
+    if depth > 32 {
+        return None;
+    }
+    match *data.get(i)? {
+        b'/' => Some(regular_end(data, i + 1)),
+        b'(' => string_end(data, i),
+        b'<' if data.get(i + 1) == Some(&b'<') => elements_end(data, i + 2, b">>", depth),
+        b'<' => {
+            let mut close = i + 1;
+            while *data.get(close)? != b'>' {
+                close += 1;
+            }
+            Some(close + 1)
+        }
+        b'[' => elements_end(data, i + 1, b"]", depth),
+        b'{' | b'}' => Some(i + 1),
+        b if is_regular(b) => {
+            let end = regular_end(data, i);
+            Some(reference_end(data, i, end).unwrap_or(end))
+        }
+        _ => None,
+    }
+}
+
+/// Where a reference ends whose object number is `data[start..end]`: two
+/// unsigned integers, then `R`.
+fn reference_end(data: &Scan, start: usize, end: usize) -> Option<usize> {
+    let digits = |from: usize, to: usize| to > from && data.bytes[from..to].iter().all(u8::is_ascii_digit);
+    let generation = skip_space(data, end);
+    let generation_end = regular_end(data, generation);
+    let r = skip_space(data, generation_end);
+    let r_end = regular_end(data, r);
+    (digits(start, end) && digits(generation, generation_end) && data.bytes[r..r_end] == *b"R").then_some(r_end)
+}
+
+/// Where an array or dictionary whose elements start at `i` ends, just past
+/// `close`, every element read by `value_end`.
+fn elements_end(data: &Scan, mut i: usize, close: &[u8], depth: usize) -> Option<usize> {
+    loop {
+        i = skip_space(data, i);
+        if close.iter().enumerate().all(|(k, c)| data.get(i + k) == Some(c)) {
+            return Some(i + close.len());
+        }
+        i = value_end(data, i, depth + 1)?;
+    }
+}
+
+/// Where the literal string opening at `i` ends, balanced parentheses and
+/// backslash escapes taken into account.
+fn string_end(data: &Scan, i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut j = i;
+    loop {
+        match *data.get(j)? {
+            b'\\' => j += 1,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
 }
 
 /// Draw a picture smaller, through the same filter every other cap here uses.
@@ -1425,24 +1681,53 @@ fn refresh_file_id(doc: &mut Document) {
 /// inside a document, the way a JPEG Strip does, leaving each scan byte for
 /// byte. A scanner or img2pdf stores a photograph as its whole JPEG file, GPS
 /// and camera serial included; ReportLab and qpdf wrap it in ASCII or Flate
-/// first. Outer filters are undone and the stripped JPEG is stored bare.
+/// first. Outer filters are undone, each as a content stream's are
+/// (`undo_filters`), and the stripped JPEG is stored bare, or under Flate
+/// when it was found compressed and that is smaller (`compress_where_smaller`).
 ///
 /// JPEG 2000 pictures lose their XML, UUID and other non-picture boxes and
 /// their codestream comments the same way.
+///
+/// A picture is an image XObject, or any stream whose filters name JPEG,
+/// JPEG 2000 or JBIG2: pdf.js decodes a /SMask or /Mask as a picture
+/// without asking for /Subtype, and a thumbnail is a picture by where it
+/// sits. Only image XObjects are re-encoded (`image_candidates`). An
+/// attached file (`embedded_files`) is not a picture, whatever its
+/// dictionary says, and is neither read nor changed.
 ///
 /// With `strict`, which Strip asks for, a picture whose filters cannot be
 /// undone, whose JPEG or JPEG 2000 data does not walk, or which is stored
 /// under a filter this does not know refuses the document, because what it
 /// carries cannot be shown to be gone. A JBIG2 picture is left as it is:
-/// Strip has checked it already (`jbig2_streams`). Returns the number of
-/// pictures that lost metadata.
-fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error> {
+/// Strip has checked it already (`jbig2_streams`), whatever its /Subtype.
+///
+/// A picture, or a stream naming a JPEG, JPEG 2000 or JBIG2 filter, that
+/// carries /F or /DP is not looked inside: pdf.js reads those as /Filter
+/// and /DecodeParms on any stream, where the standard reads /F as an
+/// external file. Strip refuses the document for it, for /DP or an /F
+/// holding a filter already (`refuse_abbreviated_filters`), and here for an
+/// /F holding a file specification. Without `strict` such a stream is left
+/// as it is.
+///
+/// Returns the number of pictures that lost metadata, and those of them
+/// that were found under a compressing filter, for `compress_where_smaller`.
+fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<(usize, Vec<ObjectId>), Error> {
     let unreadable = || Error::Decode("a picture inside this PDF could not be read, so its metadata cannot be shown to be removed".into());
+    let files = embedded_files(doc);
     let mut work = Vec::new();
     for (id, object) in &doc.objects {
         let Ok(stream) = object.as_stream() else { continue };
-        let is_image = stream.dict.get(b"Subtype").and_then(|o| o.as_name()).map(|n| n == b"Image").unwrap_or(false);
-        if !is_image || !stream.dict.has(b"Filter") {
+        if files.contains(id) {
+            continue;
+        }
+        let picture = is_image(doc, &stream.dict) || names_coded_picture(doc, &stream.dict);
+        if picture && (stream.dict.has(b"F") || stream.dict.has(b"DP")) {
+            if strict {
+                return Err(unreadable());
+            }
+            continue;
+        }
+        if !picture || !stream.dict.has(b"Filter") {
             // No filter: the stream is bare samples, with nowhere to hold metadata.
             continue;
         }
@@ -1463,63 +1748,116 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
     }
 
     let mut stripped = 0;
+    let mut found_compressed = Vec::new();
     for (id, filters) in work {
-        let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut) else { continue };
-        let outer = &filters[..filters.len() - 1];
-        let jpeg = if outer.is_empty() {
-            stream.content.clone()
-        } else {
-            let mut wrapper = lopdf::Dictionary::new();
-            wrapper.set("Filter", Object::Array(outer.iter().map(|n| Object::Name(n.clone())).collect()));
-            if let (1, Ok(Object::Array(params))) = (outer.len(), stream.dict.get(b"DecodeParms")) {
-                if let Some(Object::Dictionary(first)) = params.first() {
-                    wrapper.set("DecodeParms", first.clone());
-                }
-            }
-            match lopdf::Stream::new(wrapper, stream.content.clone()).decompressed_content_with_limit(MAX_DECODED) {
-                Ok(bytes) => bytes,
-                Err(_) if strict => return Err(unreadable()),
-                Err(_) => continue,
-            }
-        };
-        let last = &filters[filters.len() - 1];
-        let clean = if last == b"JPXDecode" {
-            match strip_jpx(&jpeg) {
-                Some(clean) => clean,
-                None if strict => return Err(unreadable()),
-                None => continue,
-            }
-        } else {
-            match crate::strip_jpeg_file(&jpeg, 1) {
-                Ok(Some((clean, _))) => clean,
-                Ok(None) if strict => return Err(unreadable()),
-                Err(e) if strict => return Err(e),
-                _ => continue,
-            }
-        };
-        if clean == jpeg {
-            continue;
-        }
-        let inner_params = match stream.dict.get(b"DecodeParms") {
-            Ok(Object::Array(params)) => params.last().filter(|p| p.as_dict().is_ok()).cloned(),
-            Ok(params @ Object::Dictionary(_)) if outer.is_empty() => Some(params.clone()),
-            _ => None,
-        };
-        stream.dict.set("Filter", Object::Name(last.clone()));
-        match inner_params {
-            Some(params) => stream.dict.set("DecodeParms", params),
-            None => {
-                stream.dict.remove(b"DecodeParms");
+        if clean_picture(doc, id, &filters, strict)? {
+            stripped += 1;
+            if filters.iter().any(|f| matches!(f.as_slice(), b"FlateDecode" | b"LZWDecode" | b"RunLengthDecode")) {
+                found_compressed.push(id);
             }
         }
-        stream.set_content(clean);
-        stripped += 1;
     }
-    Ok(stripped)
+    Ok((stripped, found_compressed))
 }
 
-/// Decoded size allowed for one picture's outer filters, against a stream
-/// built to expand without limit.
+/// Store each picture of `ids`, stored bare under its own filter, under
+/// Flate as well when that is smaller. A picture found under Flate, LZW or
+/// RunLength can be larger bare than it arrived, and the document then
+/// larger than the original. Flate goes first with no parameters, and the
+/// picture keeps its own: /DecodeParms stays absent, or becomes null and
+/// the picture's.
+fn compress_where_smaller(doc: &mut Document, ids: &[ObjectId]) {
+    for id in ids {
+        let Ok(stream) = doc.get_object_mut(*id).and_then(Object::as_stream_mut) else { continue };
+        let Ok(own @ Object::Name(_)) = stream.dict.get(b"Filter").cloned() else { continue };
+        let Some(compressed) = zlib_compressed(&stream.content).filter(|c| c.len() < stream.content.len()) else { continue };
+        stream.dict.set("Filter", vec![Object::Name(b"FlateDecode".to_vec()), own]);
+        if let Ok(params) = stream.dict.get(b"DecodeParms").cloned() {
+            stream.dict.set("DecodeParms", vec![Object::Null, params]);
+        }
+        stream.set_content(compressed);
+    }
+}
+
+/// `data` as one zlib stream at the strongest compression.
+fn zlib_compressed(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(data).ok()?;
+    encoder.finish().ok()
+}
+
+/// Remove the metadata of picture `id`, whose filters are `filters` and the
+/// last of them DCTDecode or JPXDecode, and store it bare under that filter
+/// with the parameters given for it, resolved. Whether anything was
+/// removed; with `strict`, an error when the picture cannot be read.
+fn clean_picture(doc: &mut Document, id: ObjectId, filters: &[Vec<u8>], strict: bool) -> Result<bool, Error> {
+    let unreadable = || Error::Decode("a picture inside this PDF could not be read, so its metadata cannot be shown to be removed".into());
+    let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { return Ok(false) };
+    let (outer, last) = filters.split_at(filters.len() - 1);
+    let read = filter_chain(doc, &stream.dict).and_then(|(_, params)| {
+        let data = undo_filters(&stream.content, outer, &params[..outer.len()], MAX_DECODED)?;
+        Some((data, params.last().cloned().unwrap_or(Object::Null)))
+    });
+    let Some((data, own)) = read else { return if strict { Err(unreadable()) } else { Ok(false) } };
+    let clean = if last[0] == b"JPXDecode" {
+        strip_jpx(&data)
+    } else {
+        match crate::strip_jpeg_file(&data, 1) {
+            Ok(found) => found.map(|(clean, _)| clean),
+            Err(e) if strict => return Err(e),
+            Err(_) => return Ok(false),
+        }
+    };
+    let clean = match clean {
+        Some(clean) => clean,
+        None if strict => return Err(unreadable()),
+        None => return Ok(false),
+    };
+    if clean == data {
+        return Ok(false);
+    }
+    let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut) else { return Ok(false) };
+    stream.dict.set("Filter", Object::Name(last[0].clone()));
+    match own {
+        own @ Object::Dictionary(_) => stream.dict.set("DecodeParms", own),
+        _ => {
+            stream.dict.remove(b"DecodeParms");
+        }
+    }
+    stream.set_content(clean);
+    Ok(true)
+}
+
+/// Whether a stream is an image XObject, its /Subtype followed through a
+/// reference.
+fn is_image(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    followed(doc, dict, b"Subtype").and_then(|o| o.as_name().ok()) == Some(&b"Image"[..])
+}
+
+/// Whether a stream's /Filter, or the /F that pdf.js reads as one, names a
+/// picture format that holds metadata (JPEG, JPEG 2000, JBIG2), by its full
+/// name or the abbreviation a lenient reader takes.
+fn names_coded_picture(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    [&b"Filter"[..], b"F"]
+        .into_iter()
+        .flat_map(|key| names_at(doc, dict, key))
+        .any(|n| matches!(n.as_slice(), b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"DCT" | b"JPX"))
+}
+
+/// The names the value at `key` gives, alone or in an array, each followed
+/// through references; an array entry that is not a name is passed over.
+fn names_at(doc: &Document, dict: &lopdf::Dictionary, key: &[u8]) -> Vec<Vec<u8>> {
+    match followed(doc, dict, key) {
+        Some(Object::Name(n)) => vec![n.clone()],
+        Some(Object::Array(items)) => items.iter().filter_map(|o| doc.dereference(o).ok()?.1.as_name().ok().map(<[u8]>::to_vec)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Decoded size allowed for a stream, against one built to expand without
+/// limit: a stream declares its own length and a file may declare anything.
+/// All of a stream's filters share it.
 const MAX_DECODED: usize = 512 * 1024 * 1024;
 
 /// Filters whose output is image samples and nothing else, so a picture whose
@@ -1725,6 +2063,145 @@ fn filter_names(doc: &Document, dict: &lopdf::Dictionary) -> Option<Vec<Vec<u8>>
     }
 }
 
+/// The value at `key`, followed through references; `None` when it is absent
+/// or a reference leads nowhere.
+fn followed<'a>(doc: &'a Document, dict: &'a lopdf::Dictionary, key: &[u8]) -> Option<&'a Object> {
+    doc.dereference(dict.get(key).ok()?).ok().map(|(_, o)| o)
+}
+
+/// The most filters a stream may name, lopdf's own limit.
+const MAX_FILTERS: usize = 16;
+
+/// A stream's data with its filters undone the way pdf.js and MuPDF undo
+/// them, or `None` when that cannot be done with confidence.
+///
+/// Those readers take /F for /Filter and /DP for /DecodeParms, pdf.js even
+/// ahead of /Filter, and follow a reference wherever one is written;
+/// `lopdf` reads neither abbreviation, takes /Filter only as a name or an
+/// array of names, and treats parameters it cannot read as none. So a
+/// stream that names a filter under an abbreviated key
+/// (`abbreviates_a_filter`), or has both /F and /Filter, is not read; one
+/// whose /F is a file specification and that names no /Filter is read as
+/// unfiltered, as those readers read it. The filters and their parameters
+/// are resolved here, and a filter or a predictor that is not undone here
+/// (`undo_filter`), or a value that does not resolve, gives `None`. A
+/// /Filter of null or an empty array is no filter at all.
+fn decoded(doc: &Document, stream: &lopdf::Stream) -> Option<Vec<u8>> {
+    decoded_within(doc, stream, MAX_DECODED)
+}
+
+/// `decoded`, with `budget` the most bytes all of the stream's filters
+/// together may produce.
+fn decoded_within(doc: &Document, stream: &lopdf::Stream, budget: usize) -> Option<Vec<u8>> {
+    let (filters, params) = filter_chain(doc, &stream.dict)?;
+    undo_filters(&stream.content, &filters, &params, budget)
+}
+
+/// A stream's filters in decoding order, each with its parameters resolved,
+/// or `None` when they are not read with confidence (see `decoded`).
+fn filter_chain(doc: &Document, dict: &lopdf::Dictionary) -> Option<(Vec<Vec<u8>>, Vec<Object>)> {
+    if abbreviates_a_filter(doc, dict) || (dict.has(b"F") && dict.has(b"Filter")) {
+        return None;
+    }
+    let (filters, as_array) = match dict.get(b"Filter") {
+        Err(_) => (Vec::new(), false),
+        Ok(given) => match doc.dereference(given).ok()?.1 {
+            Object::Null => (Vec::new(), false),
+            Object::Array(_) => (filter_names(doc, dict)?, true),
+            _ => (filter_names(doc, dict)?, false),
+        },
+    };
+    if filters.is_empty() {
+        return Some((filters, Vec::new()));
+    }
+    if filters.len() > MAX_FILTERS {
+        return None;
+    }
+    let params = decode_params(doc, dict, filters.len(), as_array)?;
+    Some((filters, params))
+}
+
+/// `content` with `filters` undone in order, each with the parameters at
+/// its position in `params`, or `None` when one does not undo whole
+/// (`undo_filter`) or all of them together produce more than `budget`
+/// bytes.
+fn undo_filters(content: &[u8], filters: &[Vec<u8>], params: &[Object], budget: usize) -> Option<Vec<u8>> {
+    let mut bytes = content.to_vec();
+    let mut left = budget;
+    for (filter, given) in filters.iter().zip(params) {
+        bytes = undo_filter(filter, given, &bytes, left)?;
+        left = left.checked_sub(bytes.len())?;
+    }
+    Some(bytes)
+}
+
+/// `input` with one filter undone, producing at most `limit` bytes. lopdf
+/// hands back whatever came before a bad byte, a bad code or the end of
+/// the data as if it were all of it, where pdf.js reads on, so each
+/// filter's data must be shown whole first: Flate and LZW are decoded
+/// here, and the others must reach the end their filter marks before lopdf
+/// decodes them. A predictor is applied by lopdf to data already shown
+/// whole.
+fn undo_filter(filter: &[u8], params: &Object, input: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let whole = match filter {
+        b"FlateDecode" => inflate_whole(input, limit, is_white)?,
+        b"LZWDecode" => lzw_whole(input, usize::try_from(param(params, b"EarlyChange").unwrap_or(1)).ok()?, limit)?,
+        b"RunLengthDecode" if run_length_ends(input) => through_lopdf(filter, &Object::Null, input, limit)?,
+        b"ASCIIHexDecode" if hex_ends(input) => through_lopdf(filter, &Object::Null, input, limit)?,
+        b"ASCII85Decode" if base85_ends(input) => through_lopdf(filter, &Object::Null, input, limit)?,
+        _ => return None,
+    };
+    let predicted = matches!(filter, b"FlateDecode" | b"LZWDecode") && param(params, b"Predictor").unwrap_or(1) > 1;
+    if predicted {
+        through_lopdf(filter, params, input, limit)
+    } else {
+        Some(whole)
+    }
+}
+
+/// An integer among one filter's parameters.
+fn param(params: &Object, key: &[u8]) -> Option<i64> {
+    params.as_dict().ok()?.get(key).ok()?.as_i64().ok()
+}
+
+fn through_lopdf(filter: &[u8], params: &Object, input: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut dict = lopdf::Dictionary::new();
+    dict.set("Filter", Object::Name(filter.to_vec()));
+    dict.set("DecodeParms", params.clone());
+    lopdf::Stream::new(dict, input.to_vec()).decompressed_content_with_limit(limit).ok()
+}
+
+/// `input` inflated, when it is one whole zlib stream (RFC 1950) and
+/// nothing after it but bytes `white` accepts: the deflate data reaches its
+/// final block, and `zlib_intact` holds. A second zlib stream after the
+/// first is refused, not passed over, in case a reader reads on into it.
+/// `None` past `limit` bytes.
+fn inflate_whole(input: &[u8], limit: usize, white: fn(u8) -> bool) -> Option<Vec<u8>> {
+    let mut inflater = flate2::Decompress::new(true);
+    let mut out = Vec::new();
+    loop {
+        if out.len() > limit {
+            return None;
+        }
+        // Inflating writes only into spare capacity, so capacity is held
+        // to one byte past the limit, enough to see that it was passed.
+        if out.len() == out.capacity() {
+            out.reserve_exact(out.capacity().max(1 << 16).min(limit.saturating_add(1) - out.len()));
+        }
+        let (read, written) = (inflater.total_in(), inflater.total_out());
+        let rest = input.get(usize::try_from(read).ok()?..)?;
+        if inflater.decompress_vec(rest, &mut out, flate2::FlushDecompress::None).ok()? == flate2::Status::StreamEnd {
+            break;
+        }
+        if inflater.total_in() == read && inflater.total_out() == written {
+            return None;
+        }
+    }
+    let end = usize::try_from(inflater.total_in()).ok()?;
+    let trailer_only = input.get(end..)?.iter().all(|b| white(*b));
+    (out.len() <= limit && trailer_only && zlib_intact(input, &out, white)).then_some(out)
+}
+
 /// The refusal for a picture stored as `filter`, a form whose content this
 /// cannot show to be clean.
 fn uninspectable(filter: &[u8]) -> Error {
@@ -1738,20 +2215,19 @@ fn uninspectable(filter: &[u8]) -> Error {
 /// its bytes, and its /Filter, /DecodeParms and /Length.
 type Jbig2Kept = (ObjectId, Vec<u8>, [Option<Object>; 3]);
 
-/// Refuse, for Strip, a document with a stream whose /F holds a name or an
-/// array, through references, or that has /DP at all. pdf.js and MuPDF read
-/// these as /Filter and /DecodeParms, pdf.js even ahead of /Filter, where the
-/// standard gives /F a file specification (a string or a dictionary), so
-/// which filter decodes such a stream depends on the viewer.
+/// Whether a stream's /F holds a name or an array, through references, or
+/// it has /DP at all. pdf.js and MuPDF read these as /Filter and
+/// /DecodeParms, pdf.js even ahead of /Filter, where the standard gives /F
+/// a file specification (a string or a dictionary), so which filter decodes
+/// such a stream depends on the viewer.
+fn abbreviates_a_filter(doc: &Document, dict: &lopdf::Dictionary) -> bool {
+    dict.has(b"DP") || matches!(followed(doc, dict, b"F"), Some(Object::Name(_) | Object::Array(_)))
+}
+
+/// Refuse, for Strip, a document with a stream that names its filter under
+/// an abbreviated key (`abbreviates_a_filter`).
 fn refuse_abbreviated_filters(doc: &Document) -> Result<(), Error> {
-    let filter_like = |dict: &lopdf::Dictionary| {
-        dict.has(b"DP")
-            || dict
-                .get(b"F")
-                .and_then(|f| doc.dereference(f))
-                .is_ok_and(|(_, f)| matches!(f, Object::Name(_) | Object::Array(_)))
-    };
-    if doc.objects.values().filter_map(|o| o.as_stream().ok()).any(|s| filter_like(&s.dict)) {
+    if doc.objects.values().filter_map(|o| o.as_stream().ok()).any(|s| abbreviates_a_filter(doc, &s.dict)) {
         return Err(Error::Decode(
             "a stream in this PDF names its filter with an abbreviated key, which viewers read in different ways, so its metadata cannot be shown to be removed".into(),
         ));
@@ -1797,12 +2273,7 @@ fn jbig2_streams(doc: &Document) -> Result<Vec<Jbig2Kept>, Error> {
 
 /// Whether any filter a stream names, through references, is JBIG2Decode.
 fn names_jbig2(doc: &Document, dict: &lopdf::Dictionary) -> bool {
-    let is_jbig2 = |o: &Object| doc.dereference(o).is_ok_and(|(_, o)| o.as_name().is_ok_and(|n| n == b"JBIG2Decode"));
-    match dict.get(b"Filter").and_then(|f| doc.dereference(f)) {
-        Ok((_, Object::Array(filters))) => filters.iter().any(is_jbig2),
-        Ok((_, filter)) => is_jbig2(filter),
-        Err(_) => false,
-    }
+    names_at(doc, dict, b"Filter").iter().any(|n| n == b"JBIG2Decode")
 }
 
 /// Every stream a /JBIG2Globals entry anywhere in the document names.
@@ -1888,34 +2359,23 @@ fn jbig2_globals_bytes(doc: &Document, stream: &lopdf::Stream, budget: &mut usiz
     if !matches!(filter_names(doc, &stream.dict).as_deref(), Some([only]) if only == b"FlateDecode") {
         return None;
     }
-    let inflated = inflate_whole(&stream.content, *budget)?;
+    // Nothing but ASCII white space after the zlib stream, NUL not among it.
+    let inflated = inflate_whole(&stream.content, *budget, |b| b.is_ascii_whitespace())?;
     *budget = budget.saturating_sub(inflated.len());
     Some(inflated)
 }
 
-/// `stored` inflated, when it is a whole zlib stream (`zlib_intact`) that
-/// inflates to at most `limit` bytes.
-fn inflate_whole(stored: &[u8], limit: usize) -> Option<Vec<u8>> {
-    let mut dict = lopdf::Dictionary::new();
-    dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
-    let inflated = lopdf::Stream::new(dict, stored.to_vec()).decompressed_content_with_limit(limit).ok()?;
-    zlib_intact(stored, &inflated).then_some(inflated)
-}
-
 /// Whether `stored` is a zlib stream (RFC 1950) that ends with the checksum
-/// of `inflated`, which is what lopdf made of it: a header naming deflate,
-/// a window zlib allows and no preset dictionary, and the Adler-32 of
-/// `inflated` as its last four bytes, or as four bytes followed only by
-/// white space. lopdf hands back whatever it inflated before an error or
-/// the end of the input, so a stream cut off before its final block, or
-/// damaged, fails here unless its last four bytes happen to be the checksum
-/// of what came out. The checksum's own bytes may be white space, so each
-/// length of trailing white space is tried.
-fn zlib_intact(stored: &[u8], inflated: &[u8]) -> bool {
+/// of `inflated`: a header naming deflate, a window zlib allows and no
+/// preset dictionary, and the Adler-32 of `inflated` as its last four
+/// bytes, or as four bytes followed only by bytes `white` accepts. The
+/// checksum's own bytes may be white space, so each length of trailing
+/// white space is tried.
+fn zlib_intact(stored: &[u8], inflated: &[u8], white: fn(u8) -> bool) -> bool {
     let &[method, flags, ..] = stored else { return false };
     let header = method & 0x0F == 8 && method >> 4 <= 7 && flags & 0x20 == 0 && u16::from_be_bytes([method, flags]) % 31 == 0;
     let sum = adler32(inflated).to_be_bytes();
-    let trailing = stored.iter().rev().take_while(|b| b.is_ascii_whitespace()).count();
+    let trailing = stored.iter().rev().take_while(|b| white(**b)).count();
     header && (0..=trailing).any(|n| stored[..stored.len() - n].ends_with(&sum))
 }
 
@@ -1932,6 +2392,151 @@ fn adler32(data: &[u8]) -> u32 {
         b %= MOD;
     }
     (b << 16) | a
+}
+
+/// LZW data (ISO 32000-1 7.4.4) decoded the way pdf.js decodes it, when
+/// every code is one the table holds and the data ends one of two ways: an
+/// end-of-data code with nothing after the byte it ends in but white space,
+/// or the end of the input where a code would start, with only zero bits
+/// left, where pdf.js and MuPDF stop too. `early` is /EarlyChange, 0 or 1.
+/// `None` past `limit` bytes.
+///
+/// Each entry the table adds is the string the previous code wrote and the
+/// first byte of the next, which sit next to each other in the output, so
+/// an entry is kept as where it starts there and how long it is.
+fn lzw_whole(input: &[u8], early: usize, limit: usize) -> Option<Vec<u8>> {
+    const CLEAR: usize = 256;
+    const END: usize = 257;
+    let mut table: Vec<(usize, usize)> = Vec::new();
+    let mut out = Vec::new();
+    let (mut at, mut width, mut previous) = (0usize, 9usize, None::<(usize, usize)>);
+    loop {
+        let Some(code) = lzw_code(input, at, width) else {
+            return lzw_code(input, at, input.len() * 8 - at).is_some_and(|rest| rest == 0).then_some(out);
+        };
+        at += width;
+        if code == CLEAR {
+            (table, width, previous) = (Vec::new(), 9, None);
+            continue;
+        }
+        if code == END {
+            break;
+        }
+        let (start, next) = (out.len(), 258 + table.len());
+        let length = match code {
+            0..=255 => {
+                out.push(code as u8);
+                1
+            }
+            _ if code < next => {
+                let (from, length) = table[code - 258];
+                out.extend_from_within(from..from + length);
+                length
+            }
+            _ if code == next => {
+                let (from, length) = previous?;
+                out.extend_from_within(from..from + length);
+                out.push(out[from]);
+                length + 1
+            }
+            _ => return None,
+        };
+        if out.len() > limit {
+            return None;
+        }
+        if let (Some((from, length)), true) = (previous, next < 4096) {
+            table.push((from, length + 1));
+        }
+        previous = Some((start, length));
+        if width < 12 && 258 + table.len() + early >= 1 << width {
+            width += 1;
+        }
+    }
+    input[at.div_ceil(8)..].iter().all(|b| is_white(*b)).then_some(out)
+}
+
+/// The `width`-bit code starting `at` bits into `input`, most significant
+/// bit first, or `None` when the data ends before it does.
+fn lzw_code(input: &[u8], at: usize, width: usize) -> Option<usize> {
+    (at..at + width).try_fold(0usize, |code, bit| {
+        let byte = *input.get(bit / 8)?;
+        Some(code << 1 | usize::from(byte >> (7 - bit % 8) & 1))
+    })
+}
+
+/// Whether RunLength data reaches its end-of-data byte (128) with every
+/// run before it whole.
+fn run_length_ends(input: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(&length) = input.get(at) {
+        match length {
+            128 => return true,
+            0..=127 => at += usize::from(length) + 2,
+            _ => at += 2,
+        }
+    }
+    false
+}
+
+/// Whether ASCII hex data reaches its end marker `>` with nothing before it
+/// but hex digits and white space.
+fn hex_ends(input: &[u8]) -> bool {
+    input
+        .iter()
+        .position(|b| *b == b'>')
+        .is_some_and(|end| input[..end].iter().all(|b| b.is_ascii_hexdigit() || b.is_ascii_whitespace()))
+}
+
+/// Whether base-85 data reaches its end marker `~>` with nothing before it
+/// but base-85 digits, `z`, and the white space both lopdf and pdf.js pass
+/// over (space, tab, carriage return and line feed).
+fn base85_ends(input: &[u8]) -> bool {
+    let digit = |c: u8| matches!(c, b'!'..=b'u' | b'z' | b' ' | b'\t' | b'\r' | b'\n');
+    input.iter().position(|&c| !digit(c)).is_some_and(|end| input[end..].starts_with(b"~>"))
+}
+
+/// The decode parameters of each of `count` filters, resolved, as a reader
+/// pairs them: one dictionary for a single filter name, an array with an
+/// entry or null for each filter of an array. Any other form, which pdf.js
+/// and `lopdf` would pair differently, gives `None`.
+fn decode_params(doc: &Document, dict: &lopdf::Dictionary, count: usize, as_array: bool) -> Option<Vec<Object>> {
+    let mut params = match dict.get(b"DecodeParms") {
+        Err(_) => Vec::new(),
+        Ok(given) => match (doc.dereference(given).ok()?.1, as_array) {
+            (Object::Null, _) => Vec::new(),
+            (one @ Object::Dictionary(_), false) => vec![resolved_params(doc, one)?],
+            (Object::Array(items), true) => items.iter().take(count).map(|p| resolved_params(doc, p)).collect::<Option<_>>()?,
+            _ => return None,
+        },
+    };
+    params.resize(count, Object::Null);
+    Some(params)
+}
+
+/// One filter's parameters with every value resolved, or `None` when one
+/// does not resolve, a number `lopdf` reads is not an integer, the
+/// predictor is one it does not apply (it applies 2 and 10 to 15, and 1 or
+/// less is none, as in pdf.js), or /EarlyChange is not 0 or 1: pdf.js
+/// widens its codes at the table size plus the value as given, so any
+/// other value is read differently from here.
+fn resolved_params(doc: &Document, given: &Object) -> Option<Object> {
+    let dict = match doc.dereference(given).ok()?.1 {
+        Object::Null => return Some(Object::Null),
+        Object::Dictionary(d) => d,
+        _ => return None,
+    };
+    let mut clean = lopdf::Dictionary::new();
+    for (key, value) in dict.iter() {
+        clean.set(key.clone(), doc.dereference(value).ok()?.1.clone());
+    }
+    for key in [&b"Predictor"[..], b"Columns", b"Colors", b"BitsPerComponent", b"EarlyChange"] {
+        if clean.has(key) && clean.get(key).and_then(Object::as_i64).is_err() {
+            return None;
+        }
+    }
+    let predictor = clean.get(b"Predictor").and_then(Object::as_i64).unwrap_or(1);
+    let early_change = clean.get(b"EarlyChange").and_then(Object::as_i64).unwrap_or(1);
+    ((predictor <= 2 || (10..=15).contains(&predictor)) && (0..=1).contains(&early_change)).then_some(Object::Dictionary(clean))
 }
 
 /// Segment types a decoder draws a page from (T.88 7.3): symbol and pattern
@@ -2416,6 +3021,10 @@ mod tests {
         haystack.windows(needle.len()).any(|w| w == needle)
     }
 
+    fn has_at(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
     fn jp2_box_bytes(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
         b.extend_from_slice(kind);
@@ -2733,17 +3342,10 @@ mod tests {
         (b << 16) | a
     }
 
-    /// `content` under Flate, as lopdf compresses it.
-    fn deflated(content: &[u8]) -> Vec<u8> {
-        let mut stream = lopdf::Stream::new(dictionary! {}, content.to_vec());
-        stream.compress().unwrap();
-        assert!(stream.dict.has(b"Filter"), "lopdf did not compress the fixture");
-        stream.content
-    }
-
-    /// `data` as a zlib stream of one stored (uncompressed) deflate block.
+    /// `data` as a zlib stream of one stored (uncompressed) deflate block, so
+    /// a test can name /FlateDecode without a compressor.
     fn zlib_stored(data: &[u8]) -> Vec<u8> {
-        let len = u16::try_from(data.len()).unwrap();
+        let len = u16::try_from(data.len()).expect("one stored block holds at most 65535 bytes");
         [&[0x78, 0x01, 0x01][..], &len.to_le_bytes(), &(!len).to_le_bytes(), data, &adler(data).to_be_bytes()].concat()
     }
 
@@ -4115,8 +4717,10 @@ mod tests {
     /// A one-page PDF whose content stream `content` is placed where a reader
     /// draws it from: the page's /Contents, the second of two in a /Contents
     /// array, a form XObject the page paints, a Type 3 glyph the page shows,
-    /// a tiling pattern the page fills with, or an annotation's appearance,
-    /// given directly or under an appearance state.
+    /// a tiling pattern the page fills with, the group of a soft mask the
+    /// page's graphics state sets (with no /Subtype, which pdf.js does not
+    /// ask for), an annotation's appearance, given directly or under an
+    /// appearance state, or a page entry nothing here knows.
     fn drawn_in(place: &str, content: &[u8]) -> Vec<u8> {
         let mut doc = Document::with_version("1.5");
         let add = |doc: &mut Document, dict: lopdf::Dictionary, body: &[u8]| {
@@ -4163,6 +4767,22 @@ mod tests {
                     "Contents" => Object::Reference(add(&mut doc, dictionary! {}, b"/Pattern cs /P0 scn 0 0 10 10 re f")),
                 }
             }
+            "soft_mask_group" => {
+                let group = add(
+                    &mut doc,
+                    dictionary! { "BBox" => rect(10, 10),
+                        "Group" => dictionary! { "S" => name("Transparency"), "CS" => name("DeviceGray") } },
+                    content,
+                );
+                let state = doc.add_object(dictionary! {
+                    "Type" => name("ExtGState"),
+                    "SMask" => dictionary! { "S" => name("Luminosity"), "G" => Object::Reference(group) },
+                });
+                dictionary! {
+                    "Resources" => dictionary! { "ExtGState" => dictionary! { "GS0" => Object::Reference(state) } },
+                    "Contents" => Object::Reference(add(&mut doc, dictionary! {}, b"/GS0 gs 0 0 10 10 re f")),
+                }
+            }
             "annotation_appearance" | "annotation_appearance_state" => {
                 let ap = add(&mut doc, form(), content);
                 let normal = if place == "annotation_appearance" {
@@ -4176,6 +4796,10 @@ mod tests {
                 });
                 dictionary! { "Annots" => vec![Object::Reference(annot)] }
             }
+            "unknown_key" => dictionary! {
+                "Contents" => Object::Reference(add(&mut doc, dictionary! {}, PLAIN_CONTENT)),
+                "SQUINTPrivate" => Object::Reference(add(&mut doc, dictionary! {}, content)),
+            },
             other => panic!("no such place: {other}"),
         };
         one_page(&mut doc, page, dictionary! { "MediaBox" => rect(612, 792) });
@@ -4194,64 +4818,152 @@ mod tests {
         [bytes.iter().map(|b| format!("{b:02X}")).collect::<String>().as_bytes(), b">"].concat()
     }
 
-    /// Content streams, where they are drawn from, and whether Strip must
-    /// refuse the document that draws them.
-    fn inline_image_fixtures() -> Vec<(&'static str, &'static str, Vec<u8>, bool)> {
+    /// Every place `drawn_in` puts a content stream.
+    const PLACES: [&str; 9] = [
+        "page_contents", "page_contents_array", "form_xobject", "type3_glyph", "tiling_pattern", "soft_mask_group",
+        "annotation_appearance", "annotation_appearance_state", "unknown_key",
+    ];
+
+    /// Small 1-bit inline masks, unfiltered and under CCITT, the way
+    /// scanning and office software draw glyphs and rules: data a mask
+    /// cannot hide metadata in.
+    fn inline_masks() -> Vec<u8> {
+        let mut state = 0x2545_F491u32;
+        let mut noise = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        };
+        let mut out = Vec::new();
+        for n in 0..90 {
+            let (filter, data): (&str, Vec<u8>) = match n % 3 {
+                0 => ("", (0..12).map(|_| noise()).collect()),
+                1 => ("/F /CCF /DP << /K -1 /Columns 16 /BlackIs1 true >> ", vec![0x26, 0xA0, 0x01, 0x00, 0x10, 0x01]),
+                _ => ("/D [1 0] ", (0..12).map(|_| noise()).collect()),
+            };
+            out.extend(format!("q 16 0 0 6 {} {} cm\nBI /IM true /W 16 /H 6 /BPC 1 {filter}ID ", n * 3, n * 7).as_bytes());
+            out.extend(data);
+            out.extend(b"\nEI Q\n");
+        }
+        out
+    }
+
+    /// Content streams, and whether Strip must refuse the document that
+    /// draws them.
+    fn inline_image_fixtures() -> Vec<(&'static str, Vec<u8>, bool)> {
         let dct = inline_image("/F /DCT", &jpeg_with_exif());
+        let flate = [0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
         // Image data holding the bytes "EI" between white space, followed by
         // bytes that are not content, then the image's real end.
         let tricky_raw = b"BI /W 8 /H 1 /BPC 8 /CS /G\nID \nEI\n)Z(Z\nEI\n".to_vec();
-        let mut fixtures = vec![
-            ("dct_abbreviated", "page_contents", dct.clone(), true),
-            ("dct_full_name", "page_contents", inline_image("/Filter /DCTDecode", &jpeg_with_exif()), true),
-            ("dct_under_ascii_hex", "page_contents", inline_image("/F [/AHx /DCT]", &hex_data(&jpeg_with_exif())), true),
-            ("dct_under_ascii_hex_full_names", "page_contents",
-                inline_image("/Filter [/ASCIIHexDecode /DCTDecode]", &hex_data(&jpeg_with_exif())), true),
-            ("jpx", "page_contents", inline_image("/F /JPXDecode", b"\x00\x00\x00\x0cjP  \r\n\x87\nGPS"), true),
-            ("jbig2", "page_contents", inline_image("/F /JBIG2Decode", b"SQUINT-CANARY-GPS"), true),
-            ("unknown_filter", "page_contents", inline_image("/F /NoSuchDecode", b"SQUINT-CANARY-GPS"), true),
-            // No EI after the data: the stream cannot be read to its end.
-            ("no_end_of_image", "page_contents", b"q BI /W 1 /H 1 /BPC 8 /CS /G ID x Q".to_vec(), true),
-            // A sample-coded picture whose data holds "EI", then a JPEG one.
-            ("dct_after_data_holding_ei", "page_contents", [&tricky_raw[..], &dct].concat(), true),
-            ("flate", "page_contents", inline_image("/F /Fl", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), false),
-            ("flate_full_name", "page_contents",
-                inline_image("/Filter /FlateDecode", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), false),
-            ("ascii_hex", "page_contents", inline_image("/F /AHx", b"FF00FF>"), false),
-            ("ascii85_then_flate", "page_contents", inline_image("/F [/A85 /Fl] /DP [null null]", b"GapM<~>"), false),
-            ("run_length", "page_contents", inline_image("/F /RL", b"\x02abc\x80"), false),
-            ("lzw", "page_contents", inline_image("/F /LZW /DP << /EarlyChange 1 >>", b"\x80\x0b\x60\x50\x22\x0c\x0c\x85\x01"), false),
-            ("ccitt", "page_contents", inline_image("/F /CCF /DP << /K -1 /Columns 1 >>", b"\x00\x10\x20"), false),
-            ("unfiltered", "page_contents", inline_image("", b"\x01\x02\x03"), false),
-            ("data_holding_ei", "page_contents", tricky_raw, false),
-            ("data_holding_bi", "page_contents", b"BI /W 12 /H 1 /BPC 8 /CS /G ID BI /F/DCT ID\nEI\n".to_vec(), false),
-            ("bi_and_ei_in_strings", "page_contents",
-                b"BT /F1 12 Tf (BI /F /DCT ID x EI) Tj [(BI) 10 (EI)] TJ ET % BI /F /DCT ID\n".to_vec(), false),
-            ("no_inline_image", "page_contents", b"q 1 0 0 1 0 0 cm 0 0 10 10 re f Q".to_vec(), false),
-        ];
-        for place in ["page_contents_array", "form_xobject", "type3_glyph", "tiling_pattern", "annotation_appearance",
-            "annotation_appearance_state"]
-        {
-            fixtures.push(("dct_abbreviated", place, dct.clone(), true));
-            fixtures.push(("flate", place, inline_image("/F /Fl", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), false));
-        }
-        fixtures
+        // pdf.js splits a run of letters where a known operator ends, so
+        // `cmBI` is `cm` and then `BI`, and reads `1BI` as `1` and `BI`.
+        let glued_to = |before: &str| {
+            let at = has_at(&dct, b"\nBI ").expect("the inline image starts with BI");
+            [&dct[..at], before.as_bytes(), &dct[at + 1..]].concat()
+        };
+        vec![
+            ("dct_abbreviated", dct.clone(), true),
+            ("dct_full_name", inline_image("/Filter /DCTDecode", &jpeg_with_exif()), true),
+            ("dct_under_ascii_hex", inline_image("/F [/AHx /DCT]", &hex_data(&jpeg_with_exif())), true),
+            ("dct_under_ascii_hex_full_names", inline_image("/Filter [/ASCIIHexDecode /DCTDecode]", &hex_data(&jpeg_with_exif())), true),
+            ("jpx", inline_image("/F /JPXDecode", b"\x00\x00\x00\x0cjP  \r\n\x87\nGPS"), true),
+            ("jpx_abbreviated_which_is_no_abbreviation", inline_image("/F /JPX", b"\x00\x00\x00\x0cjP  \r\n\x87\nGPS"), true),
+            ("jbig2", inline_image("/F /JBIG2Decode", b"SQUINT-CANARY-GPS"), true),
+            ("unknown_filter", inline_image("/F /NoSuchDecode", b"SQUINT-CANARY-GPS"), true),
+            ("unknown_short_filter", inline_image("/F /Foo", b"SQUINT-CANARY-GPS"), true),
+            ("filter_by_reference", inline_image("/Filter 5 0 R", &jpeg_with_exif()), true),
+            ("filter_array_holding_a_reference", inline_image("/F [/AHx 5 0 R]", &hex_data(&jpeg_with_exif())), true),
+            ("filter_a_number", inline_image("/F 5", &jpeg_with_exif()), true),
+            ("filter_key_escaped", inline_image("/#46 /DCT", &jpeg_with_exif()), true),
+            ("filter_name_escaped", inline_image("/F /DC#54", &jpeg_with_exif()), true),
+            ("dct_named_twice", inline_image("/F /Fl /Filter /DCT", &jpeg_with_exif()), true),
+            ("dct_after_decode_parameters", inline_image("/DP << /K -1 /Columns 1 /X [1 (a\\)b) <41>] >> /F /DCT", &jpeg_with_exif()), true),
+            ("dct_after_an_indexed_colour_space", inline_image("/CS [/I /RGB 1 (ab)] /D [0 1] /F /DCT", &jpeg_with_exif()), true),
+            ("dct_with_a_slash_right_after_bi", [b"q BI/W 1/H 1/F/DCT ID ".as_slice(), &jpeg_with_exif(), b"\nEI Q"].concat(), true),
+            ("dct_after_a_comment_after_bi", [b"q BI %c\n/W 1 /H 1 /F /DCT ID ".as_slice(), &jpeg_with_exif(), b"\nEI Q"].concat(), true),
+            ("dct_inside_the_data_of_an_unfiltered_picture",
+                inline_image("", &[b"BI /W 8 /H 8 /F /DCT ID ".as_slice(), &jpeg_with_exif(), b"\nEI "].concat()), true),
+            ("dct_after_data_holding_ei", [&tricky_raw[..], &dct].concat(), true),
+            ("data_holding_bi", b"BI /W 12 /H 1 /BPC 8 /CS /G ID BI /F/DCT ID\nEI\n".to_vec(), true),
+            ("operator_glued_to_bi", glued_to(""), true),
+            ("operator_glued_to_bi_with_dct", [b"q 8 0 0 8 0 0 cmBI /W 8 /H 8 /F /DCT ID ".as_slice(), &jpeg_with_exif(), b"\nEI Q\n"].concat(), true),
+            ("number_glued_to_bi", glued_to(" 1"), true),
+            ("dct_after_a_stray_brace", dct_after(b"} "), true),
+            ("dct_after_a_bad_hex_string", dct_after(b"<zz> Tj "), true),
+            ("dct_after_an_array_holding_a_command", dct_after(b"[x] TJ "), true),
+            ("bi_and_ei_in_strings", b"BT /F1 12 Tf (BI /F /DCT ID x EI) Tj [(BI) 10 (EI)] TJ <4249> Tj ET % BI /F /DCT ID\n".to_vec(), true),
+            ("dct_after_a_comment_longer_than_any_inline_dictionary",
+                inline_image(&format!("%{}\n/F /DCT", "x".repeat(INLINE_DICTIONARY_LIMIT)), &jpeg_with_exif()), true),
+            ("dct_after_an_array_longer_than_any_inline_dictionary",
+                inline_image(&format!("/D [{}] /F /DCT", "0 1 ".repeat(INLINE_DICTIONARY_LIMIT / 4)), &jpeg_with_exif()), true),
+            ("dct_after_a_hex_string_holding_other_bytes", inline_image("/X <zz> /F /DCT", &jpeg_with_exif()), true),
+            ("flate", inline_image("/F /Fl", &flate), false),
+            ("flate_full_name", inline_image("/Filter /FlateDecode", &flate), false),
+            ("flate_name_escaped", inline_image("/Filter /Fl#61teDecode", &flate), false),
+            ("ascii_hex", inline_image("/F /AHx", b"FF00FF>"), false),
+            ("ascii_hex_then_flate", inline_image("/F [/AHx /Fl]", &hex_data(&flate)), false),
+            ("ascii85_then_flate", inline_image("/F [/A85 /Fl] /DP [null null]", b"GapM<~>"), false),
+            ("run_length", inline_image("/F /RL", b"\x02abc\x80"), false),
+            ("lzw", inline_image("/F /LZW /DP << /EarlyChange 1 >>", b"\x80\x0b\x60\x50\x22\x0c\x0c\x85\x01"), false),
+            ("ccitt", inline_image("/F /CCF /DP << /K -1 /Columns 1 >>", b"\x00\x10\x20"), false),
+            ("empty_filter_array", inline_image("/F []", b"\x01\x02\x03"), false),
+            ("flate_after_an_indexed_cmyk_palette_in_hex",
+                [format!("q BI /W 1 /H 1 /BPC 8 /CS [/I /CMYK 255 <{}>] /F /Fl ID ", "C0".repeat(1024)).as_bytes(), &flate, b"\nEI Q"].concat(), false),
+            ("flate_after_a_hex_string_holding_other_bytes", inline_image("/X <zz> /F /Fl", &flate), false),
+            ("unfiltered", inline_image("", b"\x01\x02\x03"), false),
+            ("true_mask", b"q 8 0 0 2 0 0 cm BI /IM true /W 8 /H 2 /D [1 0] ID \xff\x00\nEI Q".to_vec(), false),
+            ("many_small_inline_masks", inline_masks(), false),
+            ("unfiltered_data_holding_an_inline_header", inline_image("", b"BI /W 8 /H 8 ID "), false),
+            ("unfiltered_data_holding_a_dct_header_that_does_not_read_to_id", inline_image("", b"BI /F /DCT 7 ID "), false),
+            ("unfiltered_data_holding_a_dct_header_without_id", inline_image("", b"BI /F /DCT /W 8"), false),
+            ("no_end_of_image", b"q BI /W 1 /H 1 /BPC 8 /CS /G ID x Q".to_vec(), false),
+            ("data_holding_ei", tricky_raw, false),
+            ("inline_header_naming_no_filter_in_a_string", b"BT (BI /W 8 /H 8 ID x EI) Tj ET".to_vec(), false),
+            ("bi_and_a_slash_in_running_text", b"BI /W and BI ID".to_vec(), false),
+            ("bi_as_a_name", b"/BI BMC EMC q Q".to_vec(), false),
+            ("no_inline_image", PLAIN_CONTENT.to_vec(), false),
+        ]
     }
 
-    /// An inline image stored as a JPEG, JPEG 2000 or JBIG2 carries what
-    /// those formats carry, EXIF and GPS included, inside its data, and
-    /// Strip did not look at inline images at all.
+    /// Strip refuses a picture drawn inline under a filter that can carry
+    /// metadata inside its data (JPEG, JPEG 2000, JBIG2, or one not known),
+    /// in every place a stream is drawn from, wherever its `BI` stands: in
+    /// another inline picture's data, glued to an operator, after syntax a
+    /// reader passes over, or in a string. A picture of bare samples, under
+    /// no filter or only filters that pack samples, holds nothing else, and
+    /// does not refuse the document.
     #[test]
     fn strip_refuses_inline_pictures_it_cannot_look_inside() {
-        for (name, place, content, refused) in inline_image_fixtures() {
-            let bytes = drawn_in(place, &content);
-            match (rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None), refused) {
-                (Ok(_), true) => panic!("{name} in {place}: Strip reported success"),
-                (Err(e), false) => panic!("{name} in {place}: refused: {e}"),
-                (Err(e), true) => assert!(e.to_string().contains("inline"), "{name} in {place}: refused for another reason: {e}"),
-                (Ok(_), false) => {}
+        let mut wrong = Vec::new();
+        for (name, content, refused) in inline_image_fixtures() {
+            for place in PLACES {
+                let bytes = drawn_in(place, &content);
+                match (rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None), refused) {
+                    (Ok(_), true) => wrong.push(format!("{name} in {place}: Strip reported success")),
+                    (Err(e), false) => wrong.push(format!("{name} in {place}: refused: {e}")),
+                    (Err(e), true) if !e.to_string().contains("inline") => {
+                        wrong.push(format!("{name} in {place}: refused for another reason: {e}"))
+                    }
+                    _ => {}
+                }
             }
         }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// The refusal says what was found, in the words the other refusals use.
+    #[test]
+    fn an_inline_picture_is_named_in_the_refusal() {
+        let bytes = drawn_in("page_contents", &inline_image("/F /DCT", &jpeg_with_exif()));
+        let refusal = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).err().expect("Strip reported success").to_string();
+        assert!(
+            refusal.contains(
+                "a page of this PDF draws a picture inline stored as JPEG, JPEG 2000, JBIG2 or a format squint does not know, which squint cannot look inside, so its metadata cannot be shown to be removed"
+            ),
+            "{refusal}"
+        );
     }
 
     /// An appearance stream is a form XObject, but readers draw one whose
@@ -4277,15 +4989,1626 @@ mod tests {
         }
     }
 
+    /// A page whose /Contents is an array is drawn as its streams joined by
+    /// a newline (ISO 32000-1 7.8.2), so a `BI` that ends one stream and the
+    /// dictionary that starts the next are one inline picture.
+    #[test]
+    fn strip_reads_an_inline_picture_split_across_a_pages_content_streams() {
+        let flate = vec![0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+        for (filter, data, refused) in [("/F /DCT", jpeg_with_exif(), true), ("/F /Fl", flate, false)] {
+            let mut doc = Document::with_version("1.5");
+            let first = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, b"q 8 0 0 8 0 0 cm BI".to_vec())));
+            let rest = [format!("/W 8 /H 8 /BPC 8 /CS /G {filter} ID ").as_bytes(), &data, b"\nEI Q"].concat();
+            let second = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, rest)));
+            let page = dictionary! { "Contents" => vec![Object::Reference(first), Object::Reference(second)] };
+            one_page(&mut doc, page, dictionary! { "MediaBox" => rect(612, 792) });
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            match (rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None), refused) {
+                (Ok(_), true) => panic!("{filter}: Strip reported success"),
+                (Err(e), false) => panic!("{filter}: refused: {e}"),
+                (Err(e), true) => assert!(e.to_string().contains("a page of this PDF draws a picture inline"), "{filter}: {e}"),
+                (Ok(_), false) => {}
+            }
+        }
+    }
+
+    /// A stream where every `BI` starts a dictionary that is read far, here
+    /// a string holding the strings of the `BI`s after it, before it fails
+    /// short of the window would cost the window's length for each `BI`, and
+    /// such a stream compresses to almost nothing. Reading stops once the
+    /// bytes read for all its dictionaries pass a budget, and Strip refuses
+    /// the stream as unreadable.
+    #[test]
+    fn reading_a_streams_inline_dictionaries_stops_at_a_budget() {
+        let data = ["BI/a(".repeat(2000), ")".repeat(2000)].concat().repeat(16).into_bytes();
+        let budget = 4 * data.len();
+        let (found, examined) = inline_search(&data, budget);
+        assert_eq!(found, None, "{examined} bytes read for a budget of {budget}");
+        assert!(examined <= budget, "{examined} bytes read for a budget of {budget}");
+        let refusal = rewrite(&drawn_in("page_contents", &data), Mode::Strip, 0.0, 0.0, 0, None).err().expect("Strip reported success");
+        assert!(refusal.to_string().contains("could not be read to its end"), "{refusal}");
+    }
+
     /// Only Strip claims the metadata is gone; the other modes leave inline
     /// images as they found them, as before.
     #[test]
     fn inline_pictures_do_not_refuse_the_other_modes() {
-        for (name, place, content, _) in inline_image_fixtures() {
-            let bytes = drawn_in(place, &content);
-            for mode in [Mode::Fast, Mode::Quality] {
-                rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{name} in {place}: {mode:?}: {e}"));
+        for (name, content, _) in inline_image_fixtures() {
+            for place in PLACES {
+                let bytes = drawn_in(place, &content);
+                for mode in [Mode::Fast, Mode::Quality] {
+                    rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{name} in {place}: {mode:?}: {e}"));
+                }
             }
         }
+    }
+
+
+    /// `data` under the PNG Up predictor in rows of `columns` bytes, the last
+    /// row padded with spaces.
+    fn png_up(data: &[u8], columns: usize) -> Vec<u8> {
+        let mut padded = data.to_vec();
+        padded.resize(data.len().div_ceil(columns) * columns, b' ');
+        let mut out = Vec::new();
+        let mut previous = vec![0u8; columns];
+        for row in padded.chunks(columns) {
+            out.push(2);
+            out.extend(row.iter().zip(&previous).map(|(c, p)| c.wrapping_sub(*p)));
+            previous = row.to_vec();
+        }
+        out
+    }
+
+    /// A one-page PDF whose page content is one stream: the entries `entries`
+    /// returns, given the document to add objects to, over the bytes `stored`.
+    fn page_content_pdf(entries: impl FnOnce(&mut Document) -> lopdf::Dictionary, stored: &[u8]) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let dict = entries(&mut doc);
+        let contents = doc.add_object(Object::Stream(lopdf::Stream::new(dict, stored.to_vec())));
+        one_page(&mut doc, dictionary! { "Contents" => Object::Reference(contents) }, dictionary! { "MediaBox" => rect(612, 792) });
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// A one-page PDF that draws `content` through a form XObject whose
+    /// /Subtype, or a tiling pattern whose /PatternType, is given by
+    /// reference.
+    fn drawn_through_reference(kind: &str, content: &[u8]) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let page_content = |doc: &mut Document, body: &[u8]| {
+            Object::Reference(doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, body.to_vec()))))
+        };
+        let page = if kind == "form" {
+            let subtype = doc.add_object(name("Form"));
+            let form = doc.add_object(Object::Stream(lopdf::Stream::new(
+                dictionary! { "Type" => name("XObject"), "Subtype" => Object::Reference(subtype), "BBox" => rect(10, 10) },
+                content.to_vec(),
+            )));
+            dictionary! {
+                "Resources" => dictionary! { "XObject" => dictionary! { "Fm0" => Object::Reference(form) } },
+                "Contents" => page_content(&mut doc, b"/Fm0 Do"),
+            }
+        } else {
+            let tiling = doc.add_object(Object::Integer(1));
+            let pattern = doc.add_object(Object::Stream(lopdf::Stream::new(
+                dictionary! { "PatternType" => Object::Reference(tiling), "PaintType" => 1, "TilingType" => 1,
+                    "BBox" => rect(10, 10), "XStep" => 10, "YStep" => 10, "Resources" => dictionary! {} },
+                content.to_vec(),
+            )));
+            dictionary! {
+                "Resources" => dictionary! { "Pattern" => dictionary! { "P0" => Object::Reference(pattern) } },
+                "Contents" => page_content(&mut doc, b"/Pattern cs /P0 scn 0 0 10 10 re f"),
+            }
+        };
+        one_page(&mut doc, page, dictionary! { "MediaBox" => rect(612, 792) });
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// Content streams that draw an inline picture only when their filters
+    /// and parameters are read the way pdf.js and MuPDF read them (references
+    /// followed, /DP and /F honoured), with the bytes stored for the stream
+    /// that holds the picture, and whether Strip must refuse the document.
+    fn content_stream_fixtures() -> Vec<(&'static str, Vec<u8>, Vec<u8>, bool)> {
+        let dct = inline_image("/F /DCT", &jpeg_with_exif());
+        let plain = PLAIN_CONTENT.to_vec();
+        let hex = |data: &[u8]| hex_data(data);
+        let predicted = |data: &[u8]| zlib_stored(&png_up(&[&[b' '; 16][..], data].concat(), 16));
+        let mut fixtures = Vec::new();
+        let mut content = |name: &'static str, entries: fn(&mut Document) -> lopdf::Dictionary, stored: Vec<u8>, refused: bool| {
+            fixtures.push((name, page_content_pdf(entries, &stored), stored, refused));
+        };
+        content("filter_name_by_reference", |d| dictionary! { "Filter" => Object::Reference(d.add_object(name("ASCIIHexDecode"))) }, hex(&dct), true);
+        content("filter_array_holding_a_reference",
+            |d| dictionary! { "Filter" => vec![Object::Reference(d.add_object(name("ASCIIHexDecode")))] }, hex(&dct), true);
+        content("filter_array_by_reference",
+            |d| dictionary! { "Filter" => Object::Reference(d.add_object(Object::Array(vec![name("ASCIIHexDecode")]))) }, hex(&dct), true);
+        content("abbreviated_decode_parameters", |_| dictionary! { "Filter" => name("FlateDecode"), "DP" => dictionary! { "Predictor" => 12, "Columns" => 16 } },
+            predicted(&dct), true);
+        content("decode_parameters_by_reference",
+            |d| dictionary! { "Filter" => name("FlateDecode"), "DecodeParms" => Object::Reference(d.add_object(dictionary! { "Predictor" => 12, "Columns" => 16 })) },
+            predicted(&dct), true);
+        content("abbreviated_filter", |_| dictionary! { "F" => name("ASCIIHexDecode") }, hex(&dct), true);
+        content("empty_filter_array", |_| dictionary! { "Filter" => Object::Array(vec![]) }, dct.clone(), true);
+        content("unsupported_predictor", |_| dictionary! { "Filter" => name("FlateDecode"), "DecodeParms" => dictionary! { "Predictor" => 5 } },
+            zlib_stored(&plain), true);
+        content("unknown_filter", |_| dictionary! { "Filter" => name("NoSuchDecode") }, plain.clone(), true);
+        // pdf.js ignores parameters whose shape does not match the filters,
+        // lopdf applies them, and a real predictor is read differently again.
+        content("parameter_array_for_one_filter", |_| dictionary! { "Filter" => name("FlateDecode"), "DecodeParms" => vec![dictionary! {}.into()] },
+            zlib_stored(&plain), true);
+        content("one_parameter_dictionary_for_a_filter_array",
+            |_| dictionary! { "Filter" => vec![name("FlateDecode")], "DecodeParms" => dictionary! {} }, zlib_stored(&plain), true);
+        content("real_predictor", |_| dictionary! { "Filter" => name("FlateDecode"), "DecodeParms" => dictionary! { "Predictor" => Object::Real(12.0), "Columns" => 16 } },
+            predicted(&plain), true);
+        content("flate_named_by_reference", |d| dictionary! { "Filter" => Object::Reference(d.add_object(name("FlateDecode"))) },
+            zlib_stored(&plain), false);
+        content("filter_null", |_| dictionary! { "Filter" => Object::Null }, plain.clone(), false);
+        content("decode_parameters_by_reference_over_plain_content",
+            |d| dictionary! { "Filter" => name("FlateDecode"), "DecodeParms" => Object::Reference(d.add_object(dictionary! { "Predictor" => 12, "Columns" => 16 })) },
+            predicted(&plain), false);
+        content("decode_parameters_with_values_by_reference",
+            |d| dictionary! { "Filter" => name("FlateDecode"), "DecodeParms" => dictionary! { "Predictor" => Object::Reference(d.add_object(12)), "Columns" => 16 } },
+            predicted(&plain), false);
+        // Each filter's data must run to the end its filter marks, every
+        // byte before it one the filter reads. lopdf hands back what came
+        // before a bad byte or code as if it were all, where pdf.js reads on.
+        content("ascii85_with_a_byte_outside_its_alphabet", |_| dictionary! { "Filter" => name("ASCII85Decode") },
+            [ascii85(b"q Q "), b"v".to_vec(), ascii85(&dct), b"~>".to_vec()].concat(), true);
+        content("ascii85_without_its_end", |_| dictionary! { "Filter" => name("ASCII85Decode") }, ascii85(&plain), true);
+        content("ascii85_whole", |_| dictionary! { "Filter" => name("ASCII85Decode") },
+            [ascii85(&plain[..8]), b" \r\n".to_vec(), ascii85(&plain[8..]), b"~>".to_vec()].concat(), false);
+        content("lzw_with_an_invalid_code", |_| dictionary! { "Filter" => name("LZWDecode") },
+            lzw_codes(&[&[256][..], &literal_codes(b"q Q\n"), &[400], &literal_codes(&dct), &[257]].concat()), true);
+        // pdf.js and MuPDF stop at the end of the data where a code would
+        // start, so that ends it when the bits left are padding.
+        content("lzw_cut_after_its_last_code", |_| dictionary! { "Filter" => name("LZWDecode") },
+            lzw_codes(&[&[256][..], &literal_codes(&plain)].concat()), false);
+        content("lzw_cut_in_bits_that_are_not_padding", |_| dictionary! { "Filter" => name("LZWDecode") }, {
+            let mut stored = lzw_codes(&[&[256][..], &literal_codes(&plain)].concat());
+            *stored.last_mut().unwrap() |= 1;
+            stored
+        }, true);
+        content("lzw_whole", |_| dictionary! { "Filter" => name("LZWDecode") },
+            lzw_codes(&[&[256][..], &literal_codes(&plain), &[257]].concat()), false);
+        content("flate_with_a_wrong_checksum", |_| dictionary! { "Filter" => name("FlateDecode") }, {
+            let mut stored = zlib_stored(&plain);
+            *stored.last_mut().unwrap() ^= 1;
+            stored
+        }, true);
+        content("flate_cut_after_a_block_that_is_not_the_last", |_| dictionary! { "Filter" => name("FlateDecode") }, {
+            let mut stored = zlib_stored(&plain);
+            stored[2] = 0;
+            stored.truncate(stored.len() - 4);
+            stored
+        }, true);
+        content("flate_with_data_after_it", |_| dictionary! { "Filter" => name("FlateDecode") },
+            [zlib_stored(&plain), b"x".to_vec()].concat(), true);
+        content("flate_with_white_space_after_it", |_| dictionary! { "Filter" => name("FlateDecode") },
+            [zlib_stored(&plain), b"\r\n".to_vec()].concat(), false);
+        content("flate_whose_checksum_ends_in_white_space", |_| dictionary! { "Filter" => name("FlateDecode") },
+            [zlib_stored(&checksum_ending_in_white_space()), b"\n".to_vec()].concat(), false);
+        // pdf.js switches code width at the table size plus /EarlyChange as
+        // given, so any value but 0 or 1 is read differently from here.
+        content("lzw_early_change_2", |_| dictionary! { "Filter" => name("LZWDecode"), "DecodeParms" => dictionary! { "EarlyChange" => 2 } },
+            lzw_codes(&[&[256][..], &literal_codes(&plain), &[257]].concat()), true);
+        content("lzw_early_change_minus_1", |_| dictionary! { "Filter" => name("LZWDecode"), "DecodeParms" => dictionary! { "EarlyChange" => -1 } },
+            lzw_codes(&[&[256][..], &literal_codes(&plain), &[257]].concat()), true);
+        content("lzw_early_change_0", |_| dictionary! { "Filter" => name("LZWDecode"), "DecodeParms" => dictionary! { "EarlyChange" => 0 } },
+            lzw_codes(&[&[256][..], &literal_codes(&plain), &[257]].concat()), false);
+        content("lzw_with_data_after_its_end", |_| dictionary! { "Filter" => name("LZWDecode") },
+            [lzw_codes(&[&[256][..], &literal_codes(&plain), &[257]].concat()), b"x".to_vec()].concat(), true);
+        content("lzw_with_white_space_after_its_end", |_| dictionary! { "Filter" => name("LZWDecode") },
+            [lzw_codes(&[&[256][..], &literal_codes(&plain), &[257]].concat()), b"\0\r\n".to_vec()].concat(), false);
+        // NUL is white space in PDF (ISO 32000-1 Table 1); a second zlib
+        // member is not.
+        content("flate_with_nul_after_it", |_| dictionary! { "Filter" => name("FlateDecode") },
+            [zlib_stored(&plain), b"\0\0".to_vec()].concat(), false);
+        content("flate_with_a_second_member_after_it", |_| dictionary! { "Filter" => name("FlateDecode") },
+            [zlib_stored(&plain), zlib_stored(b" ")].concat(), true);
+        content("run_length_without_its_end", |_| dictionary! { "Filter" => name("RunLengthDecode") },
+            run_length(&plain)[..plain.len() + 1].to_vec(), true);
+        content("run_length_with_a_run_cut_short", |_| dictionary! { "Filter" => name("RunLengthDecode") },
+            [&[40u8][..], &plain[..8], &[128]].concat(), true);
+        content("run_length_whole", |_| dictionary! { "Filter" => name("RunLengthDecode") }, run_length(&plain), false);
+        content("ascii_hex_without_its_end", |_| dictionary! { "Filter" => name("ASCIIHexDecode") },
+            hex(&plain)[..plain.len() * 2].to_vec(), true);
+        content("ascii_hex_holding_a_byte_that_is_not_a_digit", |_| dictionary! { "Filter" => name("ASCIIHexDecode") },
+            [&hex(&plain)[..8], b"\x00", &hex(&plain)[8..]].concat(), true);
+        content("sixteen_filters", |_| dictionary! { "Filter" => vec![name("ASCIIHexDecode"); 16] },
+            (0..16).fold(plain.clone(), |inner, _| hex(&inner)), false);
+        content("seventeen_filters", |_| dictionary! { "Filter" => vec![name("ASCIIHexDecode"); 17] },
+            (0..17).fold(plain.clone(), |inner, _| hex(&inner)), true);
+        fixtures.push(("form_subtype_by_reference", drawn_through_reference("form", &dct), dct.clone(), true));
+        fixtures.push(("pattern_type_by_reference", drawn_through_reference("pattern", &dct), dct.clone(), true));
+        fixtures.push(("form_subtype_by_reference_over_plain_content", drawn_through_reference("form", &plain), plain.clone(), false));
+        fixtures
+    }
+
+    /// Content that draws a rectangle and nothing inline.
+    const PLAIN_CONTENT: &[u8] = b"q 1 0 0 1 0 0 cm 0 0 10 10 re f Q";
+
+    /// `data` in base-85 (ISO 32000-1 7.4.3), a final partial group written
+    /// short, with no end marker.
+    fn ascii85(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for group in data.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..group.len()].copy_from_slice(group);
+            let mut value = u32::from_be_bytes(word);
+            let mut digits = [0u8; 5];
+            for digit in digits.iter_mut().rev() {
+                *digit = (value % 85) as u8 + b'!';
+                value /= 85;
+            }
+            out.extend_from_slice(&digits[..group.len() + 1]);
+        }
+        out
+    }
+
+    /// Each byte as the LZW code that stands for it.
+    fn literal_codes(data: &[u8]) -> Vec<u16> {
+        data.iter().map(|b| u16::from(*b)).collect()
+    }
+
+    /// LZW codes packed nine bits each, most significant first, which holds
+    /// while the table stays under 511 entries.
+    fn lzw_codes(codes: &[u16]) -> Vec<u8> {
+        let (mut acc, mut bits, mut out) = (0u32, 0, Vec::new());
+        for code in codes {
+            acc = (acc << 9) | u32::from(*code);
+            bits += 9;
+            while bits >= 8 {
+                out.push((acc >> (bits - 8)) as u8);
+                bits -= 8;
+            }
+            acc &= (1 << bits) - 1;
+        }
+        if bits > 0 {
+            out.push((acc << (8 - bits)) as u8);
+        }
+        out
+    }
+
+    /// `data` as RunLength literal runs, then the end-of-data byte.
+    fn run_length(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for run in data.chunks(128) {
+            out.push((run.len() - 1) as u8);
+            out.extend_from_slice(run);
+        }
+        out.push(128);
+        out
+    }
+
+    /// Plain content, padded with spaces and a one-letter comment until the
+    /// last byte of its Adler-32 checksum is itself white space.
+    fn checksum_ending_in_white_space() -> Vec<u8> {
+        (0..64)
+            .flat_map(|n| (b'a'..=b'z').map(move |letter| [PLAIN_CONTENT, &vec![b' '; n], &[b'%', letter]].concat()))
+            .find(|content| zlib_stored(content).last().is_some_and(u8::is_ascii_whitespace))
+            .expect("a padding ends the checksum in white space")
+    }
+
+    /// What an LZW encoder writes decodes to what it was given, through
+    /// table references, every code width and the clear codes a full table
+    /// brings, with /EarlyChange 1 and 0.
+    #[test]
+    fn lzw_reads_what_an_encoder_writes() {
+        let mut state = 0x2545_F491u32;
+        let data: Vec<u8> = (0..200_000).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            b"q Q cm re f BT ET Tj "[(state >> 24) as usize % 21]
+        }).collect();
+        for (early, mut encoder) in [
+            (1, weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)),
+            (0, weezl::encode::Encoder::new(weezl::BitOrder::Msb, 8)),
+        ] {
+            let stored = encoder.encode(&data).unwrap();
+            assert_eq!(lzw_whole(&stored, early, MAX_DECODED).as_deref(), Some(&data[..]), "EarlyChange {early}");
+            assert!(lzw_whole(&stored, 1 - early, MAX_DECODED).as_deref() != Some(&data[..]), "read with the other EarlyChange");
+        }
+    }
+
+    /// Decoding a stream through several filters is held to one size limit
+    /// for all of them together, not one for each.
+    #[test]
+    fn one_size_limit_covers_every_filter_of_a_stream() {
+        let data = vec![b'q'; 100];
+        let stream = lopdf::Stream::new(
+            dictionary! { "Filter" => vec![name("ASCIIHexDecode"), name("ASCIIHexDecode")] },
+            hex_data(&hex_data(&data)),
+        );
+        let doc = Document::with_version("1.5");
+        // 201 bytes from the first filter, then 100 from the second.
+        assert_eq!(decoded_within(&doc, &stream, 301).as_deref(), Some(&data[..]));
+        assert_eq!(decoded_within(&doc, &stream, 300), None, "301 bytes decoded within a limit of 300");
+    }
+
+    /// A content stream's filters and their parameters were read with lopdf's
+    /// own decoder, which takes /Filter only as a name or an array of names
+    /// and reads /DecodeParms alone, and forms and patterns were found by a
+    /// /Subtype or /PatternType written directly. A referenced filter, the
+    /// /DP and /F that pdf.js and MuPDF read, a referenced /DecodeParms, or a
+    /// form typed by reference left an inline JPEG unseen, and Strip reported
+    /// success with its EXIF in the file.
+    #[test]
+    fn strip_reads_content_streams_the_way_viewers_do() {
+        let mut wrong = Vec::new();
+        for (name, bytes, stored, refused) in content_stream_fixtures() {
+            // A filter named under /F or /DP refuses the document before any
+            // stream is read (`refuse_abbreviated_filters`).
+            let reason = if name.starts_with("abbreviated_") { "names its filter with an abbreviated key" } else { "inline" };
+            match (rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None), refused) {
+                (Ok(out), true) => wrong.push(format!(
+                    "{name}: Strip reported success; the stream drawing the JPEG came out unchanged: {}",
+                    has(&out.data, &stored)
+                )),
+                (Err(e), false) => wrong.push(format!("{name}: refused: {e}")),
+                (Err(e), true) if !e.to_string().contains(reason) => wrong.push(format!("{name}: refused for another reason: {e}")),
+                _ => {}
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// A square JPEG of noise with `components` channels (1, 3 or 4) at
+    /// quality 100, far larger than what Fast writes for the same pixels.
+    /// It carries no JFIF segment, which every mode removes as metadata, so
+    /// a picture no mode re-encodes comes out byte for byte.
+    fn noise_jpeg(components: usize, side: usize) -> Vec<u8> {
+        let jpeg = noise_jpeg_as_written(components, side);
+        if jpeg[2..4] != [0xFF, 0xE0] {
+            return jpeg;
+        }
+        let end = 4 + usize::from(u16::from_be_bytes([jpeg[4], jpeg[5]]));
+        [&jpeg[..2], &jpeg[end..]].concat()
+    }
+
+    fn noise_jpeg_as_written(components: usize, side: usize) -> Vec<u8> {
+        let space = match components {
+            1 => mozjpeg::ColorSpace::JCS_GRAYSCALE,
+            3 => mozjpeg::ColorSpace::JCS_RGB,
+            _ => mozjpeg::ColorSpace::JCS_CMYK,
+        };
+        let mut state = 0x2545_F491u32;
+        let samples: Vec<u8> = (0..side * side * components)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 24) as u8
+            })
+            .collect();
+        let mut comp = mozjpeg::Compress::new(space);
+        comp.set_size(side, side);
+        comp.set_quality(100.0);
+        let mut started = comp.start_compress(Vec::new()).unwrap();
+        started.write_scanlines(&samples).unwrap();
+        started.finish().unwrap()
+    }
+
+    /// A one-page PDF, its longest side `page_pt` points, drawing one
+    /// picture of `side` pixels square, 8 bits per component, stored as
+    /// `content` with the entries `entries` returns; and the picture's id.
+    fn pdf_with_picture(
+        side: i64,
+        page_pt: i64,
+        entries: impl FnOnce(&mut Document) -> lopdf::Dictionary,
+        content: Vec<u8>,
+    ) -> (Vec<u8>, ObjectId) {
+        let mut doc = Document::with_version("1.5");
+        let mut dict = dictionary! {
+            "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => side, "Height" => side, "BitsPerComponent" => 8,
+        };
+        for (key, value) in entries(&mut doc).iter() {
+            dict.set(key.clone(), value.clone());
+        }
+        let picture = doc.add_object(Object::Stream(lopdf::Stream::new(dict, content)));
+        one_page(
+            &mut doc,
+            dictionary! { "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => Object::Reference(picture) } } },
+            dictionary! { "MediaBox" => rect(page_pt, page_pt) },
+        );
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        (bytes, picture)
+    }
+
+    fn stream_in(bytes: &[u8], id: ObjectId) -> lopdf::Stream {
+        Document::load_mem(bytes).unwrap().get_object(id).unwrap().as_stream().unwrap().clone()
+    }
+
+    fn icc(doc: &mut Document, components: i64) -> Object {
+        let profile = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! { "N" => components }, vec![])));
+        Object::Array(vec![name("ICCBased"), Object::Reference(profile)])
+    }
+
+    /// Pictures whose samples Fast and Quality cannot re-encode without
+    /// changing what is drawn: the colour space is not one the re-encode
+    /// keeps (CMYK, calibrated, through a four-channel profile), or the
+    /// dictionary says something about the samples that a lossy re-encode
+    /// into three channels would make untrue (/Decode, a colour-key /Mask,
+    /// /SMaskInData, /DecodeParms on a JPEG), or carries an abbreviation that
+    /// pdf.js reads before the full key.
+    fn untouchable_picture_fixtures() -> Vec<(&'static str, Vec<u8>, ObjectId)> {
+        let flat = |components: usize| vec![0x80u8; 128 * 128 * components];
+        let mut fixtures = Vec::new();
+        let mut jpeg = |name: &'static str, components: usize, entries: fn(&mut Document) -> lopdf::Dictionary| {
+            let (bytes, id) = pdf_with_picture(128, 612, |d| {
+                let mut dict = entries(d);
+                dict.set("Filter", self::name("DCTDecode"));
+                dict
+            }, noise_jpeg(components, 128));
+            fixtures.push((name, bytes, id));
+        };
+        jpeg("cmyk", 4, |_| dictionary! { "ColorSpace" => name("DeviceCMYK") });
+        jpeg("cmyk_inverted", 4, |_| dictionary! { "ColorSpace" => name("DeviceCMYK"), "Decode" => vec![1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into()] });
+        jpeg("cmyk_through_a_profile", 4, |d| dictionary! { "ColorSpace" => icc(d, 4) });
+        jpeg("cmyk_by_reference", 4, |d| dictionary! { "ColorSpace" => Object::Reference(d.add_object(name("DeviceCMYK"))) });
+        jpeg("grey_inverted", 1, |_| dictionary! { "ColorSpace" => name("DeviceGray"), "Decode" => vec![1.into(), 0.into()] });
+        jpeg("grey_colour_key", 1, |_| dictionary! { "ColorSpace" => name("DeviceGray"), "Mask" => vec![0.into(), 10.into()] });
+        jpeg("rgb_colour_key", 3, |_| dictionary! { "ColorSpace" => name("DeviceRGB"), "Mask" => vec![0.into(), 10.into(), 0.into(), 10.into(), 0.into(), 10.into()] });
+        jpeg("rgb_colour_key_by_reference", 3, |d| dictionary! { "ColorSpace" => name("DeviceRGB"),
+            "Mask" => Object::Reference(d.add_object(vec![0.into(), 10.into(), 0.into(), 10.into(), 0.into(), 10.into()])) });
+        jpeg("rgb_abbreviated_colour_space", 3, |_| dictionary! { "ColorSpace" => name("DeviceRGB"), "CS" => name("DeviceRGB") });
+        jpeg("rgb_abbreviated_interpolate", 3, |_| dictionary! { "ColorSpace" => name("DeviceRGB"), "I" => true });
+        jpeg("rgb_abbreviated_decode", 3, |_| dictionary! { "ColorSpace" => name("DeviceRGB"), "D" => vec![0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()] });
+        jpeg("rgb_soft_mask_in_data", 3, |_| dictionary! { "ColorSpace" => name("DeviceRGB"), "SMaskInData" => 1 });
+        jpeg("rgb_colour_transform", 3, |_| dictionary! { "ColorSpace" => name("DeviceRGB"), "DecodeParms" => dictionary! { "ColorTransform" => 0 } });
+        jpeg("rgb_image_mask_by_reference", 3, |d| dictionary! { "ColorSpace" => name("DeviceRGB"), "ImageMask" => Object::Reference(d.add_object(false)) });
+        jpeg("calibrated_rgb", 3, |_| dictionary! { "ColorSpace" => vec![name("CalRGB"), dictionary! { "WhitePoint" => vec![Object::Real(0.9505), 1.into(), Object::Real(1.089)] }.into()] });
+        jpeg("four_channel_jpeg_called_rgb", 4, |_| dictionary! { "ColorSpace" => name("DeviceRGB") });
+        let raw = |name: &'static str, entries: fn(&mut Document) -> lopdf::Dictionary, content: Vec<u8>| {
+            let (bytes, id) = pdf_with_picture(128, 612, entries, content);
+            (name, bytes, id)
+        };
+        fixtures.push(raw("raw_grey_inverted", |_| dictionary! { "ColorSpace" => name("DeviceGray"), "Decode" => vec![1.into(), 0.into()] }, flat(1)));
+        fixtures.push(raw("raw_rgb_colour_key",
+            |_| dictionary! { "ColorSpace" => name("DeviceRGB"), "Mask" => vec![0.into(), 10.into(), 0.into(), 10.into(), 0.into(), 10.into()] }, flat(3)));
+        fixtures.push(raw("raw_abbreviated_decode_parameters",
+            |_| dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => name("FlateDecode"),
+                "DP" => dictionary! { "Predictor" => 12, "Columns" => 128, "Colors" => 3 } },
+            zlib_stored(&png_up(&flat(3), 384))));
+        // A one-channel profile describes grey the re-encode, written as
+        // DeviceRGB, would no longer be read through.
+        fixtures.push(raw("raw_grey_through_a_profile", |d| dictionary! { "ColorSpace" => icc(d, 1) }, flat(1)));
+        fixtures.push(raw("grey_jpeg_through_a_profile",
+            |d| dictionary! { "ColorSpace" => icc(d, 1), "Filter" => name("DCTDecode") }, noise_jpeg(1, 128)));
+        // A JPEG under another filter: the stored bytes are not the JPEG a
+        // reader draws, even when they happen to read as one.
+        fixtures.push(raw("jpeg_under_an_outer_filter",
+            |_| dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => vec![name("RunLengthDecode"), name("DCTDecode")] },
+            noise_jpeg(3, 128)));
+        fixtures
+    }
+
+    /// Fast decoded a JPEG under DCTDecode whatever its colour space and
+    /// wrote it back as DeviceRGB, keeping /Decode, /Mask and the
+    /// abbreviations: a CMYK scan came back in other colours, an inverted one
+    /// against three components, a colour key matched against lossy samples.
+    /// The raw-sample path had the same /Decode and /Mask hazard, and read
+    /// /DP not at all.
+    #[test]
+    fn fast_and_quality_leave_alone_pictures_they_would_change() {
+        let mut wrong = Vec::new();
+        for (name, bytes, id) in untouchable_picture_fixtures() {
+            let before = stream_in(&bytes, id);
+            for mode in [Mode::Fast, Mode::Quality] {
+                let out = rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{name}: {mode:?}: {e}"));
+                let after = stream_in(&out.data, id);
+                if after.content != before.content || format!("{:?}", after.dict) != format!("{:?}", before.dict) {
+                    wrong.push(format!(
+                        "{name}: {mode:?} re-encoded the picture, {} bytes to {}, /ColorSpace now {:?}",
+                        before.content.len(),
+                        after.content.len(),
+                        after.dict.get(b"ColorSpace").ok()
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// The plain cases still shrink: a DeviceRGB and a DeviceGray JPEG are
+    /// re-encoded and still decode to the same size.
+    #[test]
+    fn fast_still_reencodes_plain_rgb_and_grey_jpegs() {
+        for (components, space) in [(3, "DeviceRGB"), (1, "DeviceGray")] {
+            let jpeg = noise_jpeg(components, 128);
+            let (bytes, id) = pdf_with_picture(128, 612, |_| dictionary! { "ColorSpace" => name(space), "Filter" => name("DCTDecode") }, jpeg.clone());
+            let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{space}: {e}"));
+            assert_eq!(out.images_rewritten, 1, "{space}: the picture was not re-encoded");
+            let after = stream_in(&out.data, id);
+            assert!(after.content != jpeg, "{space}: the stream did not change");
+            let decoded = Image::decode(&after.content).unwrap_or_else(|e| panic!("{space}: {e}"));
+            assert_eq!((decoded.width, decoded.height), (128, 128), "{space}");
+        }
+    }
+
+    /// A raw picture's /DecodeParms may be a reference, and its predictor
+    /// may be given by reference too. Read without them, the samples came out
+    /// as the predictor's row bytes and Fast re-encoded that.
+    #[test]
+    fn fast_reads_raw_samples_through_referenced_decode_parameters() {
+        let flat = vec![0x80u8; 128 * 128 * 3];
+        let builds: [fn(&mut Document) -> lopdf::Dictionary; 2] = [
+            |d| dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => name("FlateDecode"),
+                "DecodeParms" => Object::Reference(d.add_object(dictionary! { "Predictor" => 12, "Columns" => 128, "Colors" => 3 })) },
+            |d| dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => name("FlateDecode"),
+                "DecodeParms" => dictionary! { "Predictor" => Object::Reference(d.add_object(12)), "Columns" => 128, "Colors" => 3 } },
+        ];
+        for (n, build) in builds.into_iter().enumerate() {
+            let (bytes, id) = pdf_with_picture(128, 612, build, zlib_stored(&png_up(&flat, 384)));
+            let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{n}: {e}"));
+            let after = stream_in(&out.data, id);
+            assert_eq!(out.images_rewritten, 1, "case {n}: the picture was not re-encoded");
+            let decoded = Image::decode(&after.content).unwrap_or_else(|e| panic!("{n}: {e}"));
+            let mean = decoded.flat().iter().map(|b| u64::from(*b)).sum::<u64>() / decoded.flat().len() as u64;
+            assert!((124..=132).contains(&mean), "case {n}: the re-encoded picture averages {mean}, not the 128 it was");
+        }
+    }
+
+    /// A soft mask with /Matte must be the size of its picture (ISO 32000-1
+    /// 11.6.5.3), and the mask is not resized with the picture. The picture
+    /// is left as it is.
+    #[test]
+    fn fast_leaves_a_picture_alone_when_its_soft_mask_has_a_matte() {
+        for matte in [true, false] {
+            let (bytes, id) = pdf_with_picture(
+                300,
+                72,
+                |d| {
+                    let mut mask = dictionary! {
+                        "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 300, "Height" => 300,
+                        "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 8,
+                    };
+                    if matte {
+                        mask.set("Matte", vec![0.into(), 0.into(), 0.into()]);
+                    }
+                    let mask = d.add_object(Object::Stream(lopdf::Stream::new(mask, vec![0xFF; 300 * 300])));
+                    dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"), "SMask" => Object::Reference(mask) }
+                },
+                noise_jpeg(3, 300),
+            );
+            let before = stream_in(&bytes, id);
+            let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
+            let after = stream_in(&out.data, id);
+            if matte {
+                assert!(after.content == before.content, "a picture whose mask has a matte was re-encoded");
+            } else {
+                assert_eq!(after.dict.get(b"Width").unwrap().as_i64().unwrap(), 150, "the cap no longer applies");
+            }
+        }
+    }
+
+    /// A one-page PDF drawing `PLAIN_CONTENT`, whose page dictionary also
+    /// holds the entries `entries` returns, given the document to add
+    /// objects to.
+    fn page_holding(entries: fn(&mut Document) -> lopdf::Dictionary) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let mut page = entries(&mut doc);
+        let contents = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, PLAIN_CONTENT.to_vec())));
+        page.set("Contents", Object::Reference(contents));
+        one_page(&mut doc, page, dictionary! { "MediaBox" => rect(612, 792) });
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn stream_of(doc: &mut Document, dict: lopdf::Dictionary, body: &[u8]) -> Object {
+        Object::Reference(doc.add_object(Object::Stream(lopdf::Stream::new(dict, body.to_vec()))))
+    }
+
+    /// Streams that hold no content a reader draws, and whether Strip must
+    /// refuse the document they are in. A stream reached in a way nothing
+    /// here knows as drawing is searched all the same, and refuses the
+    /// document when it holds an inline picture under a filter that can
+    /// carry metadata. The kinds of stream that are known to hold something
+    /// else do not.
+    fn stream_role_fixtures() -> Vec<(&'static str, Vec<u8>, bool)> {
+        vec![
+            ("inline_picture_under_a_key_nothing_here_knows", page_holding(|d| {
+                let body = inline_image("/F /DCT", &jpeg_with_exif());
+                dictionary! { "SQUINTPrivate" => stream_of(d, dictionary! {}, &body) }
+            }), true),
+            ("picture_samples_holding_bi", page_holding(|d| {
+                let picture = stream_of(d, dictionary! { "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 4,
+                    "Height" => 1, "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 8 }, b" BI ");
+                dictionary! { "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => picture } } }
+            }), false),
+            ("font_program_holding_bi", page_holding(|d| {
+                let program = stream_of(d, dictionary! {}, b"\x00\x01 BI \x02");
+                let descriptor = d.add_object(dictionary! { "Type" => name("FontDescriptor"), "FontName" => name("X"), "FontFile2" => program });
+                let font = d.add_object(dictionary! { "Type" => name("Font"), "Subtype" => name("TrueType"), "BaseFont" => name("X"),
+                    "FontDescriptor" => Object::Reference(descriptor) });
+                dictionary! { "Resources" => dictionary! { "Font" => dictionary! { "F1" => Object::Reference(font) } } }
+            }), false),
+            ("colour_profile_holding_bi", page_holding(|d| {
+                let profile = stream_of(d, dictionary! { "N" => 1 }, b" BI ");
+                let picture = stream_of(d, dictionary! { "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 1,
+                    "Height" => 1, "ColorSpace" => vec![name("ICCBased"), profile], "BitsPerComponent" => 8 }, b"\x80");
+                dictionary! { "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => picture } } }
+            }), false),
+            ("attached_file_holding_bi", page_holding(|d| {
+                let file = stream_of(d, dictionary! {}, b"notes BI here");
+                let annot = d.add_object(dictionary! { "Type" => name("Annot"), "Subtype" => name("FileAttachment"), "Rect" => rect(10, 10),
+                    "FS" => dictionary! { "Type" => name("Filespec"), "F" => Object::string_literal("notes.txt"), "EF" => dictionary! { "F" => file } } });
+                dictionary! { "Annots" => vec![Object::Reference(annot)] }
+            }), false),
+            ("postscript_function_holding_bi", page_holding(|d| {
+                let function = stream_of(d, dictionary! { "FunctionType" => 4, "Domain" => vec![0.into(), 1.into()],
+                    "Range" => vec![0.into(), 1.into()] }, b"{ 0 BI pop }");
+                dictionary! { "SQUINTFunction" => function }
+            }), false),
+            ("xml_holding_bi", page_holding(|d| {
+                dictionary! { "SQUINTXml" => stream_of(d, dictionary! {}, b"<?xml version=\"1.0\"?><a> BI </a>") }
+            }), false),
+            ("character_map", page_holding(|d| {
+                let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def 1 begincodespacerange \
+                    <00> <FF> endcodespacerange 1 beginbfchar <41> <0042> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end";
+                dictionary! { "SQUINTCMap" => stream_of(d, dictionary! {}, cmap) }
+            }), false),
+            ("binary_data", page_holding(|d| {
+                let mut state = 0x2545_F491u32;
+                let noise: Vec<u8> = (0..65536).map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    (state >> 24) as u8
+                }).collect();
+                dictionary! { "SQUINTBinary" => stream_of(d, dictionary! {}, &noise) }
+            }), false),
+            // pdf.js runs the /G of any graphics state's /SMask as a form,
+            // whatever its /S names and whatever the group stream says it is.
+            ("soft_mask_of_any_kind", page_holding(|d| {
+                let group = stream_of(d, dictionary! {}, &[b"} ".as_slice(), &inline_image("/F /DCT", &jpeg_with_exif())].concat());
+                soft_mask_state(d, dictionary! { "S" => name("Foo"), "G" => group })
+            }), true),
+            ("soft_mask_of_any_kind_typed_as_an_attached_file", page_holding(|d| {
+                let group = stream_of(d, dictionary! { "Type" => name("EmbeddedFile") }, &inline_image("/F /DCT", &jpeg_with_exif()));
+                soft_mask_state(d, dictionary! { "S" => name("Foo"), "G" => group })
+            }), true),
+            ("soft_mask_without_a_kind_typed_as_an_attached_file", page_holding(|d| {
+                let group = stream_of(d, dictionary! { "Type" => name("EmbeddedFile") }, &inline_image("/F /DCT", &jpeg_with_exif()));
+                soft_mask_state(d, dictionary! { "G" => group })
+            }), true),
+            ("soft_mask_by_reference_typed_as_an_attached_file", page_holding(|d| {
+                let group = stream_of(d, dictionary! { "Type" => name("EmbeddedFile") }, &inline_image("/F /DCT", &jpeg_with_exif()));
+                let mask = d.add_object(dictionary! { "S" => name("Alpha"), "G" => group });
+                soft_mask_state(d, dictionary! { "Ref" => Object::Reference(mask) })
+            }), true),
+            ("group_and_kind_under_a_key_nothing_here_knows", page_holding(|d| {
+                let group = stream_of(d, dictionary! { "Type" => name("EmbeddedFile") }, &inline_image("/F /DCT", &jpeg_with_exif()));
+                dictionary! { "SQUINTMask" => dictionary! { "S" => name("Bar"), "G" => group } }
+            }), true),
+            // pdf.js passes over syntax it does not expect and reads on: a
+            // stray brace or bracket, a malformed array or hex string, an
+            // operator glued to the BI after it.
+            ("inline_picture_after_a_glued_operator_under_a_key_nothing_here_knows",
+                page_holding(|d| dictionary! { "SQUINTPrivate" => stream_of(d, dictionary! {}, &dct_after(b"q 10 0 0 10 0 0 cm")) }), true),
+            ("inline_picture_after_a_stray_brace_under_a_key_nothing_here_knows",
+                page_holding(|d| dictionary! { "SQUINTPrivate" => stream_of(d, dictionary! {}, &dct_after(b"} ")) }), true),
+            ("inline_picture_after_an_array_holding_a_command_under_a_key_nothing_here_knows",
+                page_holding(|d| dictionary! { "SQUINTPrivate" => stream_of(d, dictionary! {}, &dct_after(b"[x] TJ ")) }), true),
+            ("inline_picture_after_a_bad_hex_string_under_a_key_nothing_here_knows",
+                page_holding(|d| dictionary! { "SQUINTPrivate" => stream_of(d, dictionary! {}, &dct_after(b"<zz> Tj ")) }), true),
+            // The letters BI in ordinary text, never followed by a name or ID.
+            ("postscript_function_holding_the_letters_bi", page_holding(|d| {
+                let function = stream_of(d, dictionary! { "FunctionType" => 4, "Domain" => vec![0.into(), 1.into()],
+                    "Range" => vec![0.into(), 1.into()] }, b"{ 0 BIG pop (BI) pop RGBI pop BI\n}");
+                dictionary! { "SQUINTFunction" => function }
+            }), false),
+            ("xml_holding_the_letters_bi", page_holding(|d| {
+                dictionary! { "SQUINTXml" => stream_of(d, dictionary! {}, b"<?xml version=\"1.0\"?><a>BIG (BI) RGBI BI</a><b>BI</b>") }
+            }), false),
+            // Running text that opens like an inline picture but does not
+            // read as its dictionary up to `ID` is not one.
+            ("xml_holding_bi_and_a_slash_in_running_text", page_holding(|d| {
+                dictionary! { "SQUINTXml" => stream_of(d, dictionary! {}, b"<?xml version=\"1.0\"?><a>BI /W and BI ID</a>") }
+            }), false),
+        ]
+    }
+
+    /// Page entries holding a graphics state whose /SMask is `mask`.
+    fn soft_mask_state(doc: &mut Document, mask: lopdf::Dictionary) -> lopdf::Dictionary {
+        let state = match mask.get(b"Ref") {
+            Ok(reference) => doc.add_object(dictionary! { "Type" => name("ExtGState"), "SMask" => reference.clone() }),
+            Err(_) => doc.add_object(dictionary! { "Type" => name("ExtGState"), "SMask" => mask }),
+        };
+        dictionary! { "Resources" => dictionary! { "ExtGState" => dictionary! { "GS0" => Object::Reference(state) } } }
+    }
+
+    /// `before`, then an inline JPEG carrying EXIF, its `BI` right after.
+    fn dct_after(before: &[u8]) -> Vec<u8> {
+        [before, b"BI /W 1 /H 1 /BPC 8 /CS /RGB /F /DCT\nID ", &jpeg_with_exif(), b"\nEI\nQ\n"].concat()
+    }
+
+    /// A stream reached in a role that draws it is read as content whatever
+    /// its own dictionary says it is.
+    #[test]
+    fn a_drawn_role_outweighs_what_a_stream_says_it_is() {
+        let dct = inline_image("/F /DCT", &jpeg_with_exif());
+        let mut wrong = Vec::new();
+        for kind in [dictionary! { "Type" => name("EmbeddedFile") }, dictionary! { "Subtype" => name("Image") },
+            dictionary! { "FunctionType" => 0 }]
+        {
+            let bytes = page_content_pdf(|_| kind.clone(), &dct);
+            if rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).is_ok() {
+                wrong.push(format!("page contents typed {kind:?}: Strip reported success"));
+            }
+        }
+        let typed_group = page_holding(|d| {
+            let group = stream_of(d, dictionary! { "Type" => name("EmbeddedFile") }, &inline_image("/F /DCT", &jpeg_with_exif()));
+            soft_mask_state(d, dictionary! { "S" => name("Luminosity"), "G" => group })
+        });
+        if rewrite(&typed_group, Mode::Strip, 0.0, 0.0, 0, None).is_ok() {
+            wrong.push("soft mask group typed as an attached file: Strip reported success".into());
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn every_stream_that_could_be_drawn_is_read() {
+        let mut wrong = Vec::new();
+        for (name, bytes, refused) in stream_role_fixtures() {
+            match (rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None), refused) {
+                (Ok(_), true) => wrong.push(format!("{name}: Strip reported success")),
+                (Err(e), false) => wrong.push(format!("{name}: refused: {e}")),
+                _ => {}
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// An image's /Subtype may be a reference. Such a picture's EXIF was
+    /// left in place, its /F and /DP went unread, and its soft mask was
+    /// taken for a picture of its own.
+    #[test]
+    fn strip_reads_a_picture_whose_subtype_is_a_reference() {
+        let (bytes, id) = pdf_with_picture(1, 612, |d| dictionary! {
+            "Subtype" => Object::Reference(d.add_object(name("Image"))), "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"),
+        }, jpeg_with_exif());
+        let out = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stream_in(&out.data, id).content, SCAN_ONLY, "the EXIF survived");
+    }
+
+    /// pdf.js reads /F as /Filter and /DP as /DecodeParms on every stream,
+    /// where the standard reads /F as an external file. A picture, or a
+    /// stream naming a JPEG, JPEG 2000 or JBIG2 filter there, that carries
+    /// either is refused by Strip, and left as it is by the other modes. An
+    /// /F holding a filter, or /DP, refuses the document for every stream
+    /// (`refuse_abbreviated_filters`); an /F holding a file specification
+    /// refuses it for a picture.
+    #[test]
+    fn a_picture_with_abbreviated_filter_entries_is_refused_or_left_alone() {
+        let abbreviated = "names its filter with an abbreviated key";
+        let unread = "a picture inside this PDF could not be read";
+        let refused: [(&str, Vec<u8>, &str); 4] = [
+            ("picture_filtered_through_f", pdf_with_picture(1, 612, |_| dictionary! {
+                "ColorSpace" => name("DeviceRGB"), "F" => name("DCTDecode") }, jpeg_with_exif()).0, abbreviated),
+            ("picture_with_dp", pdf_with_picture(1, 612, |_| dictionary! {
+                "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"), "DP" => dictionary! {} }, jpeg_with_exif()).0, abbreviated),
+            ("untyped_stream_filtered_through_f", page_holding(|d| dictionary! {
+                "SQUINTPhoto" => stream_of(d, dictionary! { "F" => name("DCT") }, &jpeg_with_exif()) }), abbreviated),
+            ("picture_with_a_file_specification_as_f", pdf_with_picture(1, 612, |_| dictionary! {
+                "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"), "F" => Object::string_literal("photo.jpg") }, jpeg_with_exif()).0, unread),
+        ];
+        for (name, bytes, reason) in &refused {
+            match rewrite(bytes, Mode::Strip, 0.0, 0.0, 0, None) {
+                Ok(_) => panic!("{name}: Strip reported success"),
+                Err(e) => assert!(e.to_string().contains(reason), "{name}: refused for another reason: {e}"),
+            }
+        }
+        let (bytes, id) = pdf_with_picture(1, 612, |_| dictionary! {
+            "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"), "DP" => dictionary! {} }, jpeg_with_exif());
+        let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stream_in(&out.data, id).content, jpeg_with_exif(), "Fast changed a picture whose filters it does not read");
+    }
+
+    #[test]
+    fn fast_leaves_alone_the_soft_mask_of_a_picture_typed_by_reference() {
+        let (bytes, id) = pdf_with_picture(128, 612, |d| {
+            let mask = stream_of(d, dictionary! { "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 128, "Height" => 128,
+                "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 8, "Filter" => name("DCTDecode") }, &noise_jpeg(1, 128));
+            dictionary! { "Subtype" => Object::Reference(d.add_object(name("Image"))), "ColorSpace" => name("DeviceRGB"),
+                "Filter" => name("DCTDecode"), "SMask" => mask }
+        }, noise_jpeg(3, 128));
+        let mask = stream_in(&bytes, id).dict.get(b"SMask").unwrap().as_reference().unwrap();
+        let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stream_in(&out.data, mask).content, noise_jpeg(1, 128), "the soft mask was re-encoded as a picture");
+    }
+
+    /// `jpeg`, whose three components are numbered 1 to 3, with their ids
+    /// set to `ids` in its frame header and every scan header, and the
+    /// segments given placed after its start-of-image marker. Entropy-coded
+    /// data stuffs every 0xFF it holds, so 0xFF 0xDA there is a scan header.
+    fn with_markers(jpeg: &[u8], ids: [u8; 3], segments: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = jpeg.to_vec();
+        let mut i = 2;
+        while !(0xC0..=0xC2).contains(&out[i + 1]) {
+            i += 2 + usize::from(u16::from_be_bytes([out[i + 2], out[i + 3]]));
+        }
+        assert_eq!([out[i + 9], out[i + 10], out[i + 13], out[i + 16]], [3, 1, 2, 3], "test premise");
+        for (k, id) in ids.into_iter().enumerate() {
+            out[i + 10 + 3 * k] = id;
+        }
+        let scans: Vec<usize> = out.windows(2).enumerate().filter(|(_, w)| *w == [0xFF, 0xDA]).map(|(at, _)| at).collect();
+        for at in scans {
+            for k in 0..usize::from(out[at + 4]) {
+                let selector = &mut out[at + 5 + 2 * k];
+                *selector = ids[usize::from(*selector) - 1];
+            }
+        }
+        [&out[..2], &segments.concat(), &out[2..]].concat()
+    }
+
+    /// An Adobe APP14 segment with colour transform `transform`.
+    fn adobe(transform: u8) -> Vec<u8> {
+        [&[0xFF, 0xEE, 0x00, 0x0E][..], b"Adobe", &[0, 100, 0, 0, 0, 0, transform]].concat()
+    }
+
+    /// Whether a three-channel JPEG's samples are YCbCr or RGB is decided by
+    /// its markers, and readers decide differently: zune-jpeg, which Fast
+    /// decodes with, takes component ids R, G, B as RGB over an Adobe
+    /// segment; pdf.js lets the Adobe segment decide. A JPEG they would read
+    /// in different colours is left alone; one they agree on is still
+    /// re-encoded.
+    #[test]
+    fn fast_leaves_alone_a_jpeg_that_readers_read_in_different_colours() {
+        const RGB: [u8; 3] = *b"RGB";
+        const NUMBERED: [u8; 3] = [1, 2, 3];
+        let cases = [
+            ("adobe_ycc_with_rgb_ids", RGB, vec![adobe(1)], false),
+            ("adobe_ycck_with_rgb_ids", RGB, vec![adobe(2)], false),
+            ("numbered_ids", NUMBERED, vec![], true),
+            ("adobe_ycc", NUMBERED, vec![adobe(1)], true),
+            ("rgb_ids", RGB, vec![], true),
+            ("adobe_rgb_with_rgb_ids", RGB, vec![adobe(0)], true),
+        ];
+        let mut wrong = Vec::new();
+        for (case, ids, segments, reencoded) in cases {
+            let jpeg = with_markers(&noise_jpeg(3, 128), ids, &segments);
+            let (bytes, id) = pdf_with_picture(128, 612, |_| dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode") }, jpeg.clone());
+            let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{case}: {e}"));
+            if (stream_in(&out.data, id).content != jpeg) != reencoded {
+                wrong.push(format!("{case}: re-encoded {}, expected {reencoded}", !reencoded));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// The colour rule does not stop the pictures it allows: raw RGB and
+    /// grey samples, a JPEG tagged with a three-channel profile, and JPEGs
+    /// with a stencil /Mask or a soft mask without /Matte are re-encoded.
+    #[test]
+    fn fast_still_reencodes_the_pictures_the_colour_rule_allows() {
+        let flat = |components: usize| vec![0x80u8; 128 * 128 * components];
+        let cases: Vec<(&str, Vec<u8>, ObjectId)> = vec![
+            ("raw_rgb", pdf_with_picture(128, 612, |_| dictionary! { "ColorSpace" => name("DeviceRGB") }, flat(3))),
+            ("raw_grey", pdf_with_picture(128, 612, |_| dictionary! { "ColorSpace" => name("DeviceGray") }, flat(1))),
+            ("jpeg_through_a_three_channel_profile",
+                pdf_with_picture(128, 612, |d| dictionary! { "ColorSpace" => icc(d, 3), "Filter" => name("DCTDecode") }, noise_jpeg(3, 128))),
+            ("jpeg_with_a_stencil_mask", pdf_with_picture(128, 612, |d| dictionary! {
+                "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"),
+                "Mask" => stream_of(d, dictionary! { "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 8, "Height" => 8,
+                    "ImageMask" => true }, &[0x55; 8]) }, noise_jpeg(3, 128))),
+            ("jpeg_with_a_soft_mask", pdf_with_picture(128, 612, |d| dictionary! {
+                "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"),
+                "SMask" => stream_of(d, dictionary! { "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 128, "Height" => 128,
+                    "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 8 }, &[0xFF; 128 * 128]) }, noise_jpeg(3, 128))),
+        ]
+        .into_iter()
+        .map(|(name, (bytes, id))| (name, bytes, id))
+        .collect();
+        let mut wrong = Vec::new();
+        for (name, bytes, id) in cases {
+            let before = stream_in(&bytes, id);
+            let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            if out.images_rewritten != 1 || stream_in(&out.data, id).content == before.content {
+                wrong.push(format!("{name}: {} pictures re-encoded", out.images_rewritten));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// Strip undoes the filters over a JPEG only when each reaches the end
+    /// its filter marks; RunLength data without its end-of-data byte is not
+    /// shown whole.
+    #[test]
+    fn strip_refuses_a_jpeg_whose_outer_filter_does_not_reach_its_end() {
+        let whole = run_length(&jpeg_with_exif());
+        let (bytes, id) = pdf_with_picture(1, 612, |_| dictionary! { "ColorSpace" => name("DeviceRGB"),
+            "Filter" => vec![name("RunLengthDecode"), name("DCTDecode")] }, whole.clone());
+        let out = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stream_in(&out.data, id).content, SCAN_ONLY, "the EXIF survived");
+        let (cut, _) = pdf_with_picture(1, 612, |_| dictionary! { "ColorSpace" => name("DeviceRGB"),
+            "Filter" => vec![name("RunLengthDecode"), name("DCTDecode")] }, whole[..whole.len() - 1].to_vec());
+        assert!(rewrite(&cut, Mode::Strip, 0.0, 0.0, 0, None).is_err(), "Strip reported success");
+    }
+
+    /// Entries for a picture, given the document to add objects to.
+    type Build = fn(&mut Document) -> lopdf::Dictionary;
+    /// Entries for a picture, given the document and the dictionary of a
+    /// stream it is to hold.
+    type MaskedBuild = fn(&mut Document, lopdf::Dictionary) -> lopdf::Dictionary;
+    /// A case name, the picture's /Filter and /DecodeParms, the bytes stored,
+    /// and the /DecodeParms expected after Strip.
+    type StoredCase = (&'static str, Object, Option<Object>, Vec<u8>, Option<Object>);
+
+    /// `jpeg` with an EXIF segment naming a place placed after its
+    /// start-of-image marker.
+    fn with_exif(jpeg: &[u8]) -> Vec<u8> {
+        let exif: &[u8] = b"Exif\0\0GPS 33.4484N 112.0740W";
+        let segment = [&[0xFF, 0xE1][..], &((exif.len() + 2) as u16).to_be_bytes(), exif].concat();
+        [&jpeg[..2], &segment, &jpeg[2..]].concat()
+    }
+
+    /// pdf.js decodes a picture's /SMask and /Mask streams as pictures
+    /// without asking for /Subtype, and a thumbnail is a picture by where it
+    /// sits. Such a stream holding a JPEG with EXIF was neither cleaned nor
+    /// refused.
+    #[test]
+    fn a_jpeg_that_does_not_say_it_is_a_picture_loses_its_exif() {
+        let untyped = || dictionary! { "Width" => 1, "Height" => 1, "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 8,
+            "Filter" => name("DCTDecode") };
+        let builds: [(&str, MaskedBuild); 3] = [
+            ("soft_mask", |d, mask| {
+                let mask = stream_of(d, mask, &jpeg_with_exif());
+                dictionary! { "ColorSpace" => name("DeviceRGB"), "SMask" => mask }
+            }),
+            ("stencil_mask", |d, mask| {
+                let mask = stream_of(d, mask, &jpeg_with_exif());
+                dictionary! { "ColorSpace" => name("DeviceRGB"), "Mask" => mask }
+            }),
+            ("thumbnail", |d, thumb| {
+                let thumb = stream_of(d, thumb, &jpeg_with_exif());
+                dictionary! { "ColorSpace" => name("DeviceRGB"), "Thumb" => thumb }
+            }),
+        ];
+        for (case, build) in builds {
+            let (bytes, id) = pdf_with_picture(1, 612, |d| build(d, untyped()), vec![0x80; 3]);
+            let out = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let picture = stream_in(&out.data, id);
+            let holder = match case {
+                "thumbnail" => picture.dict.get(b"Thumb").unwrap().clone(),
+                "soft_mask" => picture.dict.get(b"SMask").unwrap().clone(),
+                _ => picture.dict.get(b"Mask").unwrap().clone(),
+            };
+            assert_eq!(stream_in(&out.data, holder.as_reference().unwrap()).content, SCAN_ONLY, "{case}: the EXIF survived");
+        }
+    }
+
+    /// A stream that names a JBIG2 filter is a picture by its filter, and
+    /// Strip cannot look inside one.
+    #[test]
+    fn a_jbig2_stream_that_does_not_say_it_is_a_picture_refuses_the_strip() {
+        let bytes = page_holding(|d| dictionary! {
+            "SQUINTPicture" => stream_of(d, dictionary! { "Filter" => name("JBIG2Decode") }, b"SQUINT-CANARY-GPS") });
+        let Err(error) = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None) else { panic!("Strip reported success") };
+        assert!(error.to_string().contains("stored as JBIG2Decode, which squint cannot look inside"), "{error}");
+    }
+
+    const SCAN_XMP: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><dc:creator>SQUINT-CANARY-XMP</dc:creator></x:xmpmeta>";
+    const SCAN_CONTENTS: &[u8] = b"q 8 0 0 1 0 0 cm /Im0 Do Q q 128 0 0 128 0 0 cm /Im1 Do Q\n";
+
+    /// A generic region segment numbered `n` whose coded data holds `data`
+    /// before its end marker.
+    fn jb2_generic_holding(n: u32, data: &[u8]) -> Vec<u8> {
+        jb2(&jb2_header(n, &[0x26, 0x00, 0x01]), &[&JB2_REGION[..], &JB2_GENERIC_TAIL[..12], data, &[0xFF, 0xAC]].concat())
+    }
+
+    /// A scanned page as a scanner or OCR tool writes it: a JBIG2 picture of
+    /// segments `scan`, with /Subtype /Image when `typed`, drawing on a
+    /// globals stream of segments `globals`; a photograph whose JPEG carries
+    /// EXIF, stored under Flate; an /Info dictionary and an XMP packet; and
+    /// page contents `contents`. Returns the file, the ids of the JBIG2
+    /// picture and its globals, and the photograph's id.
+    fn scanned_pdf(scan: Vec<u8>, globals: Vec<u8>, typed: bool, contents: &[u8]) -> (Vec<u8>, Vec<ObjectId>, ObjectId) {
+        let mut doc = Document::with_version("1.5");
+        let globals = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, globals)));
+        let mut scan_dict = dictionary! {
+            "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 8, "Height" => 1, "ColorSpace" => name("DeviceGray"),
+            "BitsPerComponent" => 1, "Filter" => name("JBIG2Decode"), "DecodeParms" => dictionary! { "JBIG2Globals" => Object::Reference(globals) },
+        };
+        if !typed {
+            scan_dict.remove(b"Subtype");
+        }
+        let scan = doc.add_object(Object::Stream(lopdf::Stream::new(scan_dict, scan)));
+        let photo = doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! {
+                "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 128, "Height" => 128, "ColorSpace" => name("DeviceRGB"),
+                "BitsPerComponent" => 8, "Filter" => vec![name("FlateDecode"), name("DCTDecode")],
+            },
+            deflated(&with_exif(&noise_jpeg(3, 128))),
+        )));
+        let contents = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, contents.to_vec())));
+        let xobjects = dictionary! { "Im0" => Object::Reference(scan), "Im1" => Object::Reference(photo) };
+        one_page(
+            &mut doc,
+            dictionary! { "Resources" => dictionary! { "XObject" => xobjects }, "Contents" => Object::Reference(contents) },
+            dictionary! { "MediaBox" => rect(612, 792) },
+        );
+        let xmp = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! { "Type" => name("Metadata"), "Subtype" => name("XML") }, SCAN_XMP.to_vec())));
+        let root = doc.trailer.get(b"Root").and_then(Object::as_reference).unwrap();
+        doc.get_dictionary_mut(root).unwrap().set("Metadata", Object::Reference(xmp));
+        let info = doc.add_object(dictionary! { "Author" => Object::string_literal("SQUINT-CANARY-AUTHOR") });
+        doc.trailer.set("Info", Object::Reference(info));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        (bytes, vec![scan, globals], photo)
+    }
+
+    /// A clean scanned page whose picture holds a long run that Flate would
+    /// shrink, so a step that compressed it would change it.
+    fn clean_scan() -> Vec<u8> {
+        [jb2_drawing(), jb2_generic_holding(4, &[0; 256])].concat()
+    }
+
+    /// A scanned document with a clean JBIG2 picture, a photograph with EXIF
+    /// under Flate and document metadata: Strip keeps the JBIG2 picture and
+    /// its globals byte for byte, through cleaning and storing the
+    /// photograph and pruning; stores the photograph without its EXIF, bare
+    /// or under Flate; and removes /Info and the XMP packet.
+    #[test]
+    fn strip_keeps_a_scanned_page_whole_and_cleans_the_photograph_beside_it() {
+        let (bytes, ids, photo) = scanned_pdf(clean_scan(), jb2_symbols(0), true, SCAN_CONTENTS);
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("refused: {e}"));
+        assert!(jb2_stored(&out.data, &ids) == jb2_stored(&bytes, &ids), "a JBIG2 stream or its dictionary changed");
+        let stored = stream_in(&out.data, photo);
+        let jpeg = match stored.dict.get(b"Filter").unwrap() {
+            Object::Name(n) if n == b"DCTDecode" => stored.content.clone(),
+            filters if *filters == Object::from(vec![name("FlateDecode"), name("DCTDecode")]) => {
+                inflate_whole(&stored.content, MAX_DECODED, is_white).expect("the photograph's Flate is whole")
+            }
+            other => panic!("the photograph is stored under {other:?}"),
+        };
+        assert!(jpeg == noise_jpeg(3, 128), "the photograph kept its EXIF or lost its scan");
+        let doc = Document::load_mem(&out.data).unwrap();
+        let info = doc.trailer.get(b"Info").ok().map(|i| doc.dereference(i).ok().and_then(|(_, i)| i.as_dict().ok()).map(lopdf::Dictionary::len));
+        assert!(matches!(info, None | Some(Some(0))), "the /Info dictionary survived: {info:?}");
+        assert!(doc.catalog().unwrap().get(b"Metadata").is_err(), "the catalog still names an XMP packet");
+        let packets = doc.objects.values().filter_map(|o| o.as_stream().ok()).filter(|s| has(&s.content, b"SQUINT-CANARY-XMP")).count();
+        assert_eq!(packets, 0, "the XMP packet survived");
+    }
+
+    /// The same document with a comment segment in its JBIG2 picture is
+    /// refused, for the comment.
+    #[test]
+    fn strip_refuses_a_scanned_page_whose_jbig2_picture_holds_a_comment() {
+        let commented = [jb2_page(2), jb2_comment(3, 1, 0x2000_0000), jb2_text(4, &[0])].concat();
+        let (bytes, _, _) = scanned_pdf(commented, jb2_symbols(0), true, SCAN_CONTENTS);
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
+        assert!(error.to_string().contains("a JBIG2 picture inside this PDF holds a comment or other extension segment"), "{error}");
+    }
+
+    /// A clean JBIG2 picture that is a picture only by its filter, with no
+    /// /Subtype, is kept byte for byte and does not refuse the document,
+    /// although its segments and its globals hold what an inline picture
+    /// opens with: they are pictures' data, never searched as content.
+    #[test]
+    fn strip_keeps_a_clean_jbig2_picture_that_is_a_picture_only_by_its_filter() {
+        let scan = [jb2_drawing(), jb2_generic_holding(4, b" BI /W 8 /F /DCT ID ")].concat();
+        let globals = [jb2_symbols(0), jb2(&jb2_header(1, &[0x00, 0x01, 0x00]), b" BI /W 8 /F /DCT ID ")].concat();
+        let (bytes, ids, _) = scanned_pdf(scan, globals, false, SCAN_CONTENTS);
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("refused: {e}"));
+        assert!(jb2_stored(&out.data, &ids) == jb2_stored(&bytes, &ids), "a JBIG2 stream or its dictionary changed");
+    }
+
+    /// A clean JBIG2 picture does not let an inline picture on the same page
+    /// through.
+    #[test]
+    fn strip_refuses_an_inline_picture_beside_a_clean_jbig2_picture() {
+        let contents = [SCAN_CONTENTS, &inline_image("/F /DCT", &jpeg_with_exif())].concat();
+        let (bytes, _, _) = scanned_pdf(clean_scan(), jb2_symbols(0), true, &contents);
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
+        assert!(error.to_string().contains("a page of this PDF draws a picture inline"), "{error}");
+    }
+
+    /// A JBIG2 picture whose /F is a file specification is refused by the
+    /// JBIG2 check, which keeps only a picture whose bytes are its data.
+    #[test]
+    fn strip_refuses_a_jbig2_picture_whose_f_is_a_file_specification() {
+        let (bytes, _) = jb2_pdf(&[jb2_drawing()], Some((dictionary! {}, jb2_symbols(0))), &|_, dict, _| dict.set("F", Object::string_literal("scan.jb2")));
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
+        assert!(error.to_string().contains("stored as JBIG2Decode, which squint cannot look inside"), "{error}");
+    }
+
+    /// A globals stream under Flate may have nothing after its zlib stream
+    /// but ASCII white space. NUL, which a content stream may have there,
+    /// refuses the document.
+    #[test]
+    fn strip_refuses_jbig2_globals_whose_flate_is_followed_by_nul() {
+        let flate = dictionary! { "Filter" => name("FlateDecode") };
+        let globals = [zlib_stored(&jb2_symbols(0)), b"\0".to_vec()].concat();
+        let (bytes, _) = jb2_pdf(&[jb2_drawing()], Some((flate, globals)), KEEP);
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
+        assert!(error.to_string().contains("stored as JBIG2Decode, which squint cannot look inside"), "{error}");
+    }
+
+    /// Fast on the scanned document re-encodes the photograph and leaves the
+    /// JBIG2 picture and its globals as they were.
+    #[test]
+    fn fast_reencodes_the_photograph_beside_a_scanned_page_and_keeps_the_scan() {
+        let (bytes, ids, photo) = scanned_pdf(clean_scan(), jb2_symbols(0), true, SCAN_CONTENTS);
+        let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(jb2_stored(&out.data, &ids) == jb2_stored(&bytes, &ids), "a JBIG2 stream or its dictionary changed");
+        assert_eq!(out.images_rewritten, 1, "the photograph was not re-encoded");
+        let stored = stream_in(&out.data, photo);
+        let jpeg = if stored.dict.get(b"Filter").unwrap() == &name("DCTDecode") {
+            stored.content
+        } else {
+            inflate_whole(&stored.content, MAX_DECODED, is_white).expect("the photograph's Flate is whole")
+        };
+        assert!(jpeg != noise_jpeg(3, 128), "the photograph came out as it went in, without its EXIF");
+        assert_eq!(Image::decode(&jpeg).map(|i| (i.width, i.height)).ok(), Some((128, 128)));
+    }
+
+    /// A picture only by its filter is cleaned in every mode but never
+    /// re-encoded, and a mask never is.
+    #[test]
+    fn fast_cleans_but_does_not_reencode_a_mask_that_does_not_say_it_is_a_picture() {
+        let (bytes, id) = pdf_with_picture(128, 612, |d| {
+            let mask = stream_of(d, dictionary! { "Width" => 128, "Height" => 128, "ColorSpace" => name("DeviceGray"),
+                "BitsPerComponent" => 8, "Filter" => name("DCTDecode") }, &with_exif(&noise_jpeg(1, 128)));
+            dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"), "SMask" => mask }
+        }, noise_jpeg(3, 128));
+        let mask = stream_in(&bytes, id).dict.get(b"SMask").unwrap().as_reference().unwrap();
+        for mode in [Mode::Fast, Mode::Quality] {
+            let out = rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            assert_eq!(stream_in(&out.data, mask).content, noise_jpeg(1, 128), "{mode:?}: the mask kept its EXIF or was re-encoded");
+        }
+    }
+
+    /// Inflating within a limit holds no more memory than the limit allows,
+    /// plus one byte to see that it was passed.
+    #[test]
+    fn inflating_holds_no_more_than_its_limit() {
+        use std::io::Write;
+        let data = vec![b'q'; 100_000];
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&data).unwrap();
+        let stored = encoder.finish().unwrap();
+        let out = inflate_whole(&stored, data.len(), is_white).expect("the data fits its limit");
+        assert_eq!(out, data);
+        assert!(out.capacity() <= data.len() + 1, "{} bytes held for a limit of {}", out.capacity(), data.len());
+    }
+
+    fn deflated(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// A JPEG whose scan is long and compresses to almost nothing, after an
+    /// EXIF segment of noise that does not compress: Flate around the
+    /// whole is far smaller than the cleaned JPEG stored bare.
+    fn compressible_jpeg_with_exif() -> (Vec<u8>, Vec<u8>) {
+        let mut state = 0x2545_F491u32;
+        let noise: Vec<u8> = (0..600).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        }).collect();
+        let exif = [&b"Exif\0\0GPS 33.4484N 112.0740W "[..], &noise].concat();
+        let clean = [&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02][..], &vec![0u8; 20_000], &[0xFF, 0xD9]].concat();
+        let segment = [&[0xFF, 0xE1][..], &((exif.len() + 2) as u16).to_be_bytes(), &exif].concat();
+        ([&clean[..2], &segment, &clean[2..]].concat(), clean)
+    }
+
+    /// The stream `id` names in `bytes`, its filters and its parameters.
+    fn picture_entries(bytes: &[u8], id: ObjectId) -> (lopdf::Stream, Option<Object>, Option<Object>) {
+        let doc = Document::load_mem(bytes).unwrap();
+        let stream = doc.get_object(id).unwrap().as_stream().unwrap().clone();
+        let resolve = |key: &[u8]| stream.dict.get(key).ok().map(|o| doc.dereference(o).unwrap().1.clone());
+        let (filter, params) = (resolve(b"Filter"), resolve(b"DecodeParms"));
+        (stream, filter, params)
+    }
+
+    /// A scanner stores a JPEG under Flate. Cleaned and stored bare, it came
+    /// out larger than the file it came from, so the never-grow rule kept
+    /// the original with its EXIF. Flate is kept around the cleaned JPEG
+    /// when that is smaller, with no outer parameters and the picture's own
+    /// kept.
+    #[test]
+    fn a_jpeg_found_under_compression_is_stored_compressed_when_that_is_smaller() {
+        let (jpeg, clean) = compressible_jpeg_with_exif();
+        let own = || dictionary! { "ColorTransform" => 0 };
+        let lzw = |data: &[u8]| {
+            let codes: Vec<u16> = data.chunks(200).flat_map(|run| [&[256][..], &literal_codes(run)].concat()).chain([257]).collect();
+            lzw_codes(&codes)
+        };
+        let cases: Vec<StoredCase> = vec![
+            ("flate", vec![name("FlateDecode"), name("DCTDecode")].into(), None, deflated(&jpeg), None),
+            ("flate_with_own_parameters", vec![name("FlateDecode"), name("DCTDecode")].into(),
+                Some(vec![Object::Null, own().into()].into()), deflated(&jpeg), Some(vec![Object::Null, own().into()].into())),
+            ("lzw_with_early_change", vec![name("LZWDecode"), name("DCTDecode")].into(),
+                Some(vec![dictionary! { "EarlyChange" => 1 }.into(), Object::Null].into()), lzw(&jpeg), None),
+            ("run_length", vec![name("RunLengthDecode"), name("DCTDecode")].into(), None, run_length(&jpeg), None),
+            ("ascii_hex_then_flate", vec![name("ASCIIHexDecode"), name("FlateDecode"), name("DCTDecode")].into(), None,
+                hex_data(&deflated(&jpeg)), None),
+        ];
+        let mut wrong = Vec::new();
+        for (case, filter, params, stored, expected_params) in cases {
+            let (bytes, id) = pdf_with_picture(1, 612, |_| {
+                let mut dict = dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => filter };
+                if let Some(params) = params {
+                    dict.set("DecodeParms", params);
+                }
+                dict
+            }, stored);
+            let out = match crate::strip_typed(&bytes, None) {
+                Ok(out) => out,
+                Err(e) => {
+                    wrong.push(format!("{case}: {e}"));
+                    continue;
+                }
+            };
+            let (stream, filter, params) = picture_entries(&out.data, id);
+            if filter != Some(vec![name("FlateDecode"), name("DCTDecode")].into()) || params != expected_params {
+                wrong.push(format!("{case}: /Filter {filter:?} /DecodeParms {params:?}"));
+                continue;
+            }
+            let inflated = inflate_whole(&stream.content, MAX_DECODED, is_white);
+            if inflated.as_deref() != Some(&clean[..]) || !stream.content.ends_with(&adler(&clean).to_be_bytes()) {
+                wrong.push(format!("{case}: the stream does not inflate to the cleaned JPEG"));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// Fast still re-encodes a JPEG a scanner stored under Flate: it is
+    /// cleaned and stored bare first, and stored compressed only after.
+    #[test]
+    fn fast_still_reencodes_a_jpeg_found_under_flate() {
+        let (bytes, id) = pdf_with_picture(128, 612, |_| dictionary! { "ColorSpace" => name("DeviceRGB"),
+            "Filter" => vec![name("FlateDecode"), name("DCTDecode")] }, deflated(&with_exif(&noise_jpeg(3, 128))));
+        let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out.images_rewritten, 1, "the picture was not re-encoded");
+        assert!(!has(&out.data, b"GPS 33.4484N"), "the EXIF survived");
+        let (stream, filter, _) = picture_entries(&out.data, id);
+        let jpeg = match filter {
+            Some(Object::Name(n)) if n == b"DCTDecode" => Some(stream.content),
+            Some(f) if f == Object::from(vec![name("FlateDecode"), name("DCTDecode")]) => inflate_whole(&stream.content, MAX_DECODED, is_white),
+            other => panic!("the picture ended under /Filter {other:?}"),
+        };
+        let jpeg = jpeg.expect("the stored bytes do not undo through the /Filter they are under");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]), "the stored bytes under /Filter are not a JPEG");
+        assert!(jpeg != noise_jpeg(3, 128) && jpeg != with_exif(&noise_jpeg(3, 128)), "the picture was not re-encoded");
+    }
+
+    /// A small JPEG under Flate is stored bare when bare is smaller, its own
+    /// parameters kept.
+    #[test]
+    fn a_small_jpeg_found_under_compression_is_stored_bare() {
+        let own = dictionary! { "ColorTransform" => 0 };
+        let (bytes, id) = pdf_with_picture(1, 612, |_| dictionary! { "ColorSpace" => name("DeviceRGB"),
+            "Filter" => vec![name("FlateDecode"), name("DCTDecode")], "DecodeParms" => vec![Object::Null, own.clone().into()] },
+            deflated(&jpeg_with_exif()));
+        let out = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{e}"));
+        let (stream, filter, params) = picture_entries(&out.data, id);
+        assert_eq!(stream.content, SCAN_ONLY);
+        assert_eq!(filter, Some(name("DCTDecode")));
+        assert_eq!(params, Some(own.into()));
+    }
+
+    /// A JPEG's own /DecodeParms may be given by reference, alone or as the
+    /// last entry of an array. Dropped, a /ColorTransform 0 went with it and
+    /// the picture's colours changed.
+    #[test]
+    fn a_jpegs_own_parameters_given_by_reference_are_kept() {
+        let builds: [(&str, Build, Vec<u8>); 3] = [
+            ("alone", |d| dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"),
+                "DecodeParms" => Object::Reference(d.add_object(dictionary! { "ColorTransform" => 0 })) }, jpeg_with_exif()),
+            ("last_of_an_array", |d| dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => vec![name("FlateDecode"), name("DCTDecode")],
+                "DecodeParms" => vec![Object::Null, Object::Reference(d.add_object(dictionary! { "ColorTransform" => 0 }))] }, deflated(&jpeg_with_exif())),
+            ("value_by_reference", |d| dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"),
+                "DecodeParms" => dictionary! { "ColorTransform" => Object::Reference(d.add_object(0)) } }, jpeg_with_exif()),
+        ];
+        let mut wrong = Vec::new();
+        for (case, build, stored) in builds {
+            let (bytes, id) = pdf_with_picture(1, 612, build, stored);
+            let out = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let doc = Document::load_mem(&out.data).unwrap();
+            let stream = doc.get_object(id).unwrap().as_stream().unwrap();
+            let transform = stream.dict.get(b"DecodeParms").ok()
+                .and_then(|p| doc.dereference(p).ok()).and_then(|(_, p)| p.as_dict().ok())
+                .and_then(|p| p.get(b"ColorTransform").ok()).and_then(|t| doc.dereference(t).ok()).and_then(|(_, t)| t.as_i64().ok());
+            if stream.content != SCAN_ONLY || transform != Some(0) {
+                wrong.push(format!("{case}: /DecodeParms {:?}", stream.dict.get(b"DecodeParms").ok()));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// A stream of data a fixture adds, and the entries the page and the
+    /// catalog get to name it.
+    type Placed = (ObjectId, lopdf::Dictionary, lopdf::Dictionary);
+    type Place = fn(&mut Document) -> Placed;
+
+    /// A one-page PDF holding the stream `place` adds, its page drawing
+    /// `PLAIN_CONTENT` or, with `drawn`, that stream as its /Contents.
+    fn holding_data(place: Place, drawn: bool) -> Vec<u8> {
+        let mut doc = Document::with_version("1.7");
+        let (data, mut page, entries) = place(&mut doc);
+        let contents = if drawn { data } else { doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, PLAIN_CONTENT.to_vec()))) };
+        page.set("Contents", Object::Reference(contents));
+        one_page(&mut doc, page, dictionary! { "MediaBox" => rect(612, 792) });
+        let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let catalog = doc.get_object_mut(root).unwrap().as_dict_mut().unwrap();
+        for (key, value) in entries.iter() {
+            catalog.set(key.clone(), value.clone());
+        }
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// Each stream of data, holding what an inline JPEG opens with, does
+    /// not refuse Strip in the place it holds data, and does when the same
+    /// stream is also a page's content.
+    fn data_read_only_when_drawn(cases: &[(&str, Place)]) {
+        let mut wrong = Vec::new();
+        for (case, place) in cases {
+            if let Err(e) = rewrite(&holding_data(*place, false), Mode::Strip, 0.0, 0.0, 0, None) {
+                wrong.push(format!("{case}: refused: {e}"));
+            }
+            if rewrite(&holding_data(*place, true), Mode::Strip, 0.0, 0.0, 0, None).is_ok() {
+                wrong.push(format!("{case}: drawn as page content, Strip reported success"));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// XFA packets with a logo in base64, where `BI/` falls in the text, and
+    /// text that reads as an inline JPEG's dictionary.
+    const XFA_WITH_BASE64: &[u8] =
+        b"<?xml version=\"1.0\"?><template><field><value><image contentType=\"image/png\">iVBORw0KGgoAAAANSUhEUgABI/W8AAAAfFcSJAAAA</image></value><toolTip>BI /W 1 /F /DCT ID</toolTip></field></template>";
+
+    fn xfa_stream(doc: &mut Document) -> ObjectId {
+        doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, XFA_WITH_BASE64.to_vec())))
+    }
+
+    /// An AcroForm's /XFA holds XML that viewers parse as XML, never as
+    /// content; LiveCycle and AEM forms embed pictures in it as base64, whose
+    /// alphabet holds B, I and /. Such a form was refused.
+    #[test]
+    fn an_xfa_form_is_not_read_as_content_unless_drawn() {
+        data_read_only_when_drawn(&[
+            ("xfa_stream", |d| {
+                let xfa = xfa_stream(d);
+                (xfa, dictionary! {}, dictionary! { "AcroForm" => dictionary! { "Fields" => Object::Array(vec![]), "XFA" => Object::Reference(xfa) } })
+            }),
+            ("xfa_array_of_packets", |d| {
+                let (preamble, template) = (d.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, b"<xdp:xdp>".to_vec()))), xfa_stream(d));
+                let packets = vec![Object::string_literal("preamble"), Object::Reference(preamble), Object::string_literal("template"), Object::Reference(template)];
+                (template, dictionary! {}, dictionary! { "AcroForm" => dictionary! { "Fields" => Object::Array(vec![]), "XFA" => packets } })
+            }),
+            ("xfa_array_and_form_by_reference", |d| {
+                let template = xfa_stream(d);
+                let packets = d.add_object(vec![Object::string_literal("template"), Object::Reference(template)]);
+                let form = d.add_object(dictionary! { "Fields" => Object::Array(vec![]), "XFA" => Object::Reference(packets) });
+                (template, dictionary! {}, dictionary! { "AcroForm" => Object::Reference(form) })
+            }),
+        ]);
+    }
+
+    /// Mesh vertex data that holds an inline JPEG's dictionary.
+    const MESH_DATA: &[u8] = b"\x00\x10\x7f\x03 BI /W 1 /F /DCT ID \x01\x02\xfe\x80";
+
+    fn mesh_shading(doc: &mut Document, kind: Object) -> Placed {
+        let shading = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {
+            "ShadingType" => kind, "ColorSpace" => name("DeviceRGB"), "BitsPerCoordinate" => 8, "BitsPerComponent" => 8,
+            "BitsPerFlag" => 8, "VerticesPerRow" => 2, "Decode" => vec![0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()],
+        }, MESH_DATA.to_vec())));
+        (shading, dictionary! { "Resources" => dictionary! { "Shading" => dictionary! { "Sh0" => Object::Reference(shading) } } }, dictionary! {})
+    }
+
+    /// Shadings of types 4 to 7 are streams of binary vertex data, often
+    /// megabytes, written by matplotlib, cairo, Illustrator and Mathematica.
+    #[test]
+    fn a_mesh_shading_is_not_read_as_content_unless_drawn() {
+        data_read_only_when_drawn(&[
+            ("free_form_triangles", |d| mesh_shading(d, 4.into())),
+            ("lattice_triangles", |d| mesh_shading(d, 5.into())),
+            ("coons_patches", |d| mesh_shading(d, 6.into())),
+            ("tensor_patches", |d| mesh_shading(d, 7.into())),
+            ("type_by_reference", |d| {
+                let kind = d.add_object(6);
+                mesh_shading(d, Object::Reference(kind))
+            }),
+        ]);
+    }
+
+    fn data_stream(doc: &mut Document, dict: lopdf::Dictionary) -> ObjectId {
+        doc.add_object(Object::Stream(lopdf::Stream::new(dict, MESH_DATA.to_vec())))
+    }
+
+    fn halftone(doc: &mut Document, kind: i64) -> Placed {
+        let screen = data_stream(doc, dictionary! { "Type" => name("Halftone"), "HalftoneType" => kind, "Width" => 4, "Height" => 4,
+            "Width2" => 2, "Height2" => 2, "Xsquare" => 2, "Ysquare" => 2 });
+        let state = doc.add_object(dictionary! { "Type" => name("ExtGState"), "HT" => Object::Reference(screen) });
+        (screen, dictionary! { "Resources" => dictionary! { "ExtGState" => dictionary! { "GS0" => Object::Reference(state) } } }, dictionary! {})
+    }
+
+    /// 3D artwork, sounds, threshold-array halftones and the certificates,
+    /// OCSP responses, CRLs and timestamps of a document security store are
+    /// binary data, never content.
+    #[test]
+    fn three_d_sound_halftone_and_validation_data_are_not_read_as_content_unless_drawn() {
+        data_read_only_when_drawn(&[
+            ("three_d_artwork", |d| {
+                let art = data_stream(d, dictionary! { "Type" => name("3D"), "Subtype" => name("U3D") });
+                let annot = d.add_object(dictionary! { "Type" => name("Annot"), "Subtype" => name("3D"), "Rect" => rect(10, 10), "3DD" => Object::Reference(art) });
+                (art, dictionary! { "Annots" => vec![Object::Reference(annot)] }, dictionary! {})
+            }),
+            ("typed_sound", |d| {
+                let sound = data_stream(d, dictionary! { "Type" => name("Sound"), "R" => 8000 });
+                (sound, dictionary! { "SQUINTSound" => Object::Reference(sound) }, dictionary! {})
+            }),
+            ("sound_of_an_annotation", |d| {
+                let sound = data_stream(d, dictionary! { "R" => 8000 });
+                let annot = d.add_object(dictionary! { "Type" => name("Annot"), "Subtype" => name("Sound"), "Rect" => rect(10, 10), "Sound" => Object::Reference(sound) });
+                (sound, dictionary! { "Annots" => vec![Object::Reference(annot)] }, dictionary! {})
+            }),
+            ("halftone_type_6", |d| halftone(d, 6)),
+            ("halftone_type_10", |d| halftone(d, 10)),
+            ("halftone_type_16", |d| halftone(d, 16)),
+            ("security_store_certificate", |d| {
+                let cert = data_stream(d, dictionary! {});
+                (cert, dictionary! {}, dictionary! { "DSS" => dictionary! { "Certs" => vec![Object::Reference(cert)] } })
+            }),
+            ("security_store_ocsp_and_crl", |d| {
+                let (ocsp, crl) = (data_stream(d, dictionary! {}), data_stream(d, dictionary! {}));
+                let store = d.add_object(dictionary! { "OCSPs" => vec![Object::Reference(ocsp)], "CRLs" => vec![Object::Reference(crl)] });
+                (crl, dictionary! {}, dictionary! { "DSS" => Object::Reference(store) })
+            }),
+            ("security_store_validation_entry", |d| {
+                let (cert, stamp) = (data_stream(d, dictionary! {}), data_stream(d, dictionary! {}));
+                let certs = d.add_object(vec![Object::Reference(cert)]);
+                let entry = d.add_object(dictionary! { "Cert" => Object::Reference(certs), "TS" => Object::Reference(stamp) });
+                let store = dictionary! { "VRI" => dictionary! { "0A1B2C" => Object::Reference(entry) } };
+                (cert, dictionary! {}, dictionary! { "DSS" => store })
+            }),
+        ]);
+    }
+
+    /// LZW codes of the widths given, packed most significant bit first.
+    fn lzw_packed(codes: &[(usize, usize)]) -> Vec<u8> {
+        let bits: Vec<bool> = codes.iter().flat_map(|&(code, width)| (0..width).rev().map(move |b| (code >> b) & 1 == 1)).collect();
+        bits.chunks(8).map(|byte| byte.iter().enumerate().fold(0u8, |acc, (k, &bit)| acc | (u8::from(bit) << (7 - k)))).collect()
+    }
+
+    /// `data` LZW-coded with no clear code at all: once the table holds
+    /// 4096 codes it stops growing and the codes stay 12 bits wide. Each
+    /// code's width is the one a reader holds when it comes to it.
+    fn lzw_without_clears(data: &[u8], early: usize) -> Vec<(usize, usize)> {
+        let mut table: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+        let mut codes = Vec::new();
+        let mut width = 9;
+        let mut emit = |codes: &mut Vec<(usize, usize)>, code: usize| {
+            codes.push((code, width));
+            let read_table = (codes.len() - 1).min(4096 - 258);
+            if width < 12 && 258 + read_table + early >= 1 << width {
+                width += 1;
+            }
+        };
+        let mut word: Vec<u8> = Vec::new();
+        for &byte in data {
+            let longer = [&word[..], &[byte]].concat();
+            if longer.len() == 1 || table.contains_key(&longer) {
+                word = longer;
+                continue;
+            }
+            emit(&mut codes, if word.len() == 1 { usize::from(word[0]) } else { table[&word] });
+            if 258 + table.len() < 4096 {
+                table.insert(longer, 258 + table.len());
+            }
+            word = vec![byte];
+        }
+        emit(&mut codes, if word.len() == 1 { usize::from(word[0]) } else { table[&word] });
+        emit(&mut codes, 257);
+        codes
+    }
+
+    /// The end of LZW data where a code would start, with only zero bits
+    /// left, ends it as an end-of-data code does: pdf.js and MuPDF stop
+    /// there. An invalid code, a first code after a clear that the table
+    /// does not hold, bits that are not padding, and anything but white
+    /// space after an end-of-data code are still refused.
+    #[test]
+    fn lzw_ends_where_its_data_does() {
+        let text = b"q 1 0 0 1 0 0 cm 0 0 10 10 re f Q".to_vec();
+        let literal = |data: &[u8]| -> Vec<(usize, usize)> { data.iter().map(|b| (usize::from(*b), 9)).collect() };
+        let clear = [(256usize, 9usize)];
+        let cut = lzw_packed(&[&clear[..], &literal(&text)].concat());
+        assert_eq!(lzw_whole(&cut, 1, MAX_DECODED).as_deref(), Some(&text[..]), "data cut after its last code");
+        let ended = lzw_packed(&[&clear[..], &literal(&text), &[(257, 9)]].concat());
+        assert_ne!((clear.len() + text.len() + 1) * 9 % 8, 0, "test premise: the end-of-data code ends inside a byte");
+        assert_eq!(lzw_whole(&[&ended[..], b"\r\n"].concat(), 1, MAX_DECODED).as_deref(), Some(&text[..]), "end-of-data code, then white space");
+        let mut state = 0x2545_F491u32;
+        let long: Vec<u8> = (0..60_000).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            b"q Q cm re f BT ET Tj "[(state >> 24) as usize % 21]
+        }).collect();
+        for early in [0, 1] {
+            let codes = lzw_without_clears(&long, early);
+            assert!(codes.iter().filter(|(_, width)| *width == 12).count() > 4096, "test premise: the table fills and coding goes on");
+            assert_eq!(lzw_whole(&lzw_packed(&codes), early, MAX_DECODED).as_deref(), Some(&long[..]), "EarlyChange {early}: a full table with no clear code");
+        }
+        let refused: [(&str, Vec<u8>); 4] = [
+            ("garbage_after_the_end", [&ended[..], b"x"].concat()),
+            ("an_invalid_code", lzw_packed(&[&clear[..], &literal(b"q"), &[(400, 9)], &literal(b" Q")].concat())),
+            ("a_first_code_the_table_does_not_hold", lzw_packed(&[&clear[..], &[(258, 9)], &literal(b"q Q")].concat())),
+            ("bits_left_that_are_not_padding", {
+                let mut dirty = cut.clone();
+                *dirty.last_mut().unwrap() |= 1;
+                dirty
+            }),
+        ];
+        assert_ne!(cut.len() * 8 - (clear.len() + text.len()) * 9, 0, "test premise: the cut data ends in padding bits");
+        for (case, stored) in refused {
+            assert_eq!(lzw_whole(&stored, 1, MAX_DECODED), None, "{case}");
+        }
+    }
+
+    /// An attached file is never read or changed, in any mode, even when its
+    /// stream names a JPEG or JPEG 2000 filter or calls itself a picture.
+    #[test]
+    fn an_attached_file_stored_as_a_picture_is_not_changed() {
+        let jpx = jp2_with(&[jp2_box_bytes(b"xml ", b"<exif:GPSLatitude>SQUINT-CANARY-GPS</exif:GPSLatitude>")], &codestream(&[], &[]));
+        let cases: [(&str, lopdf::Dictionary, Vec<u8>); 4] = [
+            ("typed_jpeg", dictionary! { "Type" => name("EmbeddedFile"), "Filter" => name("DCTDecode") }, jpeg_with_exif()),
+            ("untyped_jpeg", dictionary! { "Filter" => name("DCTDecode") }, jpeg_with_exif()),
+            ("jpeg_2000", dictionary! { "Type" => name("EmbeddedFile"), "Filter" => name("JPXDecode") }, jpx),
+            ("calling_itself_a_picture", dictionary! { "Type" => name("EmbeddedFile"), "Subtype" => name("Image"), "Width" => 128, "Height" => 128,
+                "ColorSpace" => name("DeviceRGB"), "BitsPerComponent" => 8, "Filter" => name("DCTDecode") }, with_exif(&noise_jpeg(3, 128))),
+        ];
+        let mut wrong = Vec::new();
+        for (case, dict, body) in cases {
+            let mut file = None;
+            let bytes = pdf_with_filespecs(|d| {
+                let id = d.add_object(Object::Stream(lopdf::Stream::new(dict.clone(), body.clone())));
+                file = Some(id);
+                vec![filespec(d, dictionary! { "F" => Object::Reference(id) })]
+            });
+            let file = file.unwrap();
+            let before = stream_in(&bytes, file);
+            for mode in [Mode::Strip, Mode::Fast, Mode::Quality] {
+                match rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)) {
+                    Err(e) => wrong.push(format!("{case}: {mode:?}: {e}")),
+                    Ok(out) => {
+                        let after = stream_in(&out.data, file);
+                        if after.content != body || format!("{:?}", after.dict) != format!("{:?}", before.dict) {
+                            wrong.push(format!("{case}: {mode:?} changed the attached file, {} bytes to {}", body.len(), after.content.len()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// An ICC profile's /N may be given by reference, and a picture tagged
+    /// with such a profile is still re-encoded.
+    #[test]
+    fn fast_reads_a_profiles_component_count_given_by_reference() {
+        let (bytes, id) = pdf_with_picture(128, 612, |d| {
+            let count = d.add_object(3);
+            let profile = d.add_object(Object::Stream(lopdf::Stream::new(dictionary! { "N" => Object::Reference(count) }, vec![])));
+            dictionary! { "ColorSpace" => vec![name("ICCBased"), Object::Reference(profile)], "Filter" => name("DCTDecode") }
+        }, noise_jpeg(3, 128));
+        let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out.images_rewritten, 1, "the picture was not re-encoded");
+        assert!(stream_in(&out.data, id).content != noise_jpeg(3, 128), "the stream did not change");
     }
 }
