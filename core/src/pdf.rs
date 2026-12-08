@@ -236,7 +236,7 @@ fn colour_components(doc: &Document, space: &Object) -> Option<usize> {
                 Object::Stream(stream) => &stream.dict,
                 _ => return None,
             };
-            match dict.get(b"N").ok()?.as_i64().ok()? {
+            match followed(doc, dict, b"N")?.as_i64().ok()? {
                 1 => Some(1),
                 3 => Some(3),
                 _ => None,
