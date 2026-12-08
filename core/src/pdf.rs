@@ -3930,7 +3930,7 @@ mod tests {
         ] {
             let stored = encoder.encode(&data).unwrap();
             assert_eq!(lzw_whole(&stored, early, MAX_DECODED).as_deref(), Some(&data[..]), "EarlyChange {early}");
-            assert_eq!(lzw_whole(&stored, 1 - early, MAX_DECODED).as_deref() == Some(&data[..]), false, "read with the other EarlyChange");
+            assert!(lzw_whole(&stored, 1 - early, MAX_DECODED).as_deref() != Some(&data[..]), "read with the other EarlyChange");
         }
     }
 
@@ -4538,6 +4538,15 @@ mod tests {
         assert!(rewrite(&cut, Mode::Strip, 0.0, 0.0, 0, None).is_err(), "Strip reported success");
     }
 
+    /// Entries for a picture, given the document to add objects to.
+    type Build = fn(&mut Document) -> lopdf::Dictionary;
+    /// Entries for a picture, given the document and the dictionary of a
+    /// stream it is to hold.
+    type MaskedBuild = fn(&mut Document, lopdf::Dictionary) -> lopdf::Dictionary;
+    /// A case name, the picture's /Filter and /DecodeParms, the bytes stored,
+    /// and the /DecodeParms expected after Strip.
+    type StoredCase = (&'static str, Object, Option<Object>, Vec<u8>, Option<Object>);
+
     /// `jpeg` with an EXIF segment naming a place placed after its
     /// start-of-image marker.
     fn with_exif(jpeg: &[u8]) -> Vec<u8> {
@@ -4554,7 +4563,7 @@ mod tests {
     fn a_jpeg_that_does_not_say_it_is_a_picture_loses_its_exif() {
         let untyped = || dictionary! { "Width" => 1, "Height" => 1, "ColorSpace" => name("DeviceGray"), "BitsPerComponent" => 8,
             "Filter" => name("DCTDecode") };
-        let builds: [(&str, fn(&mut Document, lopdf::Dictionary) -> lopdf::Dictionary); 3] = [
+        let builds: [(&str, MaskedBuild); 3] = [
             ("soft_mask", |d, mask| {
                 let mask = stream_of(d, mask, &jpeg_with_exif());
                 dictionary! { "ColorSpace" => name("DeviceRGB"), "SMask" => mask }
@@ -4675,7 +4684,7 @@ mod tests {
             let codes: Vec<u16> = data.chunks(200).flat_map(|run| [&[256][..], &literal_codes(run)].concat()).chain([257]).collect();
             lzw_codes(&codes)
         };
-        let cases: Vec<(&str, Object, Option<Object>, Vec<u8>, Option<Object>)> = vec![
+        let cases: Vec<StoredCase> = vec![
             ("flate", vec![name("FlateDecode"), name("DCTDecode")].into(), None, deflated(&jpeg), None),
             ("flate_with_own_parameters", vec![name("FlateDecode"), name("DCTDecode")].into(),
                 Some(vec![Object::Null, own().into()].into()), deflated(&jpeg), Some(vec![Object::Null, own().into()].into())),
@@ -4746,7 +4755,7 @@ mod tests {
     /// the picture's colours changed.
     #[test]
     fn a_jpegs_own_parameters_given_by_reference_are_kept() {
-        let builds: [(&str, fn(&mut Document) -> lopdf::Dictionary, Vec<u8>); 3] = [
+        let builds: [(&str, Build, Vec<u8>); 3] = [
             ("alone", |d| dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"),
                 "DecodeParms" => Object::Reference(d.add_object(dictionary! { "ColorTransform" => 0 })) }, jpeg_with_exif()),
             ("last_of_an_array", |d| dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => vec![name("FlateDecode"), name("DCTDecode")],
