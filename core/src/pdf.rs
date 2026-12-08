@@ -729,64 +729,144 @@ pub fn rewrite(
     })
 }
 
-/// Refuse, for Strip, a document that draws a picture inline in a content
-/// stream (`BI` … `ID` … `EI`, ISO 32000-1 8.9.7), whatever its filter. An
-/// inline JPEG, JPEG 2000 or JBIG2 picture carries its metadata inside its
-/// data, where nothing here reaches, and readers do not agree on where an
-/// inline picture's data ends.
+/// Refuse, for Strip, a document that draws a picture inline (`BI` … `ID`
+/// … `EI`, ISO 32000-1 8.9.7) under a filter that can carry metadata inside
+/// the picture's data: DCTDecode, JPXDecode, JBIG2Decode, or any filter
+/// that is not one of `SAMPLE_FILTERS`. A picture under none of those
+/// holds its samples and nothing else.
 ///
-/// A stream drawn as content (`content_streams`) that cannot be decoded, or
-/// read as content syntax up to its first `BI`, is refused too, since an
-/// inline picture in it could not be ruled out. A drawn role outweighs what
-/// the stream's own dictionary says it is.
-///
-/// Every other stream, unless it is known to hold something else
-/// (`not_content`), may still be drawn by a reader in a way not listed
-/// there, and readers pass over syntax errors in content and read on. So
-/// it is not tokenized: one that decodes refuses the document when its
-/// bytes anywhere hold what an inline picture opens with
-/// (`opens_inline_picture`). One that does not decode is passed over, a
-/// JBIG2 picture among them, whatever its /Subtype: `decoded` does not
-/// undo JBIG2Decode. Its globals are known (`not_content`).
+/// Every stream drawn as content (`content_streams`) is searched, whatever
+/// its own dictionary says it is, and refuses the document when it cannot
+/// be decoded. Every other stream that decodes is searched too, unless it
+/// is known to hold something else (`not_content`), since a reader may
+/// draw it in a way not listed there. One that does not decode is passed
+/// over, a JBIG2 picture among them: `decoded` does not undo JBIG2Decode.
 fn refuse_inline_pictures(doc: &Document) -> Result<(), Error> {
     let drawn = content_streams(doc);
     let known = not_content(doc);
-    let inline = || {
-        Error::Decode(
-            "a page of this PDF draws a picture inline, which squint cannot look inside, so its metadata cannot be shown to be removed".into(),
-        )
-    };
     for (id, object) in &doc.objects {
         let Object::Stream(stream) = object else { continue };
-        if drawn.contains(id) {
-            match decoded(doc, stream).ok_or(()).and_then(|data| draws_inline(&data)) {
-                Ok(true) => return Err(inline()),
-                Err(()) => {
-                    return Err(Error::Decode(
-                        "a content stream in this PDF could not be read to its end, so a picture drawn inline in it cannot be shown to be free of metadata".into(),
-                    ))
-                }
-                Ok(false) => {}
+        if !drawn.contains(id) && known.contains(id) {
+            continue;
+        }
+        match decoded(doc, stream) {
+            Some(data) if draws_compressed_inline(&data) => {
+                return Err(Error::Decode(
+                    "a page of this PDF draws a picture inline stored as JPEG, JPEG 2000, JBIG2 or a format squint does not know, which squint cannot look inside, so its metadata cannot be shown to be removed".into(),
+                ))
             }
-        } else if !known.contains(id) && decoded(doc, stream).is_some_and(|data| opens_inline_picture(&data)) {
-            return Err(inline());
+            None if drawn.contains(id) => {
+                return Err(Error::Decode(
+                    "a content stream in this PDF could not be read to its end, so a picture drawn inline in it cannot be shown to be free of metadata".into(),
+                ))
+            }
+            _ => {}
         }
     }
     Ok(())
 }
 
-/// Whether `data` anywhere holds `BI`, then white space and comments or
-/// none, then `/` or `ID`: what an inline picture opens with, since the
-/// first thing after `BI` that a reader takes is a key of the picture's
-/// dictionary or the `ID` that ends it. What comes before `BI` is not read,
-/// because a reader may take a run such as `cmBI` to end in the operator.
-fn opens_inline_picture(data: &[u8]) -> bool {
+/// The filters that only unpack samples, by full and abbreviated name (ISO
+/// 32000-1 Table 6 and Table 94).
+const SAMPLE_FILTERS: [&[u8]; 12] = [
+    b"FlateDecode", b"Fl", b"LZWDecode", b"LZW", b"RunLengthDecode", b"RL", b"ASCIIHexDecode", b"AHx", b"ASCII85Decode",
+    b"A85", b"CCITTFaxDecode", b"CCF",
+];
+
+/// The most bytes from a `BI` that its dictionary is read through, which
+/// keeps a stream holding many `BI /` from being read over and over to its
+/// end. A real inline dictionary, an Indexed colour table among its
+/// entries, is a few hundred bytes.
+const INLINE_DICTIONARY_LIMIT: usize = 16 * 1024;
+
+/// Whether `data` holds an inline picture's dictionary naming a filter
+/// other than `SAMPLE_FILTERS` (`inline_filter_refused`). The bytes are not
+/// read as content syntax: every `BI` followed by white space and comments
+/// or none, then `/`, is tried, whatever byte comes before it (pdf.js takes
+/// `cmBI` to end in the operator), after syntax a reader passes over, and
+/// inside another inline picture's data, since readers do not agree on
+/// where that data ends.
+fn draws_compressed_inline(data: &[u8]) -> bool {
     data.windows(2).enumerate().any(|(i, pair)| {
         pair == b"BI" && {
-            let next = &data[skip_space(data, i + 2)..];
-            next.starts_with(b"/") || next.starts_with(b"ID")
+            let window = &data[..data.len().min(i + INLINE_DICTIONARY_LIMIT)];
+            inline_filter_refused(window, skip_space(window, i + 2)) == Some(true)
         }
     })
+}
+
+/// Read an inline picture's dictionary from `i`: name keys and their values
+/// up to the `ID` that ends it. `None` when it does not read that way, so
+/// is not a dictionary; otherwise whether any /F or /Filter entry is other
+/// than a name or array of names from `SAMPLE_FILTERS` (a reference, a
+/// number, another filter). An inline dictionary cannot hold a reference,
+/// but pdf.js follows one.
+fn inline_filter_refused(data: &[u8], mut i: usize) -> Option<bool> {
+    if data.get(i) != Some(&b'/') {
+        return None;
+    }
+    let mut refused = false;
+    loop {
+        i = skip_space(data, i);
+        if data.get(i) != Some(&b'/') {
+            return (data[i..regular_end(data, i)] == *b"ID").then_some(refused);
+        }
+        let key_end = regular_end(data, i + 1);
+        let start = skip_space(data, key_end);
+        let end = value_end(data, start, 0)?;
+        if matches!(&unescaped_name(&data[i + 1..key_end])[..], b"F" | b"Filter") {
+            refused |= !sample_filters_only(&data[start..end]);
+        }
+        i = end;
+    }
+}
+
+/// Whether a filter value is a name, or an array of names, all of them
+/// `SAMPLE_FILTERS`.
+fn sample_filters_only(value: &[u8]) -> bool {
+    let is_sample = |raw: &[u8]| SAMPLE_FILTERS.contains(&&unescaped_name(raw)[..]);
+    match value.first() {
+        Some(b'/') => is_sample(&value[1..]),
+        Some(b'[') => {
+            let mut i = 1;
+            loop {
+                i = skip_space(value, i);
+                match value.get(i) {
+                    Some(b']') => return true,
+                    Some(b'/') => {
+                        let end = regular_end(value, i + 1);
+                        if !is_sample(&value[i + 1..end]) {
+                            return false;
+                        }
+                        i = end;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+/// A name's characters with each `#` and two hex digits replaced by the
+/// byte they stand for (ISO 32000-1 7.3.5).
+fn unescaped_name(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while let Some(&b) = raw.get(i) {
+        let hex = raw.get(i + 1..i + 3).filter(|h| h.iter().all(u8::is_ascii_hexdigit));
+        match hex.and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()) {
+            Some(byte) if b == b'#' => {
+                out.push(byte);
+                i += 3;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Streams known to hold something other than content: attached files
@@ -993,36 +1073,6 @@ fn is_regular(b: u8) -> bool {
     !is_white(b) && !is_delimiter(b)
 }
 
-/// Whether content stream `data` draws a picture inline: whether a `BI`
-/// operator comes before its end, read as content syntax (ISO 32000-1 7.2,
-/// 8.9.7). Strings, comments, names, and the arrays and dictionaries that
-/// operators take, are passed over whole, so a `BI` inside one is not an
-/// operator. Nothing past the first `BI` is read, so an inline picture's
-/// data never is.
-///
-/// `Err` when the data before the first `BI` is not content syntax, or
-/// holds a run of regular characters other than `BI` that contains it:
-/// pdf.js ends a run where an operator it knows stops being one, and reads
-/// a number up to its last digit, so it takes `cmBI` and `1BI` to end in
-/// the operator `BI`.
-fn draws_inline(data: &[u8]) -> Result<bool, ()> {
-    let mut i = 0;
-    loop {
-        i = skip_space(data, i);
-        let Some(&first) = data.get(i) else { return Ok(false) };
-        if !is_regular(first) {
-            i = operand_end(data, i, 0).ok_or(())?;
-            continue;
-        }
-        let end = regular_end(data, i);
-        match &data[i..end] {
-            b"BI" => return Ok(true),
-            word if word.windows(2).any(|w| w == b"BI") => return Err(()),
-            _ => i = end,
-        }
-    }
-}
-
 /// Past white space and comments from `i`.
 fn skip_space(data: &[u8], mut i: usize) -> usize {
     loop {
@@ -1045,10 +1095,12 @@ fn regular_end(data: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Where the operand that opens with the delimiter at `i` ends: a name, a
-/// literal or hex string, an array or a dictionary. `None` for anything
-/// else, and for an array or dictionary nested past 32 levels.
-fn operand_end(data: &[u8], i: usize, depth: usize) -> Option<usize> {
+/// Where the object that starts at `i` ends: a name, a literal or hex
+/// string, an array, a dictionary, a reference (`5 0 R`), a brace, or a run
+/// of regular characters (a number, `true`, `null`, or a word pdf.js would
+/// take as a command). `None` for anything else, and for an array or
+/// dictionary nested past 32 levels.
+fn value_end(data: &[u8], i: usize, depth: usize) -> Option<usize> {
     if depth > 32 {
         return None;
     }
@@ -1061,29 +1113,35 @@ fn operand_end(data: &[u8], i: usize, depth: usize) -> Option<usize> {
             data[i + 1..close].iter().all(|b| b.is_ascii_hexdigit() || is_white(*b)).then_some(close + 1)
         }
         b'[' => elements_end(data, i + 1, b"]", depth),
+        b'{' | b'}' => Some(i + 1),
+        b if is_regular(b) => {
+            let end = regular_end(data, i);
+            Some(reference_end(data, i, end).unwrap_or(end))
+        }
         _ => None,
     }
 }
 
+/// Where a reference ends whose object number is `data[start..end]`: two
+/// unsigned integers, then `R`.
+fn reference_end(data: &[u8], start: usize, end: usize) -> Option<usize> {
+    let digits = |from: usize, to: usize| to > from && data[from..to].iter().all(u8::is_ascii_digit);
+    let generation = skip_space(data, end);
+    let generation_end = regular_end(data, generation);
+    let r = skip_space(data, generation_end);
+    let r_end = regular_end(data, r);
+    (digits(start, end) && digits(generation, generation_end) && data[r..r_end] == *b"R").then_some(r_end)
+}
+
 /// Where an array or dictionary whose elements start at `i` ends, just past
-/// `close`. Every element must be an operand: a number, `true`, `false`,
-/// `null`, or what `operand_end` reads.
+/// `close`, every element read by `value_end`.
 fn elements_end(data: &[u8], mut i: usize, close: &[u8], depth: usize) -> Option<usize> {
     loop {
         i = skip_space(data, i);
         if data.get(i..)?.starts_with(close) {
             return Some(i + close.len());
         }
-        if !is_regular(*data.get(i)?) {
-            i = operand_end(data, i, depth + 1)?;
-            continue;
-        }
-        let end = regular_end(data, i);
-        let word = &data[i..end];
-        if !(is_number(word) || matches!(word, b"true" | b"false" | b"null")) {
-            return None;
-        }
-        i = end;
+        i = value_end(data, i, depth + 1)?;
     }
 }
 
@@ -1106,15 +1164,6 @@ fn string_end(data: &[u8], i: usize) -> Option<usize> {
         }
         j += 1;
     }
-}
-
-/// Whether a token is a number: an optional sign, then digits with at most
-/// one decimal point among them.
-fn is_number(word: &[u8]) -> bool {
-    let digits = word.strip_prefix(b"+").or_else(|| word.strip_prefix(b"-")).unwrap_or(word);
-    digits.iter().any(u8::is_ascii_digit)
-        && digits.iter().all(|b| b.is_ascii_digit() || *b == b'.')
-        && digits.iter().filter(|b| **b == b'.').count() <= 1
 }
 
 /// Draw a picture smaller, through the same filter every other cap here uses.
@@ -6180,7 +6229,7 @@ mod tests {
         bytes
     }
 
-    /// Each stream of data, holding what an inline picture opens with, does
+    /// Each stream of data, holding what an inline JPEG opens with, does
     /// not refuse Strip in the place it holds data, and does when the same
     /// stream is also a page's content.
     fn data_read_only_when_drawn(cases: &[(&str, Place)]) {
@@ -6196,9 +6245,10 @@ mod tests {
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
-    /// XFA packets with a logo in base64, where `BI/` falls in the text.
+    /// XFA packets with a logo in base64, where `BI/` falls in the text, and
+    /// text that reads as an inline JPEG's dictionary.
     const XFA_WITH_BASE64: &[u8] =
-        b"<?xml version=\"1.0\"?><template><field><value><image contentType=\"image/png\">iVBORw0KGgoAAAANSUhEUgABI/W8AAAAfFcSJAAAA</image></value></field></template>";
+        b"<?xml version=\"1.0\"?><template><field><value><image contentType=\"image/png\">iVBORw0KGgoAAAANSUhEUgABI/W8AAAAfFcSJAAAA</image></value><toolTip>BI /W 1 /F /DCT ID</toolTip></field></template>";
 
     fn xfa_stream(doc: &mut Document) -> ObjectId {
         doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, XFA_WITH_BASE64.to_vec())))
@@ -6228,8 +6278,8 @@ mod tests {
         ]);
     }
 
-    /// Mesh vertex data that holds `BI /W`.
-    const MESH_DATA: &[u8] = b"\x00\x10\x7f\x03 BI /W \x01\x02\xfe\x80";
+    /// Mesh vertex data that holds an inline JPEG's dictionary.
+    const MESH_DATA: &[u8] = b"\x00\x10\x7f\x03 BI /W 1 /F /DCT ID \x01\x02\xfe\x80";
 
     fn mesh_shading(doc: &mut Document, kind: Object) -> Placed {
         let shading = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {
