@@ -75,7 +75,8 @@
     <li>A file it cannot read all the way through is refused, not half stripped. The original is untouched.</li>
     <li>A digitally signed PDF is refused, because stripping it would break the signature.</li>
     <li>An encrypted PDF is refused by every entry, because rewriting it would remove its password and permissions. Versions before 0.9.10 could replace a password-protected PDF with an empty file: update, and check any password-protected PDF you ran Shrink on.</li>
-    <li>Remove Location Data refuses a PDF that holds a JBIG2 picture, which most scanned documents do, or that draws a JPEG, JPEG 2000 or JBIG2 picture inline in a page. It cannot look inside those yet, so it will not call the file clean.</li>
+    <li>Remove Location Data reads every JBIG2 picture in a scanned PDF and leaves it exactly as it was. A PDF is refused if a JBIG2 picture holds a comment segment, or uses a layout squint does not read, or if a page draws a JPEG, JPEG 2000 or JBIG2 picture inline.</li>
+    <li>Remove Location Data is built for files that scanners, cameras and applications write. A PDF made on purpose to look different to squint than to a PDF viewer is outside what it can promise.</li>
     <li>Shrink to a Quality Target needs room to compare pictures. One too large to search in this Mac's memory (about 14 megapixels on 8 GB) is encoded once at the fixed quality, and the row says so. A picture under 113 pixels on its short side is refused, because the score is not reliable that small.</li>
     <li>A camera raw that would stop developing once its camera data was gone is left as it was.</li>
   </ul>
