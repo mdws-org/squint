@@ -595,15 +595,15 @@ pub fn rewrite(
     let orphaned = drop_orphaned_signatures(&mut doc, &reached, &rights);
 
     let scripts = remove_scripts(&mut doc);
-    let metadata_removed = orphaned
-        + scripts
-        + strip_document_metadata(&mut doc)
-        + strip_image_metadata(&mut doc, mode == Mode::Strip)?;
+    let document_metadata = strip_document_metadata(&mut doc);
+    let (pictures_cleaned, found_compressed) = strip_image_metadata(&mut doc, mode == Mode::Strip)?;
+    let metadata_removed = orphaned + scripts + document_metadata + pictures_cleaned;
 
     // Strip means the pixels are not touched, in a PDF as anywhere else. The
     // document's own metadata has already gone, and so has the EXIF inside its
     // JPEG pictures; their scans keep every byte they arrived with.
     if mode == Mode::Strip {
+        compress_where_smaller(&mut doc, &found_compressed);
         // An object nothing refers to any more is still written out by the
         // save, so a removed reference would leave its target (an annotation's
         // author, an editor's private data) in the file.
@@ -691,6 +691,8 @@ pub fn rewrite(
         stream.dict.remove(b"DecodeParams");
         images_rewritten += 1;
     }
+    // After re-encoding, which reads a JPEG only when it is stored bare.
+    compress_where_smaller(&mut doc, &found_compressed);
 
     // Written the way a current producer writes: the small objects packed
     // into object streams and the cross-reference table as a stream. Written
@@ -1480,7 +1482,8 @@ fn refresh_file_id(doc: &mut Document) {
 /// byte. A scanner or img2pdf stores a photograph as its whole JPEG file, GPS
 /// and camera serial included; ReportLab and qpdf wrap it in ASCII or Flate
 /// first. Outer filters are undone, each as a content stream's are
-/// (`undo_filters`), and the stripped JPEG is stored bare.
+/// (`undo_filters`), and the stripped JPEG is stored bare, or under Flate
+/// when it was found compressed and that is smaller (`compress_where_smaller`).
 ///
 /// JPEG 2000 pictures lose their XML, UUID and other non-picture boxes and
 /// their codestream comments the same way.
@@ -1498,8 +1501,9 @@ fn refresh_file_id(doc: &mut Document) {
 /// JPEG 2000 or JBIG2 filter, that carries /F or /DP: pdf.js reads those as
 /// /Filter and /DecodeParms on any stream, where the standard reads /F as an
 /// external file. Without `strict` such a stream is left as it is. Returns
-/// the number of pictures that lost metadata.
-fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error> {
+/// the number of pictures that lost metadata, and those of them that were
+/// found under a compressing filter, for `compress_where_smaller`.
+fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<(usize, Vec<ObjectId>), Error> {
     let unreadable = || Error::Decode("a picture inside this PDF could not be read, so its metadata cannot be shown to be removed".into());
     let uninspectable = |filter: &[u8]| {
         Error::Decode(format!(
@@ -1537,10 +1541,43 @@ fn strip_image_metadata(doc: &mut Document, strict: bool) -> Result<usize, Error
     }
 
     let mut stripped = 0;
+    let mut found_compressed = Vec::new();
     for (id, filters) in work {
-        stripped += usize::from(clean_picture(doc, id, &filters, strict)?);
+        if clean_picture(doc, id, &filters, strict)? {
+            stripped += 1;
+            if filters.iter().any(|f| matches!(f.as_slice(), b"FlateDecode" | b"LZWDecode" | b"RunLengthDecode")) {
+                found_compressed.push(id);
+            }
+        }
     }
-    Ok(stripped)
+    Ok((stripped, found_compressed))
+}
+
+/// Store each picture of `ids`, stored bare under its own filter, under
+/// Flate as well when that is smaller. A picture found under Flate, LZW or
+/// RunLength can be larger bare than it arrived, and the document then
+/// larger than the original. Flate goes first with no parameters, and the
+/// picture keeps its own: /DecodeParms stays absent, or becomes null and
+/// the picture's.
+fn compress_where_smaller(doc: &mut Document, ids: &[ObjectId]) {
+    for id in ids {
+        let Ok(stream) = doc.get_object_mut(*id).and_then(Object::as_stream_mut) else { continue };
+        let Ok(own @ Object::Name(_)) = stream.dict.get(b"Filter").cloned() else { continue };
+        let Some(compressed) = zlib_compressed(&stream.content).filter(|c| c.len() < stream.content.len()) else { continue };
+        stream.dict.set("Filter", vec![Object::Name(b"FlateDecode".to_vec()), own]);
+        if let Ok(params) = stream.dict.get(b"DecodeParms").cloned() {
+            stream.dict.set("DecodeParms", vec![Object::Null, params]);
+        }
+        stream.set_content(compressed);
+    }
+}
+
+/// `data` as one zlib stream at the strongest compression.
+fn zlib_compressed(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(data).ok()?;
+    encoder.finish().ok()
 }
 
 /// Remove the metadata of picture `id`, whose filters are `filters` and the
@@ -4675,6 +4712,18 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// Fast still re-encodes a JPEG a scanner stored under Flate: it is
+    /// cleaned and stored bare first, and stored compressed only after.
+    #[test]
+    fn fast_still_reencodes_a_jpeg_found_under_flate() {
+        let (bytes, id) = pdf_with_picture(128, 612, |_| dictionary! { "ColorSpace" => name("DeviceRGB"),
+            "Filter" => vec![name("FlateDecode"), name("DCTDecode")] }, deflated(&with_exif(&noise_jpeg(3, 128))));
+        let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out.images_rewritten, 1, "the picture was not re-encoded");
+        assert!(!has(&out.data, b"GPS 33.4484N"), "the EXIF survived");
+        assert!(stream_in(&out.data, id).content.len() < bytes.len(), "test premise");
     }
 
     /// A small JPEG under Flate is stored bare when bare is smaller, its own
