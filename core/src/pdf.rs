@@ -4813,7 +4813,7 @@ mod tests {
         assert!(!has(&out.data, b"GPS 33.4484N"), "the EXIF survived");
         let (stream, filter, _) = picture_entries(&out.data, id);
         let jpeg = match filter {
-            Some(Object::Name(n)) if n == b"DCTDecode" => Some(stream.content.clone()),
+            Some(Object::Name(n)) if n == b"DCTDecode" => Some(stream.content),
             Some(f) if f == Object::from(vec![name("FlateDecode"), name("DCTDecode")]) => inflate_whole(&stream.content, MAX_DECODED),
             other => panic!("the picture ended under /Filter {other:?}"),
         };
