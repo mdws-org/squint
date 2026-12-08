@@ -5553,19 +5553,29 @@ mod tests {
     /// pdf.js reads /F as /Filter and /DP as /DecodeParms on every stream,
     /// where the standard reads /F as an external file. A picture, or a
     /// stream naming a JPEG, JPEG 2000 or JBIG2 filter there, that carries
-    /// either is refused by Strip, and left as it is by the other modes.
+    /// either is refused by Strip, and left as it is by the other modes. An
+    /// /F holding a filter, or /DP, refuses the document for every stream
+    /// (`refuse_abbreviated_filters`); an /F holding a file specification
+    /// refuses it for a picture.
     #[test]
     fn a_picture_with_abbreviated_filter_entries_is_refused_or_left_alone() {
-        let refused: [(&str, Vec<u8>); 3] = [
+        let abbreviated = "names its filter with an abbreviated key";
+        let unread = "a picture inside this PDF could not be read";
+        let refused: [(&str, Vec<u8>, &str); 4] = [
             ("picture_filtered_through_f", pdf_with_picture(1, 612, |_| dictionary! {
-                "ColorSpace" => name("DeviceRGB"), "F" => name("DCTDecode") }, jpeg_with_exif()).0),
+                "ColorSpace" => name("DeviceRGB"), "F" => name("DCTDecode") }, jpeg_with_exif()).0, abbreviated),
             ("picture_with_dp", pdf_with_picture(1, 612, |_| dictionary! {
-                "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"), "DP" => dictionary! {} }, jpeg_with_exif()).0),
+                "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"), "DP" => dictionary! {} }, jpeg_with_exif()).0, abbreviated),
             ("untyped_stream_filtered_through_f", page_holding(|d| dictionary! {
-                "SQUINTPhoto" => stream_of(d, dictionary! { "F" => name("DCT") }, &jpeg_with_exif()) })),
+                "SQUINTPhoto" => stream_of(d, dictionary! { "F" => name("DCT") }, &jpeg_with_exif()) }), abbreviated),
+            ("picture_with_a_file_specification_as_f", pdf_with_picture(1, 612, |_| dictionary! {
+                "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"), "F" => Object::string_literal("photo.jpg") }, jpeg_with_exif()).0, unread),
         ];
-        for (name, bytes) in &refused {
-            assert!(rewrite(bytes, Mode::Strip, 0.0, 0.0, 0, None).is_err(), "{name}: Strip reported success");
+        for (name, bytes, reason) in &refused {
+            match rewrite(bytes, Mode::Strip, 0.0, 0.0, 0, None) {
+                Ok(_) => panic!("{name}: Strip reported success"),
+                Err(e) => assert!(e.to_string().contains(reason), "{name}: refused for another reason: {e}"),
+            }
         }
         let (bytes, id) = pdf_with_picture(1, 612, |_| dictionary! {
             "ColorSpace" => name("DeviceRGB"), "Filter" => name("DCTDecode"), "DP" => dictionary! {} }, jpeg_with_exif());
@@ -5752,7 +5762,163 @@ mod tests {
     fn a_jbig2_stream_that_does_not_say_it_is_a_picture_refuses_the_strip() {
         let bytes = page_holding(|d| dictionary! {
             "SQUINTPicture" => stream_of(d, dictionary! { "Filter" => name("JBIG2Decode") }, b"SQUINT-CANARY-GPS") });
-        assert!(rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).is_err(), "Strip reported success");
+        let Err(error) = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None) else { panic!("Strip reported success") };
+        assert!(error.to_string().contains("stored as JBIG2Decode, which squint cannot look inside"), "{error}");
+    }
+
+    const SCAN_XMP: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><dc:creator>SQUINT-CANARY-XMP</dc:creator></x:xmpmeta>";
+    const SCAN_CONTENTS: &[u8] = b"q 8 0 0 1 0 0 cm /Im0 Do Q q 128 0 0 128 0 0 cm /Im1 Do Q\n";
+
+    /// A generic region segment numbered `n` whose coded data holds `data`
+    /// before its end marker.
+    fn jb2_generic_holding(n: u32, data: &[u8]) -> Vec<u8> {
+        jb2(&jb2_header(n, &[0x26, 0x00, 0x01]), &[&JB2_REGION[..], &JB2_GENERIC_TAIL[..12], data, &[0xFF, 0xAC]].concat())
+    }
+
+    /// A scanned page as a scanner or OCR tool writes it: a JBIG2 picture of
+    /// segments `scan`, with /Subtype /Image when `typed`, drawing on a
+    /// globals stream of segments `globals`; a photograph whose JPEG carries
+    /// EXIF, stored under Flate; an /Info dictionary and an XMP packet; and
+    /// page contents `contents`. Returns the file, the ids of the JBIG2
+    /// picture and its globals, and the photograph's id.
+    fn scanned_pdf(scan: Vec<u8>, globals: Vec<u8>, typed: bool, contents: &[u8]) -> (Vec<u8>, Vec<ObjectId>, ObjectId) {
+        let mut doc = Document::with_version("1.5");
+        let globals = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, globals)));
+        let mut scan_dict = dictionary! {
+            "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 8, "Height" => 1, "ColorSpace" => name("DeviceGray"),
+            "BitsPerComponent" => 1, "Filter" => name("JBIG2Decode"), "DecodeParms" => dictionary! { "JBIG2Globals" => Object::Reference(globals) },
+        };
+        if !typed {
+            scan_dict.remove(b"Subtype");
+        }
+        let scan = doc.add_object(Object::Stream(lopdf::Stream::new(scan_dict, scan)));
+        let photo = doc.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! {
+                "Type" => name("XObject"), "Subtype" => name("Image"), "Width" => 128, "Height" => 128, "ColorSpace" => name("DeviceRGB"),
+                "BitsPerComponent" => 8, "Filter" => vec![name("FlateDecode"), name("DCTDecode")],
+            },
+            deflated(&with_exif(&noise_jpeg(3, 128))),
+        )));
+        let contents = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, contents.to_vec())));
+        let xobjects = dictionary! { "Im0" => Object::Reference(scan), "Im1" => Object::Reference(photo) };
+        one_page(
+            &mut doc,
+            dictionary! { "Resources" => dictionary! { "XObject" => xobjects }, "Contents" => Object::Reference(contents) },
+            dictionary! { "MediaBox" => rect(612, 792) },
+        );
+        let xmp = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! { "Type" => name("Metadata"), "Subtype" => name("XML") }, SCAN_XMP.to_vec())));
+        let root = doc.trailer.get(b"Root").and_then(Object::as_reference).unwrap();
+        doc.get_dictionary_mut(root).unwrap().set("Metadata", Object::Reference(xmp));
+        let info = doc.add_object(dictionary! { "Author" => Object::string_literal("SQUINT-CANARY-AUTHOR") });
+        doc.trailer.set("Info", Object::Reference(info));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        (bytes, vec![scan, globals], photo)
+    }
+
+    /// A clean scanned page whose picture holds a long run that Flate would
+    /// shrink, so a step that compressed it would change it.
+    fn clean_scan() -> Vec<u8> {
+        [jb2_drawing(), jb2_generic_holding(4, &[0; 256])].concat()
+    }
+
+    /// A scanned document with a clean JBIG2 picture, a photograph with EXIF
+    /// under Flate and document metadata: Strip keeps the JBIG2 picture and
+    /// its globals byte for byte, through cleaning and storing the
+    /// photograph and pruning; stores the photograph without its EXIF, bare
+    /// or under Flate; and removes /Info and the XMP packet.
+    #[test]
+    fn strip_keeps_a_scanned_page_whole_and_cleans_the_photograph_beside_it() {
+        let (bytes, ids, photo) = scanned_pdf(clean_scan(), jb2_symbols(0), true, SCAN_CONTENTS);
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("refused: {e}"));
+        assert!(jb2_stored(&out.data, &ids) == jb2_stored(&bytes, &ids), "a JBIG2 stream or its dictionary changed");
+        let stored = stream_in(&out.data, photo);
+        let jpeg = match stored.dict.get(b"Filter").unwrap() {
+            Object::Name(n) if n == b"DCTDecode" => stored.content.clone(),
+            filters if *filters == Object::from(vec![name("FlateDecode"), name("DCTDecode")]) => {
+                inflate_whole(&stored.content, MAX_DECODED, is_white).expect("the photograph's Flate is whole")
+            }
+            other => panic!("the photograph is stored under {other:?}"),
+        };
+        assert!(jpeg == noise_jpeg(3, 128), "the photograph kept its EXIF or lost its scan");
+        let doc = Document::load_mem(&out.data).unwrap();
+        let info = doc.trailer.get(b"Info").ok().map(|i| doc.dereference(i).ok().and_then(|(_, i)| i.as_dict().ok()).map(lopdf::Dictionary::len));
+        assert!(matches!(info, None | Some(Some(0))), "the /Info dictionary survived: {info:?}");
+        assert!(doc.catalog().unwrap().get(b"Metadata").is_err(), "the catalog still names an XMP packet");
+        let packets = doc.objects.values().filter_map(|o| o.as_stream().ok()).filter(|s| has(&s.content, b"SQUINT-CANARY-XMP")).count();
+        assert_eq!(packets, 0, "the XMP packet survived");
+    }
+
+    /// The same document with a comment segment in its JBIG2 picture is
+    /// refused, for the comment.
+    #[test]
+    fn strip_refuses_a_scanned_page_whose_jbig2_picture_holds_a_comment() {
+        let commented = [jb2_page(2), jb2_comment(3, 1, 0x2000_0000), jb2_text(4, &[0])].concat();
+        let (bytes, _, _) = scanned_pdf(commented, jb2_symbols(0), true, SCAN_CONTENTS);
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
+        assert!(error.to_string().contains("a JBIG2 picture inside this PDF holds a comment or other extension segment"), "{error}");
+    }
+
+    /// A clean JBIG2 picture that is a picture only by its filter, with no
+    /// /Subtype, is kept byte for byte and does not refuse the document,
+    /// although its segments and its globals hold what an inline picture
+    /// opens with: they are pictures' data, never searched as content.
+    #[test]
+    fn strip_keeps_a_clean_jbig2_picture_that_is_a_picture_only_by_its_filter() {
+        let scan = [jb2_drawing(), jb2_generic_holding(4, b" BI /W 8 ID ")].concat();
+        let globals = [jb2_symbols(0), jb2(&jb2_header(1, &[0x00, 0x01, 0x00]), b" BI /W 8 ID ")].concat();
+        let (bytes, ids, _) = scanned_pdf(scan, globals, false, SCAN_CONTENTS);
+        let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("refused: {e}"));
+        assert!(jb2_stored(&out.data, &ids) == jb2_stored(&bytes, &ids), "a JBIG2 stream or its dictionary changed");
+    }
+
+    /// A clean JBIG2 picture does not let an inline picture on the same page
+    /// through.
+    #[test]
+    fn strip_refuses_an_inline_picture_beside_a_clean_jbig2_picture() {
+        let contents = [SCAN_CONTENTS, &inline_image("/F /DCT", &jpeg_with_exif())].concat();
+        let (bytes, _, _) = scanned_pdf(clean_scan(), jb2_symbols(0), true, &contents);
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
+        assert!(error.to_string().contains("a page of this PDF draws a picture inline"), "{error}");
+    }
+
+    /// A JBIG2 picture whose /F is a file specification is refused by the
+    /// JBIG2 check, which keeps only a picture whose bytes are its data.
+    #[test]
+    fn strip_refuses_a_jbig2_picture_whose_f_is_a_file_specification() {
+        let (bytes, _) = jb2_pdf(&[jb2_drawing()], Some((dictionary! {}, jb2_symbols(0))), &|_, dict, _| dict.set("F", Object::string_literal("scan.jb2")));
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
+        assert!(error.to_string().contains("stored as JBIG2Decode, which squint cannot look inside"), "{error}");
+    }
+
+    /// A globals stream under Flate may have nothing after its zlib stream
+    /// but ASCII white space. NUL, which a content stream may have there,
+    /// refuses the document.
+    #[test]
+    fn strip_refuses_jbig2_globals_whose_flate_is_followed_by_nul() {
+        let flate = dictionary! { "Filter" => name("FlateDecode") };
+        let globals = [zlib_stored(&jb2_symbols(0)), b"\0".to_vec()].concat();
+        let (bytes, _) = jb2_pdf(&[jb2_drawing()], Some((flate, globals)), KEEP);
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
+        assert!(error.to_string().contains("stored as JBIG2Decode, which squint cannot look inside"), "{error}");
+    }
+
+    /// Fast on the scanned document re-encodes the photograph and leaves the
+    /// JBIG2 picture and its globals as they were.
+    #[test]
+    fn fast_reencodes_the_photograph_beside_a_scanned_page_and_keeps_the_scan() {
+        let (bytes, ids, photo) = scanned_pdf(clean_scan(), jb2_symbols(0), true, SCAN_CONTENTS);
+        let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(jb2_stored(&out.data, &ids) == jb2_stored(&bytes, &ids), "a JBIG2 stream or its dictionary changed");
+        assert_eq!(out.images_rewritten, 1, "the photograph was not re-encoded");
+        let stored = stream_in(&out.data, photo);
+        let jpeg = if stored.dict.get(b"Filter").unwrap() == &name("DCTDecode") {
+            stored.content
+        } else {
+            inflate_whole(&stored.content, MAX_DECODED, is_white).expect("the photograph's Flate is whole")
+        };
+        assert!(jpeg != noise_jpeg(3, 128), "the photograph came out as it went in, without its EXIF");
+        assert_eq!(Image::decode(&jpeg).map(|i| (i.width, i.height)).ok(), Some((128, 128)));
     }
 
     /// A picture only by its filter is cleaned in every mode but never
