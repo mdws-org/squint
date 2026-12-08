@@ -1938,7 +1938,11 @@ fn inflate_whole(input: &[u8], limit: usize) -> Option<Vec<u8>> {
         if out.len() > limit {
             return None;
         }
-        out.reserve(limit.saturating_add(1).saturating_sub(out.len()).min(1 << 16));
+        // Inflating writes only into spare capacity, so capacity is held
+        // to one byte past the limit, enough to see that it was passed.
+        if out.len() == out.capacity() {
+            out.reserve_exact(out.capacity().max(1 << 16).min(limit.saturating_add(1) - out.len()));
+        }
         let (read, written) = (inflater.total_in(), inflater.total_out());
         let rest = input.get(usize::try_from(read).ok()?..)?;
         if inflater.decompress_vec(rest, &mut out, flate2::FlushDecompress::None).ok()? == flate2::Status::StreamEnd {
