@@ -4821,6 +4821,11 @@ mod tests {
             ("dct_after_a_bad_hex_string", dct_after(b"<zz> Tj "), true),
             ("dct_after_an_array_holding_a_command", dct_after(b"[x] TJ "), true),
             ("bi_and_ei_in_strings", b"BT /F1 12 Tf (BI /F /DCT ID x EI) Tj [(BI) 10 (EI)] TJ <4249> Tj ET % BI /F /DCT ID\n".to_vec(), true),
+            ("dct_after_a_comment_longer_than_any_inline_dictionary",
+                inline_image(&format!("%{}\n/F /DCT", "x".repeat(INLINE_DICTIONARY_LIMIT)), &jpeg_with_exif()), true),
+            ("dct_after_an_array_longer_than_any_inline_dictionary",
+                inline_image(&format!("/D [{}] /F /DCT", "0 1 ".repeat(INLINE_DICTIONARY_LIMIT / 4)), &jpeg_with_exif()), true),
+            ("dct_after_a_hex_string_holding_other_bytes", inline_image("/X <zz> /F /DCT", &jpeg_with_exif()), true),
             ("flate", inline_image("/F /Fl", &flate), false),
             ("flate_full_name", inline_image("/Filter /FlateDecode", &flate), false),
             ("flate_name_escaped", inline_image("/Filter /Fl#61teDecode", &flate), false),
@@ -4831,6 +4836,9 @@ mod tests {
             ("lzw", inline_image("/F /LZW /DP << /EarlyChange 1 >>", b"\x80\x0b\x60\x50\x22\x0c\x0c\x85\x01"), false),
             ("ccitt", inline_image("/F /CCF /DP << /K -1 /Columns 1 >>", b"\x00\x10\x20"), false),
             ("empty_filter_array", inline_image("/F []", b"\x01\x02\x03"), false),
+            ("flate_after_an_indexed_cmyk_palette_in_hex",
+                [format!("q BI /W 1 /H 1 /BPC 8 /CS [/I /CMYK 255 <{}>] /F /Fl ID ", "C0".repeat(1024)).as_bytes(), &flate, b"\nEI Q"].concat(), false),
+            ("flate_after_a_hex_string_holding_other_bytes", inline_image("/X <zz> /F /Fl", &flate), false),
             ("unfiltered", inline_image("", b"\x01\x02\x03"), false),
             ("true_mask", b"q 8 0 0 2 0 0 cm BI /IM true /W 8 /H 2 /D [1 0] ID \xff\x00\nEI Q".to_vec(), false),
             ("many_small_inline_masks", inline_masks(), false),
@@ -4905,6 +4913,30 @@ mod tests {
         match rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None) {
             Ok(_) => panic!("Strip reported success"),
             Err(e) => assert!(e.to_string().contains("inline"), "refused for another reason: {e}"),
+        }
+    }
+
+    /// A page whose /Contents is an array is drawn as its streams joined by
+    /// a newline (ISO 32000-1 7.8.2), so a `BI` that ends one stream and the
+    /// dictionary that starts the next are one inline picture.
+    #[test]
+    fn strip_reads_an_inline_picture_split_across_a_pages_content_streams() {
+        let flate = vec![0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+        for (filter, data, refused) in [("/F /DCT", jpeg_with_exif(), true), ("/F /Fl", flate, false)] {
+            let mut doc = Document::with_version("1.5");
+            let first = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, b"q 8 0 0 8 0 0 cm BI".to_vec())));
+            let rest = [format!("/W 8 /H 8 /BPC 8 /CS /G {filter} ID ").as_bytes(), &data, b"\nEI Q"].concat();
+            let second = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, rest)));
+            let page = dictionary! { "Contents" => vec![Object::Reference(first), Object::Reference(second)] };
+            one_page(&mut doc, page, dictionary! { "MediaBox" => rect(612, 792) });
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            match (rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None), refused) {
+                (Ok(_), true) => panic!("{filter}: Strip reported success"),
+                (Err(e), false) => panic!("{filter}: refused: {e}"),
+                (Err(e), true) => assert!(e.to_string().contains("a page of this PDF draws a picture inline"), "{filter}: {e}"),
+                (Ok(_), false) => {}
+            }
         }
     }
 
