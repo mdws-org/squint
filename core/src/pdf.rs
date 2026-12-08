@@ -5971,8 +5971,8 @@ mod tests {
     /// opens with: they are pictures' data, never searched as content.
     #[test]
     fn strip_keeps_a_clean_jbig2_picture_that_is_a_picture_only_by_its_filter() {
-        let scan = [jb2_drawing(), jb2_generic_holding(4, b" BI /W 8 ID ")].concat();
-        let globals = [jb2_symbols(0), jb2(&jb2_header(1, &[0x00, 0x01, 0x00]), b" BI /W 8 ID ")].concat();
+        let scan = [jb2_drawing(), jb2_generic_holding(4, b" BI /W 8 /F /DCT ID ")].concat();
+        let globals = [jb2_symbols(0), jb2(&jb2_header(1, &[0x00, 0x01, 0x00]), b" BI /W 8 /F /DCT ID ")].concat();
         let (bytes, ids, _) = scanned_pdf(scan, globals, false, SCAN_CONTENTS);
         let out = strip_or_refusal(&bytes).unwrap_or_else(|e| panic!("refused: {e}"));
         assert!(jb2_stored(&out.data, &ids) == jb2_stored(&bytes, &ids), "a JBIG2 stream or its dictionary changed");
