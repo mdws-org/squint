@@ -2088,9 +2088,11 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 /// LZW data (ISO 32000-1 7.4.4) decoded the way pdf.js decodes it, when
-/// every code is one the table holds, an end-of-data code is reached, and
-/// nothing follows the byte that code ends in but white space. `early` is
-/// /EarlyChange, 0 or 1. `None` past `limit` bytes.
+/// every code is one the table holds and the data ends one of two ways: an
+/// end-of-data code with nothing after the byte it ends in but white space,
+/// or the end of the input where a code would start, with only zero bits
+/// left, where pdf.js and MuPDF stop too. `early` is /EarlyChange, 0 or 1.
+/// `None` past `limit` bytes.
 ///
 /// Each entry the table adds is the string the previous code wrote and the
 /// first byte of the next, which sit next to each other in the output, so
@@ -2102,7 +2104,9 @@ fn lzw_whole(input: &[u8], early: usize, limit: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut at, mut width, mut previous) = (0usize, 9usize, None::<(usize, usize)>);
     loop {
-        let code = lzw_code(input, at, width)?;
+        let Some(code) = lzw_code(input, at, width) else {
+            return lzw_code(input, at, input.len() * 8 - at).is_some_and(|rest| rest == 0).then_some(out);
+        };
         at += width;
         if code == CLEAR {
             (table, width, previous) = (Vec::new(), 9, None);
