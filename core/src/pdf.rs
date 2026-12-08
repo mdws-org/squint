@@ -4597,8 +4597,8 @@ mod tests {
     /// array, a form XObject the page paints, a Type 3 glyph the page shows,
     /// a tiling pattern the page fills with, the group of a soft mask the
     /// page's graphics state sets (with no /Subtype, which pdf.js does not
-    /// ask for), or an annotation's appearance, given directly or under an
-    /// appearance state.
+    /// ask for), an annotation's appearance, given directly or under an
+    /// appearance state, or a page entry nothing here knows.
     fn drawn_in(place: &str, content: &[u8]) -> Vec<u8> {
         let mut doc = Document::with_version("1.5");
         let add = |doc: &mut Document, dict: lopdf::Dictionary, body: &[u8]| {
@@ -4674,6 +4674,10 @@ mod tests {
                 });
                 dictionary! { "Annots" => vec![Object::Reference(annot)] }
             }
+            "unknown_key" => dictionary! {
+                "Contents" => Object::Reference(add(&mut doc, dictionary! {}, PLAIN_CONTENT)),
+                "SQUINTPrivate" => Object::Reference(add(&mut doc, dictionary! {}, content)),
+            },
             other => panic!("no such place: {other}"),
         };
         one_page(&mut doc, page, dictionary! { "MediaBox" => rect(612, 792) });
@@ -4692,10 +4696,42 @@ mod tests {
         [bytes.iter().map(|b| format!("{b:02X}")).collect::<String>().as_bytes(), b">"].concat()
     }
 
-    /// Content streams, where they are drawn from, and whether Strip must
-    /// refuse the document that draws them.
-    fn inline_image_fixtures() -> Vec<(&'static str, &'static str, Vec<u8>, bool)> {
+    /// Every place `drawn_in` puts a content stream.
+    const PLACES: [&str; 9] = [
+        "page_contents", "page_contents_array", "form_xobject", "type3_glyph", "tiling_pattern", "soft_mask_group",
+        "annotation_appearance", "annotation_appearance_state", "unknown_key",
+    ];
+
+    /// Small 1-bit inline masks, unfiltered and under CCITT, the way
+    /// scanning and office software draw glyphs and rules: data a mask
+    /// cannot hide metadata in.
+    fn inline_masks() -> Vec<u8> {
+        let mut state = 0x2545_F491u32;
+        let mut noise = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        };
+        let mut out = Vec::new();
+        for n in 0..90 {
+            let (filter, data): (&str, Vec<u8>) = match n % 3 {
+                0 => ("", (0..12).map(|_| noise()).collect()),
+                1 => ("/F /CCF /DP << /K -1 /Columns 16 /BlackIs1 true >> ", vec![0x26, 0xA0, 0x01, 0x00, 0x10, 0x01]),
+                _ => ("/D [1 0] ", (0..12).map(|_| noise()).collect()),
+            };
+            out.extend(format!("q 16 0 0 6 {} {} cm\nBI /IM true /W 16 /H 6 /BPC 1 {filter}ID ", n * 3, n * 7).as_bytes());
+            out.extend(data);
+            out.extend(b"\nEI Q\n");
+        }
+        out
+    }
+
+    /// Content streams, and whether Strip must refuse the document that
+    /// draws them.
+    fn inline_image_fixtures() -> Vec<(&'static str, Vec<u8>, bool)> {
         let dct = inline_image("/F /DCT", &jpeg_with_exif());
+        let flate = [0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
         // Image data holding the bytes "EI" between white space, followed by
         // bytes that are not content, then the image's real end.
         let tricky_raw = b"BI /W 8 /H 1 /BPC 8 /CS /G\nID \nEI\n)Z(Z\nEI\n".to_vec();
@@ -4705,64 +4741,83 @@ mod tests {
             let at = has_at(&dct, b"\nBI ").expect("the inline image starts with BI");
             [&dct[..at], before.as_bytes(), &dct[at + 1..]].concat()
         };
-        let glued = glued_to("");
-        let mut fixtures = vec![
-            ("dct_abbreviated", "page_contents", dct.clone(), true),
-            ("dct_full_name", "page_contents", inline_image("/Filter /DCTDecode", &jpeg_with_exif()), true),
-            ("dct_under_ascii_hex", "page_contents", inline_image("/F [/AHx /DCT]", &hex_data(&jpeg_with_exif())), true),
-            ("dct_under_ascii_hex_full_names", "page_contents",
-                inline_image("/Filter [/ASCIIHexDecode /DCTDecode]", &hex_data(&jpeg_with_exif())), true),
-            ("jpx", "page_contents", inline_image("/F /JPXDecode", b"\x00\x00\x00\x0cjP  \r\n\x87\nGPS"), true),
-            ("jbig2", "page_contents", inline_image("/F /JBIG2Decode", b"SQUINT-CANARY-GPS"), true),
-            ("unknown_filter", "page_contents", inline_image("/F /NoSuchDecode", b"SQUINT-CANARY-GPS"), true),
-            ("no_end_of_image", "page_contents", b"q BI /W 1 /H 1 /BPC 8 /CS /G ID x Q".to_vec(), true),
-            ("dct_after_data_holding_ei", "page_contents", [&tricky_raw[..], &dct].concat(), true),
-            ("flate", "page_contents", inline_image("/F /Fl", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), true),
-            ("flate_full_name", "page_contents",
-                inline_image("/Filter /FlateDecode", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), true),
-            ("ascii_hex", "page_contents", inline_image("/F /AHx", b"FF00FF>"), true),
-            ("ascii85_then_flate", "page_contents", inline_image("/F [/A85 /Fl] /DP [null null]", b"GapM<~>"), true),
-            ("run_length", "page_contents", inline_image("/F /RL", b"\x02abc\x80"), true),
-            ("lzw", "page_contents", inline_image("/F /LZW /DP << /EarlyChange 1 >>", b"\x80\x0b\x60\x50\x22\x0c\x0c\x85\x01"), true),
-            ("ccitt", "page_contents", inline_image("/F /CCF /DP << /K -1 /Columns 1 >>", b"\x00\x10\x20"), true),
-            ("unfiltered", "page_contents", inline_image("", b"\x01\x02\x03"), true),
-            ("data_holding_ei", "page_contents", tricky_raw, true),
-            ("data_holding_bi", "page_contents", b"BI /W 12 /H 1 /BPC 8 /CS /G ID BI /F/DCT ID\nEI\n".to_vec(), true),
-            ("operator_glued_to_bi", "page_contents", glued.clone(), true),
-            ("number_glued_to_bi", "page_contents", glued_to(" 1"), true),
-            ("bi_and_ei_in_strings", "page_contents",
-                b"BT /F1 12 Tf (BI /F /DCT ID x EI) Tj [(BI) 10 (EI)] TJ <4249> Tj ET % BI /F /DCT ID\n".to_vec(), false),
-            ("bi_as_a_name", "page_contents", b"/BI BMC EMC q Q".to_vec(), false),
-            ("no_inline_image", "page_contents", b"q 1 0 0 1 0 0 cm 0 0 10 10 re f Q".to_vec(), false),
-        ];
-        for place in ["page_contents_array", "form_xobject", "type3_glyph", "tiling_pattern", "soft_mask_group",
-            "annotation_appearance", "annotation_appearance_state"]
-        {
-            fixtures.push(("dct_abbreviated", place, dct.clone(), true));
-            fixtures.push(("flate", place, inline_image("/F /Fl", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), true));
-            fixtures.push(("no_inline_image", place, b"q 1 0 0 1 0 0 cm 0 0 10 10 re f Q".to_vec(), false));
-        }
-        fixtures.push(("operator_glued_to_bi", "soft_mask_group", glued, true));
-        fixtures
+        vec![
+            ("dct_abbreviated", dct.clone(), true),
+            ("dct_full_name", inline_image("/Filter /DCTDecode", &jpeg_with_exif()), true),
+            ("dct_under_ascii_hex", inline_image("/F [/AHx /DCT]", &hex_data(&jpeg_with_exif())), true),
+            ("dct_under_ascii_hex_full_names", inline_image("/Filter [/ASCIIHexDecode /DCTDecode]", &hex_data(&jpeg_with_exif())), true),
+            ("jpx", inline_image("/F /JPXDecode", b"\x00\x00\x00\x0cjP  \r\n\x87\nGPS"), true),
+            ("jpx_abbreviated_which_is_no_abbreviation", inline_image("/F /JPX", b"\x00\x00\x00\x0cjP  \r\n\x87\nGPS"), true),
+            ("jbig2", inline_image("/F /JBIG2Decode", b"SQUINT-CANARY-GPS"), true),
+            ("unknown_filter", inline_image("/F /NoSuchDecode", b"SQUINT-CANARY-GPS"), true),
+            ("unknown_short_filter", inline_image("/F /Foo", b"SQUINT-CANARY-GPS"), true),
+            ("filter_by_reference", inline_image("/Filter 5 0 R", &jpeg_with_exif()), true),
+            ("filter_array_holding_a_reference", inline_image("/F [/AHx 5 0 R]", &hex_data(&jpeg_with_exif())), true),
+            ("filter_a_number", inline_image("/F 5", &jpeg_with_exif()), true),
+            ("filter_key_escaped", inline_image("/#46 /DCT", &jpeg_with_exif()), true),
+            ("filter_name_escaped", inline_image("/F /DC#54", &jpeg_with_exif()), true),
+            ("dct_named_twice", inline_image("/F /Fl /Filter /DCT", &jpeg_with_exif()), true),
+            ("dct_after_decode_parameters", inline_image("/DP << /K -1 /Columns 1 /X [1 (a\\)b) <41>] >> /F /DCT", &jpeg_with_exif()), true),
+            ("dct_after_an_indexed_colour_space", inline_image("/CS [/I /RGB 1 (ab)] /D [0 1] /F /DCT", &jpeg_with_exif()), true),
+            ("dct_with_a_slash_right_after_bi", [b"q BI/W 1/H 1/F/DCT ID ".as_slice(), &jpeg_with_exif(), b"\nEI Q"].concat(), true),
+            ("dct_after_a_comment_after_bi", [b"q BI %c\n/W 1 /H 1 /F /DCT ID ".as_slice(), &jpeg_with_exif(), b"\nEI Q"].concat(), true),
+            ("dct_inside_the_data_of_an_unfiltered_picture",
+                inline_image("", &[b"BI /W 8 /H 8 /F /DCT ID ".as_slice(), &jpeg_with_exif(), b"\nEI "].concat()), true),
+            ("dct_after_data_holding_ei", [&tricky_raw[..], &dct].concat(), true),
+            ("data_holding_bi", b"BI /W 12 /H 1 /BPC 8 /CS /G ID BI /F/DCT ID\nEI\n".to_vec(), true),
+            ("operator_glued_to_bi", glued_to(""), true),
+            ("operator_glued_to_bi_with_dct", [b"q 8 0 0 8 0 0 cmBI /W 8 /H 8 /F /DCT ID ".as_slice(), &jpeg_with_exif(), b"\nEI Q\n"].concat(), true),
+            ("number_glued_to_bi", glued_to(" 1"), true),
+            ("dct_after_a_stray_brace", dct_after(b"} "), true),
+            ("dct_after_a_bad_hex_string", dct_after(b"<zz> Tj "), true),
+            ("dct_after_an_array_holding_a_command", dct_after(b"[x] TJ "), true),
+            ("bi_and_ei_in_strings", b"BT /F1 12 Tf (BI /F /DCT ID x EI) Tj [(BI) 10 (EI)] TJ <4249> Tj ET % BI /F /DCT ID\n".to_vec(), true),
+            ("flate", inline_image("/F /Fl", &flate), false),
+            ("flate_full_name", inline_image("/Filter /FlateDecode", &flate), false),
+            ("flate_name_escaped", inline_image("/Filter /Fl#61teDecode", &flate), false),
+            ("ascii_hex", inline_image("/F /AHx", b"FF00FF>"), false),
+            ("ascii_hex_then_flate", inline_image("/F [/AHx /Fl]", &hex_data(&flate)), false),
+            ("ascii85_then_flate", inline_image("/F [/A85 /Fl] /DP [null null]", b"GapM<~>"), false),
+            ("run_length", inline_image("/F /RL", b"\x02abc\x80"), false),
+            ("lzw", inline_image("/F /LZW /DP << /EarlyChange 1 >>", b"\x80\x0b\x60\x50\x22\x0c\x0c\x85\x01"), false),
+            ("ccitt", inline_image("/F /CCF /DP << /K -1 /Columns 1 >>", b"\x00\x10\x20"), false),
+            ("empty_filter_array", inline_image("/F []", b"\x01\x02\x03"), false),
+            ("unfiltered", inline_image("", b"\x01\x02\x03"), false),
+            ("true_mask", b"q 8 0 0 2 0 0 cm BI /IM true /W 8 /H 2 /D [1 0] ID \xff\x00\nEI Q".to_vec(), false),
+            ("many_small_inline_masks", inline_masks(), false),
+            ("unfiltered_data_holding_an_inline_header", inline_image("", b"BI /W 8 /H 8 ID "), false),
+            ("unfiltered_data_holding_a_dct_header_that_does_not_read_to_id", inline_image("", b"BI /F /DCT 7 ID "), false),
+            ("unfiltered_data_holding_a_dct_header_without_id", inline_image("", b"BI /F /DCT /W 8"), false),
+            ("no_end_of_image", b"q BI /W 1 /H 1 /BPC 8 /CS /G ID x Q".to_vec(), false),
+            ("data_holding_ei", tricky_raw, false),
+            ("inline_header_naming_no_filter_in_a_string", b"BT (BI /W 8 /H 8 ID x EI) Tj ET".to_vec(), false),
+            ("bi_and_a_slash_in_running_text", b"BI /W and BI ID".to_vec(), false),
+            ("bi_as_a_name", b"/BI BMC EMC q Q".to_vec(), false),
+            ("no_inline_image", PLAIN_CONTENT.to_vec(), false),
+        ]
     }
 
-    /// Any picture drawn inline refuses Strip, whatever its filter: an
-    /// inline JPEG, JPEG 2000 or JBIG2 picture carries EXIF and GPS inside
-    /// its data, and where an inline picture's data ends is read differently
-    /// by different readers. A `BI` in a string, a comment or a name is not
-    /// a picture.
+    /// Strip refuses a picture drawn inline under a filter that can carry
+    /// metadata inside its data (JPEG, JPEG 2000, JBIG2, or one not known),
+    /// in every place a stream is drawn from, wherever its `BI` stands: in
+    /// another inline picture's data, glued to an operator, after syntax a
+    /// reader passes over, or in a string. A picture of bare samples, under
+    /// no filter or only filters that pack samples, holds nothing else, and
+    /// does not refuse the document.
     #[test]
     fn strip_refuses_inline_pictures_it_cannot_look_inside() {
         let mut wrong = Vec::new();
-        for (name, place, content, refused) in inline_image_fixtures() {
-            let bytes = drawn_in(place, &content);
-            match (rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None), refused) {
-                (Ok(_), true) => wrong.push(format!("{name} in {place}: Strip reported success")),
-                (Err(e), false) => wrong.push(format!("{name} in {place}: refused: {e}")),
-                (Err(e), true) if !e.to_string().contains("inline") => {
-                    wrong.push(format!("{name} in {place}: refused for another reason: {e}"))
+        for (name, content, refused) in inline_image_fixtures() {
+            for place in PLACES {
+                let bytes = drawn_in(place, &content);
+                match (rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None), refused) {
+                    (Ok(_), true) => wrong.push(format!("{name} in {place}: Strip reported success")),
+                    (Err(e), false) => wrong.push(format!("{name} in {place}: refused: {e}")),
+                    (Err(e), true) if !e.to_string().contains("inline") => {
+                        wrong.push(format!("{name} in {place}: refused for another reason: {e}"))
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
@@ -4771,11 +4826,11 @@ mod tests {
     /// The refusal says what was found, in the words the other refusals use.
     #[test]
     fn an_inline_picture_is_named_in_the_refusal() {
-        let bytes = drawn_in("page_contents", &inline_image("/F /Fl", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]));
+        let bytes = drawn_in("page_contents", &inline_image("/F /DCT", &jpeg_with_exif()));
         let refusal = rewrite(&bytes, Mode::Strip, 0.0, 0.0, 0, None).err().expect("Strip reported success").to_string();
         assert!(
             refusal.contains(
-                "a page of this PDF draws a picture inline, which squint cannot look inside, so its metadata cannot be shown to be removed"
+                "a page of this PDF draws a picture inline stored as JPEG, JPEG 2000, JBIG2 or a format squint does not know, which squint cannot look inside, so its metadata cannot be shown to be removed"
             ),
             "{refusal}"
         );
@@ -4808,10 +4863,12 @@ mod tests {
     /// images as they found them, as before.
     #[test]
     fn inline_pictures_do_not_refuse_the_other_modes() {
-        for (name, place, content, _) in inline_image_fixtures() {
-            let bytes = drawn_in(place, &content);
-            for mode in [Mode::Fast, Mode::Quality] {
-                rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{name} in {place}: {mode:?}: {e}"));
+        for (name, content, _) in inline_image_fixtures() {
+            for place in PLACES {
+                let bytes = drawn_in(place, &content);
+                for mode in [Mode::Fast, Mode::Quality] {
+                    rewrite(&bytes, mode, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{name} in {place}: {mode:?}: {e}"));
+                }
             }
         }
     }
@@ -5379,10 +5436,10 @@ mod tests {
 
     /// Streams that hold no content a reader draws, and whether Strip must
     /// refuse the document they are in. A stream reached in a way nothing
-    /// here knows as drawing is read as content all the same, and refuses
-    /// the document when it reads as content up to an inline picture. One
-    /// that does not read as content, and the kinds of stream that are known
-    /// to hold something else, do not.
+    /// here knows as drawing is searched all the same, and refuses the
+    /// document when it holds an inline picture under a filter that can
+    /// carry metadata. The kinds of stream that are known to hold something
+    /// else do not.
     fn stream_role_fixtures() -> Vec<(&'static str, Vec<u8>, bool)> {
         vec![
             ("inline_picture_under_a_key_nothing_here_knows", page_holding(|d| {
@@ -5479,11 +5536,11 @@ mod tests {
             ("xml_holding_the_letters_bi", page_holding(|d| {
                 dictionary! { "SQUINTXml" => stream_of(d, dictionary! {}, b"<?xml version=\"1.0\"?><a>BIG (BI) RGBI BI</a><b>BI</b>") }
             }), false),
-            // Running text that reads like the start of an inline picture is
-            // refused: the price of not tokenizing a stream in no known role.
+            // Running text that opens like an inline picture but does not
+            // read as its dictionary up to `ID` is not one.
             ("xml_holding_bi_and_a_slash_in_running_text", page_holding(|d| {
                 dictionary! { "SQUINTXml" => stream_of(d, dictionary! {}, b"<?xml version=\"1.0\"?><a>BI /W and BI ID</a>") }
-            }), true),
+            }), false),
         ]
     }
 
