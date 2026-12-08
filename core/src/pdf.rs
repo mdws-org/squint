@@ -17,6 +17,7 @@
 //! matrix covers the same area at a lower resolution. That is what makes a
 //! resolution cap possible without rewriting a single content stream.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use lopdf::{Document, Object, ObjectId};
@@ -750,20 +751,30 @@ fn refuse_inline_pictures(doc: &Document) -> Result<(), Error> {
             continue;
         }
         match decoded(doc, stream) {
-            Some(data) if draws_compressed_inline(&data) => {
-                return Err(Error::Decode(
-                    "a page of this PDF draws a picture inline stored as JPEG, JPEG 2000, JBIG2 or a format squint does not know, which squint cannot look inside, so its metadata cannot be shown to be removed".into(),
-                ))
-            }
-            None if drawn.contains(id) => {
-                return Err(Error::Decode(
-                    "a content stream in this PDF could not be read to its end, so a picture drawn inline in it cannot be shown to be free of metadata".into(),
-                ))
-            }
-            _ => {}
+            Some(data) => inline_pictures_allowed(&data)?,
+            None if drawn.contains(id) => return Err(unread_content()),
+            None => {}
         }
     }
     Ok(())
+}
+
+/// Refuse `data` when it draws an inline picture squint cannot look inside,
+/// or when its inline dictionaries could not be read (`draws_compressed_inline`).
+fn inline_pictures_allowed(data: &[u8]) -> Result<(), Error> {
+    match draws_compressed_inline(data) {
+        Some(false) => Ok(()),
+        Some(true) => Err(Error::Decode(
+            "a page of this PDF draws a picture inline stored as JPEG, JPEG 2000, JBIG2 or a format squint does not know, which squint cannot look inside, so its metadata cannot be shown to be removed".into(),
+        )),
+        None => Err(unread_content()),
+    }
+}
+
+fn unread_content() -> Error {
+    Error::Decode(
+        "a content stream in this PDF could not be read to its end, so a picture drawn inline in it cannot be shown to be free of metadata".into(),
+    )
 }
 
 /// The filters that only unpack samples, by full and abbreviated name (ISO
@@ -775,24 +786,49 @@ const SAMPLE_FILTERS: [&[u8]; 12] = [
 
 /// The most bytes from a `BI` that its dictionary is read through, which
 /// keeps a stream holding many `BI /` from being read over and over to its
-/// end. A real inline dictionary, an Indexed colour table among its
-/// entries, is a few hundred bytes.
+/// end. A real inline dictionary is at most a few kilobytes, the largest
+/// entry an Indexed CMYK colour table written in hex, about 2 KB.
 const INLINE_DICTIONARY_LIMIT: usize = 16 * 1024;
 
 /// Whether `data` holds an inline picture's dictionary naming a filter
-/// other than `SAMPLE_FILTERS` (`inline_filter_refused`). The bytes are not
-/// read as content syntax: every `BI` followed by white space and comments
-/// or none, then `/`, is tried, whatever byte comes before it (pdf.js takes
-/// `cmBI` to end in the operator), after syntax a reader passes over, and
-/// inside another inline picture's data, since readers do not agree on
-/// where that data ends.
-fn draws_compressed_inline(data: &[u8]) -> bool {
-    data.windows(2).enumerate().any(|(i, pair)| {
-        pair == b"BI" && {
-            let window = &data[..data.len().min(i + INLINE_DICTIONARY_LIMIT)];
-            inline_filter_refused(window, skip_space(window, i + 2)) == Some(true)
+/// other than `SAMPLE_FILTERS` (`inline_filter_refused`); `None` when a
+/// dictionary is still being read `INLINE_DICTIONARY_LIMIT` bytes on, which
+/// no real one is. The bytes are not read as content syntax: every `BI`
+/// followed by white space and comments or none, then `/`, is tried,
+/// whatever byte comes before it (pdf.js takes `cmBI` to end in the
+/// operator), after syntax a reader passes over, and inside another inline
+/// picture's data, since readers do not agree on where that data ends.
+fn draws_compressed_inline(data: &[u8]) -> Option<bool> {
+    for (i, _) in data.windows(2).enumerate().filter(|(_, pair)| *pair == b"BI") {
+        let end = data.len().min(i + INLINE_DICTIONARY_LIMIT);
+        let window = Scan::new(&data[..end]);
+        let refused = inline_filter_refused(&window, skip_space(&window, i + 2));
+        if window.far.get() > end && end < data.len() {
+            return None;
         }
-    })
+        if refused == Some(true) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Bytes read as content syntax, and one past the furthest index reading
+/// asked for, which is past their end when reading ran out of them.
+struct Scan<'a> {
+    bytes: &'a [u8],
+    far: Cell<usize>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Scan { bytes, far: Cell::new(0) }
+    }
+
+    fn get(&self, i: usize) -> Option<&'a u8> {
+        self.far.set(self.far.get().max(i + 1));
+        self.bytes.get(i)
+    }
 }
 
 /// Read an inline picture's dictionary from `i`: name keys and their values
@@ -801,7 +837,7 @@ fn draws_compressed_inline(data: &[u8]) -> bool {
 /// than a name or array of names from `SAMPLE_FILTERS` (a reference, a
 /// number, another filter). An inline dictionary cannot hold a reference,
 /// but pdf.js follows one.
-fn inline_filter_refused(data: &[u8], mut i: usize) -> Option<bool> {
+fn inline_filter_refused(data: &Scan, mut i: usize) -> Option<bool> {
     if data.get(i) != Some(&b'/') {
         return None;
     }
@@ -809,13 +845,13 @@ fn inline_filter_refused(data: &[u8], mut i: usize) -> Option<bool> {
     loop {
         i = skip_space(data, i);
         if data.get(i) != Some(&b'/') {
-            return (data[i..regular_end(data, i)] == *b"ID").then_some(refused);
+            return (data.bytes[i..regular_end(data, i)] == *b"ID").then_some(refused);
         }
         let key_end = regular_end(data, i + 1);
         let start = skip_space(data, key_end);
         let end = value_end(data, start, 0)?;
-        if matches!(&unescaped_name(&data[i + 1..key_end])[..], b"F" | b"Filter") {
-            refused |= !sample_filters_only(&data[start..end]);
+        if matches!(&unescaped_name(&data.bytes[i + 1..key_end])[..], b"F" | b"Filter") {
+            refused |= !sample_filters_only(&data.bytes[start..end]);
         }
         i = end;
     }
@@ -825,16 +861,17 @@ fn inline_filter_refused(data: &[u8], mut i: usize) -> Option<bool> {
 /// `SAMPLE_FILTERS`.
 fn sample_filters_only(value: &[u8]) -> bool {
     let is_sample = |raw: &[u8]| SAMPLE_FILTERS.contains(&&unescaped_name(raw)[..]);
+    let read = Scan::new(value);
     match value.first() {
         Some(b'/') => is_sample(&value[1..]),
         Some(b'[') => {
             let mut i = 1;
             loop {
-                i = skip_space(value, i);
+                i = skip_space(&read, i);
                 match value.get(i) {
                     Some(b']') => return true,
                     Some(b'/') => {
-                        let end = regular_end(value, i + 1);
+                        let end = regular_end(&read, i + 1);
                         if !is_sample(&value[i + 1..end]) {
                             return false;
                         }
@@ -1074,7 +1111,7 @@ fn is_regular(b: u8) -> bool {
 }
 
 /// Past white space and comments from `i`.
-fn skip_space(data: &[u8], mut i: usize) -> usize {
+fn skip_space(data: &Scan, mut i: usize) -> usize {
     loop {
         while data.get(i).is_some_and(|b| is_white(*b)) {
             i += 1;
@@ -1088,7 +1125,7 @@ fn skip_space(data: &[u8], mut i: usize) -> usize {
     }
 }
 
-fn regular_end(data: &[u8], mut i: usize) -> usize {
+fn regular_end(data: &Scan, mut i: usize) -> usize {
     while data.get(i).is_some_and(|b| is_regular(*b)) {
         i += 1;
     }
@@ -1100,7 +1137,7 @@ fn regular_end(data: &[u8], mut i: usize) -> usize {
 /// of regular characters (a number, `true`, `null`, or a word pdf.js would
 /// take as a command). `None` for anything else, and for an array or
 /// dictionary nested past 32 levels.
-fn value_end(data: &[u8], i: usize, depth: usize) -> Option<usize> {
+fn value_end(data: &Scan, i: usize, depth: usize) -> Option<usize> {
     if depth > 32 {
         return None;
     }
@@ -1109,8 +1146,11 @@ fn value_end(data: &[u8], i: usize, depth: usize) -> Option<usize> {
         b'(' => string_end(data, i),
         b'<' if data.get(i + 1) == Some(&b'<') => elements_end(data, i + 2, b">>", depth),
         b'<' => {
-            let close = i + 1 + data[i + 1..].iter().position(|b| *b == b'>')?;
-            data[i + 1..close].iter().all(|b| b.is_ascii_hexdigit() || is_white(*b)).then_some(close + 1)
+            let mut close = i + 1;
+            while *data.get(close)? != b'>' {
+                close += 1;
+            }
+            data.bytes[i + 1..close].iter().all(|b| b.is_ascii_hexdigit() || is_white(*b)).then_some(close + 1)
         }
         b'[' => elements_end(data, i + 1, b"]", depth),
         b'{' | b'}' => Some(i + 1),
@@ -1124,21 +1164,21 @@ fn value_end(data: &[u8], i: usize, depth: usize) -> Option<usize> {
 
 /// Where a reference ends whose object number is `data[start..end]`: two
 /// unsigned integers, then `R`.
-fn reference_end(data: &[u8], start: usize, end: usize) -> Option<usize> {
-    let digits = |from: usize, to: usize| to > from && data[from..to].iter().all(u8::is_ascii_digit);
+fn reference_end(data: &Scan, start: usize, end: usize) -> Option<usize> {
+    let digits = |from: usize, to: usize| to > from && data.bytes[from..to].iter().all(u8::is_ascii_digit);
     let generation = skip_space(data, end);
     let generation_end = regular_end(data, generation);
     let r = skip_space(data, generation_end);
     let r_end = regular_end(data, r);
-    (digits(start, end) && digits(generation, generation_end) && data[r..r_end] == *b"R").then_some(r_end)
+    (digits(start, end) && digits(generation, generation_end) && data.bytes[r..r_end] == *b"R").then_some(r_end)
 }
 
 /// Where an array or dictionary whose elements start at `i` ends, just past
 /// `close`, every element read by `value_end`.
-fn elements_end(data: &[u8], mut i: usize, close: &[u8], depth: usize) -> Option<usize> {
+fn elements_end(data: &Scan, mut i: usize, close: &[u8], depth: usize) -> Option<usize> {
     loop {
         i = skip_space(data, i);
-        if data.get(i..)?.starts_with(close) {
+        if close.iter().enumerate().all(|(k, c)| data.get(i + k) == Some(c)) {
             return Some(i + close.len());
         }
         i = value_end(data, i, depth + 1)?;
@@ -1147,7 +1187,7 @@ fn elements_end(data: &[u8], mut i: usize, close: &[u8], depth: usize) -> Option
 
 /// Where the literal string opening at `i` ends, balanced parentheses and
 /// backslash escapes taken into account.
-fn string_end(data: &[u8], i: usize) -> Option<usize> {
+fn string_end(data: &Scan, i: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = i;
     loop {
