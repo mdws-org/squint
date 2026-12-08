@@ -1839,7 +1839,8 @@ const JBIG2_REFUSED_KEYS: [&[u8]; 4] = [b"F", b"FFilter", b"FDecodeParms", b"Dec
 /// writing out), and its /Length is the number of bytes it holds, so the
 /// bytes checked are the ones a reader takes. A stream typed as a
 /// cross-reference stream is deleted with the stale ones before the save,
-/// and the second `jbig2_streams` check then refuses the document.
+/// and the `jbig2_streams` check Strip repeats after removing metadata
+/// then no longer matches the first, or errs, and refuses the document.
 fn jbig2_plain(doc: &Document, stream: &lopdf::Stream) -> bool {
     let length = stream.dict.get(b"Length").and_then(|l| doc.dereference(l)).and_then(|(_, l)| l.as_i64());
     length.is_ok_and(|l| usize::try_from(l).is_ok_and(|l| l == stream.content.len()))
@@ -3164,15 +3165,44 @@ mod tests {
 
     /// Strip checks every JBIG2 and globals stream again after removing
     /// metadata and refuses the document when they differ from what it
-    /// checked first. A globals stream typed as a cross-reference stream
-    /// passes the first check and is then deleted with the stale
-    /// cross-reference streams, which would leave the picture naming a
-    /// globals stream the saved file does not hold.
+    /// checked first. A JBIG2 picture with no globals, typed as a
+    /// cross-reference stream, passes the first check and is then deleted
+    /// with the stale cross-reference streams; the second check finds no
+    /// JBIG2 stream at all and errs on nothing, so only the comparison of
+    /// the two refuses the document.
     #[test]
     fn strip_refuses_when_removing_metadata_changes_a_jbig2_stream() {
+        let picture = [jb2_page(1), jb2_generic(2)].concat();
+        let dict = format!("/Type/XRef/Subtype/Image/Width 8/Height 1/ColorSpace/DeviceGray/BitsPerComponent 1/Filter/JBIG2Decode/Length {}", picture.len());
+        let bytes = hand_written(
+            &[
+                (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+                (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 612 792]>>".to_vec()),
+                (3, b"<</Type/Page/Parent 2 0 R/Resources<</XObject<</Im0 4 0 R>>>>>>".to_vec()),
+                (4, [format!("<<{dict}>>\nstream\n").as_bytes(), &picture, b"\nendstream"].concat()),
+            ],
+            "/Root 1 0 R",
+        );
+        let mut doc = Document::load_mem(&bytes).unwrap();
+        assert_eq!(jbig2_streams(&doc).map(|kept| kept.len()).ok(), Some(1), "the picture passes the first check");
+        strip_document_metadata(&mut doc);
+        assert_eq!(jbig2_streams(&doc).map(|kept| kept.len()).ok(), Some(0), "the second check finds nothing and does not err");
+        let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
+        assert!(error.to_string().contains("which squint cannot look inside"), "{error}");
+    }
+
+    /// A globals stream typed as a cross-reference stream passes the first
+    /// check and is then deleted with the stale cross-reference streams,
+    /// which would leave the picture naming a globals stream the saved file
+    /// does not hold. The second check itself refuses the document, since
+    /// the picture's /JBIG2Globals no longer names a stream.
+    #[test]
+    fn strip_refuses_when_removing_metadata_deletes_the_globals_a_jbig2_picture_names() {
         let (bytes, _) = jb2_globals_with("/Type/XRef");
-        let doc = Document::load_mem(&bytes).unwrap();
+        let mut doc = Document::load_mem(&bytes).unwrap();
         assert_eq!(jbig2_streams(&doc).map(|kept| kept.len()).ok(), Some(2), "the picture and its globals pass the first check");
+        strip_document_metadata(&mut doc);
+        assert!(jbig2_streams(&doc).is_err(), "the second check refuses the picture whose globals are gone");
         let Err(error) = strip_or_refusal(&bytes) else { panic!("Strip reported success") };
         assert!(error.to_string().contains("which squint cannot look inside"), "{error}");
     }
