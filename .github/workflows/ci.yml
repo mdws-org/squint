@@ -1,6 +1,12 @@
 name: ci
 
-on: [push, pull_request]
+# Push runs are limited to main, so a commit on a pull request branch runs
+# each job once, under the pull_request event.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
