@@ -140,16 +140,18 @@ security find-identity -v -p codesigning "$KC"
 
 The identity must appear as valid. `find-identity` reports no valid identity at all, with the key and certificate both imported and matching, until Apple's `Developer ID Certification Authority` (G2) intermediate is in the same keychain; Xcode does not put it anywhere that `security` searches. `security verify-cert -c developerid.cer -k "$KC" -p codeSign` confirms the chain.
 
-`codesign` in a session with no window server cannot answer a keychain prompt, and fails as `errSecInternalComponent`. The keychain is unlocked and its key's partition list is set once so that no prompt is raised. The password is read from 1Password into the environment and never appears on a command line:
+`codesign` in a session with no window server cannot answer a keychain prompt, and fails as `errSecInternalComponent`. The keychain is unlocked and its key's partition list is set once so that no prompt is raised. The password is piped from 1Password to each command's standard input, so it never appears on a command line, where any process on the machine could read it:
 
 ```
 # The item is 'MDWS Dev Signing — self-signed code-sign cert (svk+btm)'; it is
 # addressed by ID so a renamed title cannot break a release, and the password is
 # its attached file, not a field.
-KEYCHAIN_PW="$(op read 'op://Fleet/rimse6i35takecjdcilqb6j7xa/keychain-pass')"
-security unlock-keychain -p "$KEYCHAIN_PW" "$KC"
-security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KC"
+KEYCHAIN_PW_REF='op://Fleet/rimse6i35takecjdcilqb6j7xa/keychain-pass'
+op read "$KEYCHAIN_PW_REF" | security unlock-keychain "$KC"
+op read "$KEYCHAIN_PW_REF" | security set-key-partition-list -S apple-tool:,apple:,codesign: -s "$KC"
 ```
+
+Both commands read the password from standard input when `-p` or `-k` is left out. `set-key-partition-list` labels that prompt `(deprecated)` and still accepts it (macOS 27.3).
 
 Unlocking is needed again in each new session; the partition list persists.
 
@@ -184,7 +186,7 @@ security import ~/squint-signing/appstore-distribution.key -k "$KC" -T /usr/bin/
 security import ~/squint-signing/appstore-distribution.cer -k "$KC" -T /usr/bin/codesign
 security import ~/squint-signing/appstore-installer.key -k "$KC" -T /usr/bin/productbuild -T /usr/bin/security
 security import ~/squint-signing/appstore-installer.cer -k "$KC" -T /usr/bin/productbuild
-security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KC"
+op read "$KEYCHAIN_PW_REF" | security set-key-partition-list -S apple-tool:,apple:,codesign: -s "$KC"
 security find-identity -v "$KC"
 ```
 
