@@ -538,11 +538,16 @@ mod tests {
         assert!(exif_chunks(&out.data).is_empty(), "the re-encode carried EXIF across");
     }
 
-    /// A sixteen-bit picture none of whose samples fits in eight bits, stored
-    /// uncompressed so that a recompression is smaller.
+    /// A sixteen-bit picture that needs all sixteen bits, stored uncompressed
+    /// so that a recompression is smaller. Every fifth pixel is fully
+    /// transparent and still has a colour, which must come back too.
     fn sixteen_bit_png(width: u32, height: u32) -> (Vec<u16>, Vec<u8>) {
         let samples: Vec<u16> = (0..width * height * 4)
-            .map(|i| if i % 4 == 3 { 0xFFFF - (i % 251) as u16 } else { (i * 257 + i / 7) as u16 | 1 })
+            .map(|i| match (i % 4, (i / 4) % 5) {
+                (3, 0) => 0,
+                (3, _) => 0xFFFF - (i % 251) as u16,
+                _ => (i * 257 + i / 7) as u16 | 1,
+            })
             .collect();
         let mut raw = Vec::new();
         for y in 0..height as usize {
@@ -585,8 +590,12 @@ mod tests {
         assert_eq!(decoded.into_rgba16().into_raw(), samples, "the fixture is not what it was built from");
 
         // Lossless, Fast with a colour floor, and Quality with a target.
-        for (floor, target) in [(None, None), (Some(70), None), (Some(70), Some(80.0))] {
-            let out = optimize_png(&source, floor, target, Effort::Quick, None).expect("recompresses");
+        for (floor, target, effort) in [
+            (None, None, Effort::Quick),
+            (Some(70), None, Effort::Quick),
+            (Some(70), Some(80.0), Effort::Thorough),
+        ] {
+            let out = optimize_png(&source, floor, target, effort, None).expect("recompresses");
             assert!(out.data.len() < source.len());
             assert!(!out.quantized);
             assert!(is_sixteen_bit(&out.data), "came out at eight bits with floor {floor:?} target {target:?}");
@@ -599,9 +608,11 @@ mod tests {
     fn a_sixteen_bit_png_made_smaller_is_still_sixteen_bit() {
         let (_, source) = sixteen_bit_png(96, 64);
         let out = optimize_png(&source, Some(70), None, Effort::Quick, Some(48)).expect("resizes");
-        assert!(is_sixteen_bit(&out.data));
         let back = image::load_from_memory(&out.data).expect("the result decodes");
         assert_eq!((back.width(), back.height()), (48, 32));
+        // The decoder's own account of the depth, and samples that use it.
+        assert_eq!(back.color(), image::ColorType::Rgba16);
+        assert!(back.into_rgba16().into_raw().iter().any(|v| v % 257 != 0), "no sample needs sixteen bits");
     }
 
     #[test]
