@@ -105,6 +105,9 @@ fn usage() -> ! {
                  the result is a different kind of file and goes beside the
                  original, never over it. webp is lossless and suits what a PNG
                  suits; on a photograph it will be refused for growing the file
+  --recipe       a named treatment: email, social, or <id> for <id>.recipe in
+                 the recipes folder, or a path to a recipe file (docs/recipes.md)
+  --apply        with --recipe, write the result where the recipe says
   --against      score this image against another instead of encoding"
     );
     std::process::exit(2)
@@ -128,6 +131,8 @@ fn main() {
     // quantized there, so every PNG number ever measured on this harness
     // described something the application does not do.
     let mut png_min_quality: Option<u8> = Some(70);
+    let mut recipe: Option<squint_core::recipe::Recipe> = None;
+    let mut apply = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -139,6 +144,33 @@ fn main() {
             "--probes" => probes = next.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--against" => against = Some(next.unwrap_or_else(|| usage()).clone()),
             "--out" => out_path = Some(next.unwrap_or_else(|| usage()).clone()),
+            // A recipe stands for the flags it holds, so a flag after it on
+            // the line still has the last word.
+            "--recipe" => {
+                let named = next.unwrap_or_else(|| usage());
+                let r = squint_core::recipe::load(named).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2)
+                });
+                mode = match r.mode {
+                    Mode::Fast => "fast",
+                    Mode::Quality => "quality",
+                    Mode::Strip => "strip",
+                }
+                .to_string();
+                format = r.format;
+                max_dimension = r.max_dimension;
+                target = r.target;
+                fixed_quality = f32::from(r.quality);
+                png_min_quality = u8::try_from(r.png_quality).ok();
+                recipe = Some(r);
+            }
+            // Takes no value: write where the recipe says.
+            "--apply" => {
+                apply = true;
+                i += 1;
+                continue;
+            }
             "--format" => {
                 format = OutputFormat::parse(next.unwrap_or_else(|| usage())).unwrap_or_else(|| usage())
             }
@@ -167,6 +199,46 @@ fn main() {
             std::process::exit(1)
         }
     };
+    // A recipe says where its result goes: over the original, or beside it
+    // under the recipe's suffix. The extension is the kind of file the engine
+    // will write for this input, which for anything but AVIF is the input's
+    // own kind when it is a PNG or a PDF and a JPEG otherwise.
+    match (&recipe, apply) {
+        (Some(r), _) => {
+            let extension = if r.format == OutputFormat::Avif {
+                "avif"
+            } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+                "png"
+            } else if squint_core::pdf::is_pdf(&bytes) {
+                "pdf"
+            } else {
+                "jpg"
+            };
+            let destination = squint_core::recipe::destination(r, std::path::Path::new(path), extension)
+                .map_or_else(|| path.clone(), |d| d.to_string_lossy().into_owned());
+            if apply {
+                if out_path.is_some() {
+                    eprintln!("--apply writes where the recipe says, and --out names somewhere else; give one of them");
+                    std::process::exit(2)
+                }
+                // Never over a file that is already there, unless it is the
+                // original the recipe replaces.
+                if destination != *path && std::path::Path::new(&destination).exists() {
+                    eprintln!("{destination} already exists, so nothing was written");
+                    std::process::exit(1)
+                }
+                out_path = Some(destination);
+            } else if out_path.is_none() {
+                println!("recipe {}: --apply would write {destination}", r.name);
+            }
+        }
+        (None, true) => {
+            eprintln!("--apply needs a --recipe to say where the result goes");
+            std::process::exit(2)
+        }
+        (None, false) => {}
+    }
+
     // Scoring one file against another, which is how a fixed-quality result
     // gets a perceptual number attached to it. Handled before any mode is
     // dispatched, so that a PNG can be the reference: the PNG branch below

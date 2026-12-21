@@ -11,6 +11,7 @@ pub mod tiff;
 pub mod gainmap;
 pub mod gif;
 pub mod png;
+pub mod recipe;
 pub mod source;
 pub mod svg;
 pub mod pdf;

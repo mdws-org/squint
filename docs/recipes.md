@@ -26,7 +26,7 @@ One `key = value` per line. Blank lines and lines starting with `#` are ignored.
 | `target` | number, 30 to 100 | no, 80 | Perceptual target; `quality` mode only |
 | `quality` | whole number, 1 to 100 | no, 75 | Fixed quality; `fast` mode only |
 | `png-quality` | whole number, -1 to 100 | no, 70 | Colour floor for a PNG; -1 is lossless |
-| `summary` | up to 120 characters, none of them a control character | no | The line under the picker |
+| `summary` | 1 to 120 characters, none of them a control character | no | The line under the picker |
 
 A recipe with no `suffix` and `format = jpeg` replaces the file in place. One with `format = avif` writes `name.avif` beside the original, or `name<suffix>.avif` with a suffix. A `max-dimension` needs a `suffix` unless the format is `avif`: a resized copy never replaces the original.
 
