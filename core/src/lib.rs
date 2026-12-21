@@ -1191,23 +1191,26 @@ fn optimize_within(bytes: &[u8], format: OutputFormat, settings: &Settings, qual
             && converted_from.is_none()
             && gainmap::extract(bytes).is_some_and(|found| found.has_gain_map)
         {
-            let mut r =
-                hdr_kept(&hdr, OutputFormat::Jpeg, &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat)?;
+            let mut r = hdr_kept(&hdr, None, &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat)?;
             r.quality_fallback = quality_fallback;
             return Ok(r);
         }
         if format == OutputFormat::Avif && (has_gain_map(bytes) || src.has_gain_map) {
-            match hdr_kept(&hdr, OutputFormat::Avif, &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat) {
-                Ok(mut r) => {
-                    r.quality_fallback = quality_fallback;
-                    r.converted_from = converted_from;
-                    return Ok(r);
+            // A map that cannot be carried, or that the system will not write,
+            // is not a reason to refuse the conversion: the picture is written
+            // without it below and the result says the range was removed. It
+            // is made ready before anything is searched, so a map that cannot
+            // be carried costs no search.
+            if let Ok(map) = imageio::gain_map_for_avif(bytes, orientation, image.width, image.height) {
+                match hdr_kept(&hdr, Some(&map), &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat) {
+                    Ok(mut r) => {
+                        r.quality_fallback = quality_fallback;
+                        r.converted_from = converted_from;
+                        return Ok(r);
+                    }
+                    Err(Error::Encode(_)) => {}
+                    Err(e) => return Err(e),
                 }
-                // A map the system cannot read or will not write is not a
-                // reason to refuse the conversion: the picture is written
-                // without it below and the result says the range was removed.
-                Err(Error::Encode(_)) => {}
-                Err(e) => return Err(e),
             }
         }
     }
@@ -1289,7 +1292,8 @@ struct HdrSource<'a> {
 }
 
 /// Write a photograph at its own size, keeping its gain map: a JPEG rewritten
-/// in place, or any photograph converted to AVIF.
+/// in place, or, given a map made ready for it, any photograph converted to
+/// AVIF.
 ///
 /// The system encoder writes the whole file and copies the map across from the
 /// source, as `imageio::encode_jpeg_with_gain_map` explains. The map is laid out
@@ -1301,7 +1305,7 @@ struct HdrSource<'a> {
 #[expect(clippy::too_many_arguments, reason = "the search settings optimize_as received, passed through unchanged")]
 fn hdr_kept(
     source: &HdrSource,
-    format: OutputFormat,
+    avif_map: Option<&imageio::GainMap>,
     upright: &Image,
     icc: Option<&[u8]>,
     mode: Mode,
@@ -1310,7 +1314,7 @@ fn hdr_kept(
     max_probes: usize,
     size_to_beat: SizeToBeat,
 ) -> Result<Optimized, Error> {
-    let avif = format == OutputFormat::Avif;
+    let avif = avif_map.is_some();
     // A JPEG keeps the source's layout and a tag that says how to turn it; an
     // AVIF is written upright with the map turned to match, for the reason
     // `imageio::encode_avif_with_gain_map` gives.
@@ -1342,11 +1346,9 @@ fn hdr_kept(
         _ => ((fixed_quality * 2.0 / 3.0).clamp(20.0, 98.0), None, Vec::new()),
     };
 
-    let orientation = source.orientation.max(1);
-    let data = if avif {
-        imageio::encode_avif_with_gain_map(&laid, quality, icc, orientation, source.bytes)?
-    } else {
-        imageio::encode_jpeg_with_gain_map(&laid, quality, icc, orientation, source.bytes)?
+    let data = match avif_map {
+        Some(map) => imageio::encode_avif_with_gain_map(&laid, quality, icc, map)?,
+        None => imageio::encode_jpeg_with_gain_map(&laid, quality, icc, source.orientation.max(1), source.bytes)?,
     };
     if let Some(limit) = size_to_beat {
         if data.len() >= limit {

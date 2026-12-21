@@ -1,0 +1,356 @@
+/// and nothing is replaced.
+#[expect(clippy::too_many_arguments, reason = "mirrors the C entry point squint_optimize_as, one argument per caller setting")]
+pub fn optimize_as(
+    bytes: &[u8],
+    format: OutputFormat,
+    mode: Mode,
+    target: f64,
+    fixed_quality: f32,
+    png_min_quality: Option<u8>,
+    max_probes: usize,
+    max_dimension: Option<u32>,
+) -> Result<Optimized, Error> {
+    let settings = Settings { mode, target, fixed_quality, png_min_quality, max_probes, max_dimension };
+    optimize_within(bytes, format, &settings, max_quality_pixels())
+}
+
+/// What a caller asked `optimize_as` for, carried as one value.
+#[derive(Clone, Copy)]
+struct Settings {
+    mode: Mode,
+    target: f64,
+    fixed_quality: f32,
+    png_min_quality: Option<u8>,
+    max_probes: usize,
+    max_dimension: Option<u32>,
+}
+
+/// `optimize_as`, with the largest picture a quality search may take on named
+/// rather than taken from `max_quality_pixels()`.
+fn optimize_within(bytes: &[u8], format: OutputFormat, settings: &Settings, quality_pixels: usize) -> Result<Optimized, Error> {
+    let Settings { mode, target, fixed_quality, png_min_quality, max_probes, max_dimension } = *settings;
+    if mode == Mode::Strip {
+        return strip_typed(bytes, None);
+    }
+
+    // An SVG is not refused here. It rasterizes in `Source::open` and comes
+    // back with `converted_from` set, exactly as a HEIC does. What must not
+    // happen is the result landing on top of the drawing, and that is the
+    // caller's to prevent: the engine cannot see where its output will go.
+
+    // A GIF is a palette format with frames and squint has no GIF encoder, so
+    // Strip above is the only mode that reads one.
+    if gif::is_gif(bytes) {
+        return Err(Error::ReadOnlyFormat { format: "GIF" });
+    }
+
+    if tiff::is_tiff(bytes) {
+        return Err(Error::ReadOnlyFormat { format: "TIFF" });
+    }
+
+    // A still WebP is re-encoded as a JPEG, exactly as a HEIC is, and arrives
+    // through `Source::open` below with `converted_from` set. An animation has
+    // no encoder here and is refused before it reaches a decoder that would
+    // hand back its first frame and nothing else, which is the same reason a
+    // GIF is refused above.
+    if webp::is_webp(bytes) && webp::is_animated(bytes) {
+        return Err(Error::ReadOnlyFormat { format: "WebP" });
+    }
+
+    // The ISOBMFF spelling of the same thing. `Source::open` refuses these too,
+    // but the refusal belongs beside the other formats that cannot be
+    // re-encoded, where a reader looking for what squint will not convert finds
+    // the whole list in one place.
+    if heif::is_image_sequence(bytes) {
+        return Err(Error::ReadOnlyFormat { format: heif::container_name(bytes) });
+    }
+
+    // A PDF is not a picture and never becomes one: it is rewritten as itself,
+    // with the pictures inside it re-encoded in place. Naming another format
+    // for one is refused rather than quietly ignored.
+    if pdf::is_pdf(bytes) {
+        if format != OutputFormat::Jpeg {
+            return Err(Error::ReadOnlyFormat { format: "PDF" });
+        }
+        let r = pdf::rewrite(
+            bytes,
+            mode,
+            target,
+            fixed_quality,
+            max_probes,
+            Some(pdf::DEFAULT_MAX_DPI),
+        )?;
+        if r.data.len() >= bytes.len() {
+            return Err(Error::NoSmallerResult {
+                best_bytes: r.data.len(),
+                original_bytes: bytes.len(),
+            });
+        }
+        return Ok(Optimized {
+            data: r.data,
+            probes: Vec::new(),
+            score: None,
+            quality: None,
+            hdr: Hdr::Absent,
+            quantized: false,
+            original_bytes: bytes.len(),
+            converted_from: None,
+            attachments: r.attachments,
+            scripts: r.scripts,
+            quality_fallback: r.quality_fallback,
+        });
+    }
+
+    // A PNG asked for as a PNG stays one. A PNG asked for as something else is
+    // a conversion like any other and goes through the decode path below.
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) && format == OutputFormat::Jpeg {
+        let effort = match mode {
+            Mode::Quality => png::Effort::Thorough,
+            // Strip returns before reaching here; Fast must not pay the
+            // thorough preset, which costs an order of magnitude for a few
+            // percent.
+            Mode::Fast | Mode::Strip => png::Effort::Quick,
+        };
+        let r = png::optimize_png_within(
+            bytes,
+            png_min_quality,
+            (mode == Mode::Quality).then_some(target),
+            effort,
+            max_dimension,
+            quality_pixels,
+        )?;
+        return Ok(Optimized {
+            data: r.data,
+            probes: Vec::new(),
+            score: r.score,
+            quality: None,
+            hdr: Hdr::Absent,
+            quantized: r.quantized,
+            original_bytes: bytes.len(),
+            converted_from: None,
+            attachments: 0,
+            scripts: 0,
+            quality_fallback: r.quality_fallback,
+        });
+    }
+
+    let src = Source::open(bytes, max_dimension)?;
+    // A format the caller named is a conversion just as much as a HEIC arriving
+    // for re-encoding is, and the file it produces is a different kind of thing
+    // from the one it read. Naming what it came from needs the input's own name,
+    // which `Source` supplies only for the formats it converts; a JPEG and a PNG
+    // are read as themselves and say nothing.
+    let converted_from = src.converted_from.or(if format == OutputFormat::Jpeg {
+        None
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("PNG")
+    } else {
+        Some("JPEG")
+    });
+    // Nothing is being replaced when the format changes, so there is no size
+    // to beat. Decided once, here, so that every mode answers the same way.
+    //
+    // A format the caller named is the exception. A HEIC or an SVG is converted
+    // because it cannot be re-encoded as itself, and a raster of a drawing is
+    // legitimately larger than the few hundred bytes the drawing took; asking
+    // for AVIF or WebP is asking for a smaller file of the same picture, and
+    // one that came out larger did not do what was asked. This is what refuses
+    // a photograph encoded as lossless WebP, without anything here having to
+    // guess what a picture is of.
+    let size_to_beat: SizeToBeat = if format != OutputFormat::Jpeg {
+        Some(bytes.len())
+    } else {
+        converted_from.is_none().then_some(bytes.len())
+    };
+    let orientation = src.orientation;
+    let image = src.image;
+    let icc = src.icc;
+
+    // Decided on the picture as decoded, after any cap on its size, since that
+    // is what the search would hold.
+    let quality_fallback = mode == Mode::Quality && image.width.saturating_mul(image.height) > quality_pixels;
+    let mode = if quality_fallback { Mode::Fast } else { mode };
+
+    // A JPEG photograph with a gain map, rewritten in place at its own size,
+    // keeps the map, and so does a photograph converted to AVIF at its own
+    // size. Email and Social copies and capped pictures do not: they are made
+    // to be sent somewhere small, and the original beside them keeps its range.
+    #[cfg(target_os = "macos")]
+    if max_dimension.is_none() {
+        let hdr = HdrSource { bytes, orientation };
+        if format == OutputFormat::Jpeg
+            && converted_from.is_none()
+            && gainmap::extract(bytes).is_some_and(|found| found.has_gain_map)
+        {
+            let mut r =
+                hdr_kept(&hdr, OutputFormat::Jpeg, &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat)?;
+            r.quality_fallback = quality_fallback;
+            return Ok(r);
+        }
+        if format == OutputFormat::Avif && (has_gain_map(bytes) || src.has_gain_map) {
+            match hdr_kept(&hdr, OutputFormat::Avif, &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat) {
+                Ok(mut r) => {
+                    r.quality_fallback = quality_fallback;
+                    r.converted_from = converted_from;
+                    return Ok(r);
+                }
+                // A map the system cannot read or will not write is not a
+                // reason to refuse the conversion: the picture is written
+                // without it below and the result says the range was removed.
+                Err(Error::Encode(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = orientation;
+
+    let (data, score, probes, quality) = match mode {
+        // Strip is handled above and never reaches this match.
+        Mode::Fast | Mode::Strip => {
+            let quality = format.searchable().then_some(fixed_quality);
+            (format.encode(&image, fixed_quality, icc.as_deref())?, None, Vec::new(), quality)
+        }
+        // A lossless format has one outcome, so there is nothing to search for:
+        // probing would encode the same file repeatedly and score it 100 each
+        // time. It is encoded once and reported without a score, because a
+        // number that is always the same measures nothing.
+        Mode::Quality if !format.searchable() => {
+            (format.encode(&image, fixed_quality, icc.as_deref())?, None, Vec::new(), None)
+        }
+        Mode::Quality => {
+            // The ceiling is JPEG's. AVIF was measured past it, so applying the
+            // same number to both would refuse a target this encoder can reach.
+            if format == OutputFormat::Jpeg && target > JPEG_SCORE_CEILING {
+                return Err(Error::Unreachable { best_score: JPEG_SCORE_CEILING });
+            }
+            let r = search_as(format, &image, target, max_probes, size_to_beat, icc.as_deref())?;
+            (r.data, Some(r.chosen.score), r.probes, Some(r.chosen.quality))
+        }
+    };
+
+    // Reached by a copy, a capped picture, a conversion to JPEG or WebP, or a
+    // picture with no map. A map is carried only by `hdr_kept`, which needs
+    // the system encoder and the source's own layout; here the picture was
+    // turned upright and written without one, and that is reported as dropped
+    // rather than lost quietly.
+    let hdr = if has_gain_map(bytes) || src.has_gain_map { Hdr::Dropped } else { Hdr::Absent };
+
+    // Checked on the finished file rather than the picture alone: carrying the
+    // gain map costs bytes, and an optimizer must never grow a file.
+    if let Some(limit) = size_to_beat {
+        if data.len() >= limit {
+            return Err(Error::NoSmallerResult {
+                best_bytes: data.len(),
+                original_bytes: limit,
+            });
+        }
+    }
+    Ok(Optimized {
+        data,
+        probes,
+        score,
+        quality,
+        hdr,
+        quantized: false,
+        original_bytes: bytes.len(),
+        converted_from,
+        attachments: 0,
+        scripts: 0,
+        quality_fallback,
+    })
+}
+
+/// The EXIF orientation that undoes another. Orientations 6 and 8 are quarter
+/// turns in opposite directions; every other one undoes itself.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only the macOS Image I/O path calls it"))]
+fn inverse_orientation(orientation: u16) -> u16 {
+    match orientation {
+        6 => 8,
+        8 => 6,
+        o => o,
+    }
+}
+
+/// The source a kept gain map is copied from, and how its pixels were laid out.
+#[cfg(target_os = "macos")]
+struct HdrSource<'a> {
+    bytes: &'a [u8],
+    orientation: u16,
+}
+
+/// Write a photograph at its own size, keeping its gain map: a JPEG rewritten
+/// in place, or any photograph converted to AVIF.
+///
+/// The system encoder writes the whole file and copies the map across from the
+/// source, as `imageio::encode_jpeg_with_gain_map` explains. The map is laid out
+/// the way the source's pixels were, so a JPEG is turned back to that layout
+/// and the orientation is written as a tag rather than applied. The search runs on
+/// the picture without the map, which does not change it, and the map is
+/// attached once to the encode that was chosen.
+#[cfg(target_os = "macos")]
+#[expect(clippy::too_many_arguments, reason = "the search settings optimize_as received, passed through unchanged")]
+fn hdr_kept(
+    source: &HdrSource,
+    format: OutputFormat,
+    upright: &Image,
+    icc: Option<&[u8]>,
+    mode: Mode,
+    target: f64,
+    fixed_quality: f32,
+    max_probes: usize,
+    size_to_beat: SizeToBeat,
+) -> Result<Optimized, Error> {
+    let avif = format == OutputFormat::Avif;
+    // A JPEG keeps the source's layout and a tag that says how to turn it; an
+    // AVIF is written upright with the map turned to match, for the reason
+    // `imageio::encode_avif_with_gain_map` gives.
+    let laid = if avif {
+        Image { pixels: upright.pixels.clone(), width: upright.width, height: upright.height }
+    } else {
+        let back = inverse_orientation(source.orientation);
+        let (pixels, width, height) = oriented(&upright.pixels, upright.width, upright.height, back);
+        Image { pixels, width, height }
+    };
+
+    let (quality, score, probes) = match mode {
+        Mode::Quality => {
+            // The ceiling is JPEG's; AVIF was measured past it.
+            if !avif && target > JPEG_SCORE_CEILING {
+                return Err(Error::Unreachable { best_score: JPEG_SCORE_CEILING });
+            }
+            let searched = if avif { OutputFormat::Avif } else { OutputFormat::JpegSystem };
+            let r = search_as(searched, &laid, target, max_probes, size_to_beat, icc)?;
+            (r.chosen.quality, Some(r.chosen.score), r.probes)
+        }
+        // AVIF is written by the system encoder with or without a map, so the
+        // fixed quality means here what it means everywhere else.
+        _ if avif => (fixed_quality, None, Vec::new()),
+        // Fast measures nothing, so the fixed quality is carried across to the
+        // system encoder's scale: mozjpeg at 75 scored 77.0 on the photograph
+        // the curve above was fitted to, and the system encoder at 50 scored
+        // 79.2, so two thirds of the mozjpeg figure lands just above it.
+        _ => ((fixed_quality * 2.0 / 3.0).clamp(20.0, 98.0), None, Vec::new()),
+    };
+
+    let orientation = source.orientation.max(1);
+    let data = if avif {
+        imageio::encode_avif_with_gain_map(&laid, quality, icc, orientation, source.bytes)?
+    } else {
+        imageio::encode_jpeg_with_gain_map(&laid, quality, icc, orientation, source.bytes)?
+    };
+    if let Some(limit) = size_to_beat {
+        if data.len() >= limit {
+            return Err(Error::NoSmallerResult { best_bytes: data.len(), original_bytes: limit });
+        }
+    }
+    Ok(Optimized {
+        data,
+        probes,
+        score,
+        quality: Some(quality),
+        hdr: Hdr::Preserved,
+        quantized: false,
+        original_bytes: source.bytes.len(),
+        converted_from: None,
+        attachments: 0,
