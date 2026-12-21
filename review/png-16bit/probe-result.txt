@@ -1,0 +1,18 @@
+grey-rgb16-p3.png      385 KB ->       4 KB    1.0%  lossless (16-bit kept)  0.046s
+grey-rgb8-p3.png      193 KB ->       2 KB    0.8%  lossless  0.011s
+animated PNG can have its location and camera data removed, but squint cannot re-encode it yet; the file was not changed
+animated PNG can have its location and camera data removed, but squint cannot re-encode it yet; the file was not changed
+grey-rgb16-p3.png 393925 bytes depth 16 colour type 2 profile space 'RGB ' chunks IHDR iCCP IDAT IEND
+out-grey-rgb16-p3.png 3821 bytes depth 16 colour type 2 profile space 'RGB ' chunks IHDR iCCP IDAT IEND
+grey-rgb8-p3.png 197302 bytes depth 8 colour type 2 profile space 'RGB ' chunks IHDR iCCP IDAT IEND
+out-grey-rgb8-p3.png 1536 bytes depth 8 colour type 3 profile space 'RGB ' chunks IHDR iCCP PLTE IDAT IEND
+anim8.png 393949 bytes depth 8 colour type 2 profile space '' chunks IHDR acTL fcTL IDAT fdAT IEND
+out-anim8.png NOT WRITTEN
+anim16.png 787195 bytes depth 16 colour type 2 profile space '' chunks IHDR acTL fcTL IDAT fdAT IEND
+out-anim16.png NOT WRITTEN
+  space: RGB
+  profile: Display P3
+  bitsPerSample: 16
+  space: RGB
+  profile: <nil>
+  bitsPerSample: 8
