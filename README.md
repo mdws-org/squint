@@ -241,6 +241,18 @@ squint <image> [--mode fast|quality|strip] [--target <score>] [--quality <n>] [-
 
 It reads every format the application reads, including a PDF, and reports what it wrote, the score where one was measured, and whether the colour profile and the HDR gain map survived. Without `--out` it writes nothing and reports what it would have done, which is how a result is measured before a file is touched.
 
+### On Linux and Windows
+
+The same harness is built for Linux (x86-64 and arm64) and Windows (x86-64) and attached to each release as `squint-cli-<version>-<platform>`, with the SHA-256 of each archive in `squint-cli-SHA256SUMS.txt`. Compare the sum before running one:
+
+```
+sha256sum -c squint-cli-SHA256SUMS.txt --ignore-missing
+```
+
+These builds are not signed. Windows SmartScreen will say so the first time the program runs, and nothing but the sum ties the file to this repository. They are command-line only: there is no window and nothing in a file manager's menu.
+
+They do everything that does not go through Apple's Image I/O. JPEG, PNG, WebP, GIF, TIFF, SVG and PDF behave as on a Mac. A HEIC or an AVIF can have its metadata stripped but is not decoded or written, an HDR gain map is not carried through a re-encode (Strip keeps one, since it copies the file's own bytes), and Strip does not make its check that a camera raw still opens, so it refuses those files.
+
 ## Shipped
 
 Formats are tracked separately for reading and writing. Squint reads anything a person is likely to have, because Strip is useful on a file it cannot re-encode, while writing a format is a larger commitment.
