@@ -359,6 +359,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fearless_simd"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -538,6 +544,68 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "j2k"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7fd6823c81101998d5d22c8b9032050a36394bba9f5a57711a7511ffcfa22690"
+dependencies = [
+ "bytemuck",
+ "j2k-core",
+ "j2k-native",
+ "j2k-types",
+ "moxcms",
+ "rayon",
+ "thiserror",
+]
+
+[[package]]
+name = "j2k-codec-math"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36edb466964327dd7b6a881ae7994b20ee61725e3a53c40442d69a4b1b6d1e4a"
+dependencies = [
+ "j2k-types",
+]
+
+[[package]]
+name = "j2k-core"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aeabb607a3f7d5addeb4962ad03341db9c3a2b9714d22e48874a28fb8d7e57b5"
+dependencies = [
+ "libc",
+ "thiserror",
+ "windows-sys",
+]
+
+[[package]]
+name = "j2k-native"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d23bb5194ac84ec02422820fe929aedb44ce98e44a16fcfd6b722db29e2ece4c"
+dependencies = [
+ "bytemuck",
+ "fearless_simd",
+ "j2k-codec-math",
+ "j2k-profile",
+ "j2k-types",
+ "libm",
+ "rayon",
+]
+
+[[package]]
+name = "j2k-profile"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63c53b14c571b23ae00f40a1e8aba3922ade5ffc136c585c4462f7b2baddaa41"
+
+[[package]]
+name = "j2k-types"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75b49d7aa2b189e6a6a721dd745ae1e527f0d7b249a65534b64d378ec04d92ed"
 
 [[package]]
 name = "jobserver"
@@ -1062,6 +1130,7 @@ dependencies = [
  "flate2",
  "image",
  "imagequant",
+ "j2k",
  "lopdf",
  "mozjpeg",
  "oxipng",
@@ -1300,6 +1369,21 @@ name = "winarm-cpufeatures"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d107c80dd656e1a2c254dfb1d57ece73b7f515b8a8684c270c23cab68f4a440d"
+
+[[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link",
+]
 
 [[package]]
 name = "xmlwriter"

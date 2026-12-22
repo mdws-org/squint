@@ -194,6 +194,7 @@ These hold across every release.
 | JPEG, PNG and WebP decoding; lossless WebP encoding | [image](https://github.com/image-rs/image) | MIT OR Apache-2.0 |
 | SVG rasterization | [resvg](https://github.com/linebender/resvg) | Apache-2.0 OR MIT |
 | PDF object model | [lopdf](https://github.com/J-F-Liu/lopdf) | MIT |
+| JPEG 2000 decoding, for the pictures inside a PDF | [j2k](https://github.com/frames-sg/j2k) | MIT OR Apache-2.0 |
 | HEIC and AVIF decoding, AVIF encoding | Image I/O | Apple system framework, macOS only |
 
 Squint is GPL-3.0 because it links libimagequant, which is the only PNG quantizer implementing a quality floor. GPL-3 rather than GPL-2 is required, because resvg is Apache-2.0 and Apache-2.0 is incompatible with GPL-2.
@@ -284,7 +285,7 @@ Formats are tracked separately for reading and writing. Squint reads anything a 
 
 - Lossy WebP, which would mean a C dependency.
 - AVIF written anywhere but macOS, which would mean a pure-Rust encoder that can embed a colour profile.
-- Inside a PDF, a fax-coded page, a JPEG 2000 image and a CMYK image are left as they were. The 150 dpi cap is not a control.
+- Inside a PDF, a fax-coded page and a CMYK image are left as they were. A JPEG 2000 image is re-encoded as a JPEG when it is plain: eight bits a channel, sRGB or grey, with no palette, alpha or embedded profile inside the JPEG 2000 data, and no colour profile named for it in the PDF. Any other JPEG 2000 image is left as it was. The 150 dpi cap is not a control.
 - Balanced mode, parked for the reason under Modes.
 - A Finder Sync extension, so the presets are a submenu rather than six entries under Services.
 - Further recipes beyond the Email and Social presets.
