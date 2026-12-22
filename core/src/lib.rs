@@ -427,17 +427,32 @@ fn strip_gain_map(map: &[u8]) -> Result<Vec<u8>, Error> {
 /// its location should not also take away half its brightness, or one eye of
 /// a stereo pair. An `orientation` other than 1 goes back on the primary as a
 /// tag, before anything else, because it lengthens the picture and the index
-/// records where the picture ends. Returns the file and what became of a gain
-/// map; `None` when the primary does not walk as a JPEG.
+/// records where the picture ends. So do the two maker note values an iPhone
+/// applies its gain map by, when the file has a gain map: with them gone the
+/// map is still there and the picture is shown without it. Returns the file
+/// and what became of a gain map; `None` when the primary does not walk as a
+/// JPEG.
 pub(crate) fn strip_jpeg_file(bytes: &[u8], orientation: u16) -> Result<Option<(Vec<u8>, Hdr)>, Error> {
-    let bare = metadata::strip_jpeg(bytes).and_then(|stripped| match orientation {
-        1 => Some(stripped),
-        turned => gainmap::insert_segments(&stripped, &[(0xE1, metadata::orientation_segment(turned))]),
+    let found = gainmap::extract(bytes);
+    let headroom = found.as_ref().filter(|found| found.has_gain_map).and_then(|_| {
+        gainmap::segments(bytes)
+            .into_iter()
+            .find(|(marker, _, payload)| *marker == 0xE1 && payload.starts_with(b"Exif\0\0"))
+            .and_then(|(_, _, payload)| heif::jpeg_headroom(payload))
+    });
+    let exif = match (headroom, orientation) {
+        (Some(headroom), turned) => Some(heif::jpeg_exif_segment(headroom, turned)),
+        (None, 1) => None,
+        (None, turned) => Some(metadata::orientation_segment(turned)),
+    };
+    let bare = metadata::strip_jpeg(bytes).and_then(|stripped| match exif {
+        None => Some(stripped),
+        Some(exif) => gainmap::insert_segments(&stripped, &[(0xE1, exif)]),
     });
     let Some(bare) = bare else {
         return Ok(None);
     };
-    Ok(Some(match gainmap::extract(bytes) {
+    Ok(Some(match found {
         Some(found) => {
             let cleaned = found
                 .images
@@ -1672,11 +1687,12 @@ mod tests {
 
     /// A raw file whose embedded preview carries its own EXIF, as an iPhone
     /// ProRAW file's does with the GPS position in it, strips: the preview's
-    /// EXIF is rewritten in place. One whose gain map carries more than its
-    /// rendering parameters is refused with its own message rather than as a
-    /// TIFF laid out wrongly.
+    /// EXIF is rewritten in place. So is the XMP of a gain map that carries
+    /// more than its rendering parameters, and one whose parameters cannot
+    /// be told from the rest is refused with its own message rather than as
+    /// a TIFF laid out wrongly.
     #[test]
-    fn a_tiff_whose_preview_carries_exif_strips_and_an_unclean_gain_map_is_refused() {
+    fn a_tiff_whose_preview_carries_exif_strips_and_an_unclean_gain_map_is_cleaned_or_refused() {
         let tiff_with = |preview: &[u8]| {
             let mut tiff = vec![b'I', b'I', 42, 0, 0, 0, 0, 0];
             tiff.extend_from_slice(preview);
@@ -1706,6 +1722,16 @@ mod tests {
         pair.extend_from_slice(&((gain_map_xmp.len() + 2) as u16).to_be_bytes());
         pair.extend_from_slice(gain_map_xmp);
         pair.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0x11, 0xFF, 0xD9]);
+        let out = optimize(&tiff_with(&pair), Mode::Strip, 0.0, 0.0, None, 0, None)
+            .unwrap_or_else(|e| panic!("expected the gain map's XMP rewritten, got {e:?}"));
+        assert_eq!(out.data.len(), tiff_with(&pair).len(), "nothing in the file moved");
+        assert!(!holds(&out.data, b"iPhone 12 Pro") && !holds(&out.data, b"CreatorTool"), "the camera's name was kept");
+        assert!(holds(&out.data, b"<HDRGainMap:HDRGainMapVersion>65536</HDRGainMap:HDRGainMapVersion>"));
+
+        let at = pair.windows(17).position(|w| w == b"<xmp:CreatorTool>").unwrap();
+        pair.splice(at..at + 17 + 13 + 18, b"<HDRGainMap:Camera>12</HDRGainMap:Camera>".iter().copied());
+        let length = (pair.len() - 13 - 7) as u16;
+        pair[13..15].copy_from_slice(&length.to_be_bytes());
         let preview: &[u8] = &pair;
         match optimize(&tiff_with(preview), Mode::Strip, 0.0, 0.0, None, 0, None) {
             Err(Error::PreviewMetadata) => {}
@@ -2158,6 +2184,11 @@ mod tests {
     /// each the smallest JPEG the stripper walks, one secondary per XMP packet
     /// given. The primary carries EXIF, so Strip always has something to remove.
     fn joined_with(secondary_xmp: &[&str]) -> Vec<u8> {
+        joined_with_exif(b"Exif\0\0camera serial".to_vec(), secondary_xmp)
+    }
+
+    /// The same, with the primary's EXIF segment given.
+    fn joined_with_exif(exif: Vec<u8>, secondary_xmp: &[&str]) -> Vec<u8> {
         let tiny = |segs: &[(u8, Vec<u8>)]| {
             let bare = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x11, 0x22, 0xFF, 0xD9];
             gainmap::insert_segments(&bare, segs).unwrap()
@@ -2165,7 +2196,7 @@ mod tests {
         let xmp = |packet: &str| {
             (0xE1, [&b"http://ns.adobe.com/xap/1.0/\0"[..], packet.as_bytes()].concat())
         };
-        let primary = tiny(&[(0xE1, b"Exif\0\0camera serial".to_vec())]);
+        let primary = tiny(&[(0xE1, exif)]);
         let secondaries: Vec<Vec<u8>> = secondary_xmp.iter().map(|p| tiny(&[xmp(p)])).collect();
         gainmap::attach(&primary, &secondaries, None).unwrap()
     }
@@ -2185,20 +2216,88 @@ mod tests {
         }
     }
 
-    /// A gain map is unusable without its parameters, so one whose XMP holds
-    /// anything more is refused rather than written back flat.
+    /// An iPhone applies its gain map by two values in the EXIF maker note.
+    /// Strip writes those back, with the orientation, beside a gain map, and
+    /// nothing else of the EXIF; without a gain map it writes neither.
     #[test]
-    fn strip_refuses_a_gain_map_whose_xmp_says_where_it_was_taken() {
+    fn strip_keeps_the_maker_note_values_a_gain_map_is_applied_by() {
+        let exif_of = |jpeg: &[u8]| {
+            gainmap::segments(jpeg)
+                .into_iter()
+                .find(|(marker, _, payload)| *marker == 0xE1 && payload.starts_with(b"Exif\0\0"))
+                .map(|(_, _, payload)| payload.to_vec())
+        };
+        let values = [(351_733, 100_000), (-12_345, 100_000)];
+        let mut exif = heif::jpeg_exif_segment(values, 6);
+        exif.extend_from_slice(b" camera serial");
+
+        let with_map = joined_with_exif(exif.clone(), &[heif::tests::IPHONE_JPEG_GAIN_MAP_XMP]);
+        let (out, hdr) = strip_jpeg_file(&with_map, 6).unwrap().expect("the file walks as a JPEG");
+        assert_eq!(hdr, Hdr::Preserved);
+        let kept = exif_of(&out).expect("an EXIF segment was written back");
+        assert_eq!(heif::jpeg_headroom(&kept), Some(values));
+        assert_eq!(extract_orientation(&out), 6);
+        assert!(!holds(&out, b"camera serial"));
+        assert_eq!(gainmap::extract(&out).map(|found| found.images.len()), Some(1), "the index still finds the map");
+
+        let (upright, _) = strip_jpeg_file(&with_map, 1).unwrap().unwrap();
+        assert_eq!(exif_of(&upright).and_then(|kept| heif::jpeg_headroom(&kept)), Some(values));
+
+        let bare = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x11, 0x22, 0xFF, 0xD9];
+        let alone = gainmap::insert_segments(&bare, &[(0xE1, exif)]).unwrap();
+        let (out, hdr) = strip_jpeg_file(&alone, 1).unwrap().unwrap();
+        assert_eq!(hdr, Hdr::Absent);
+        assert_eq!(exif_of(&out), None, "a picture with no gain map kept part of its EXIF");
+
+        // Nor beside a secondary that is not a gain map.
+        let depth = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="51,30.4N"/></rdf:RDF></x:xmpmeta>"#;
+        let mut exif = heif::jpeg_exif_segment(values, 1);
+        exif.extend_from_slice(b" camera serial");
+        let (out, hdr) = strip_jpeg_file(&joined_with_exif(exif, &[depth]), 1).unwrap().unwrap();
+        assert_eq!(hdr, Hdr::Absent);
+        assert_eq!(exif_of(&out), None, "a picture with no gain map kept part of its EXIF");
+    }
+
+    /// A gain map whose XMP holds its parameters and more keeps the
+    /// parameters and loses the rest.
+    #[test]
+    fn strip_keeps_only_the_parameters_of_a_gain_map_whose_xmp_says_where_it_was_taken() {
         let located = heif::tests::IPHONE_JPEG_GAIN_MAP_XMP.replace(
             "xmlns:apdi=",
             "xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" exif:GPSLatitude=\"51,30.4N\" xmlns:apdi=",
+        );
+        let out = optimize(&joined_with(&[&located]), Mode::Strip, 0.0, 0.0, None, 0, None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out.hdr, Hdr::Preserved);
+        assert!(!holds(&out.data, b"GPSLatitude") && !holds(&out.data, b"51,30.4N"), "the location was kept");
+        assert!(!holds(&out.data, b"camera serial"));
+        assert_eq!(gainmap::extract(&out.data).map(|found| found.images.len()), Some(1));
+        for kept in [
+            &b"<apdi:AuxiliaryImageType>urn:com:apple:photo:2020:aux:hdrgainmap</apdi:AuxiliaryImageType>"[..],
+            b"<apdi:NativeFormat>1278226488</apdi:NativeFormat>",
+            b"<apdi:StoredFormat>1278226488</apdi:StoredFormat>",
+            b"<HDRGainMap:HDRGainMapVersion>131072</HDRGainMap:HDRGainMapVersion>",
+            b"<HDRGainMap:HDRGainMapHeadroom>2.839412</HDRGainMap:HDRGainMapHeadroom>",
+        ] {
+            assert!(holds(&out.data, kept), "the map lost a parameter");
+        }
+    }
+
+    /// A gain map is unusable without its parameters, so one whose XMP holds
+    /// a parameter that cannot be told from the rest is refused rather than
+    /// written back flat.
+    #[test]
+    fn strip_refuses_a_gain_map_whose_parameters_cannot_be_told_from_the_rest() {
+        let located = heif::tests::IPHONE_JPEG_GAIN_MAP_XMP.replace(
+            "<apdi:NativeFormat>",
+            "<HDRGainMap:Latitude>51.5</HDRGainMap:Latitude><apdi:NativeFormat>",
         );
         match optimize(&joined_with(&[&located]), Mode::Strip, 0.0, 0.0, None, 0, None) {
             Err(Error::Encode(m)) => assert!(m.contains("gain map"), "{m}"),
             Err(e) => panic!("refused for the wrong reason: {e}"),
             Ok(out) => panic!(
                 "written, with the location {}",
-                if holds(&out.data, b"GPSLatitude") { "kept" } else { "removed" }
+                if holds(&out.data, b"Latitude") { "kept" } else { "removed" }
             ),
         }
     }

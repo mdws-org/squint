@@ -179,6 +179,15 @@ fn clean_segment(marker: u8, payload: &[u8], later: bool) -> Segment {
         }
         0xE1 if later && payload.starts_with(crate::gainmap::XMP_TAG) => match crate::gainmap::map_xmp(&payload[crate::gainmap::XMP_TAG.len()..]) {
             crate::gainmap::MapXmp::Keep => Segment::Keep,
+            // Written over the packet it replaces, padded to the same length.
+            crate::gainmap::MapXmp::Rewrite(packet) => {
+                let mut kept = [crate::gainmap::XMP_TAG, &packet].concat();
+                if kept.len() > payload.len() {
+                    return Segment::Refuse;
+                }
+                kept.resize(payload.len(), b' ');
+                Segment::Replace(kept)
+            }
             crate::gainmap::MapXmp::Drop => blank(),
             crate::gainmap::MapXmp::Refuse => Segment::Refuse,
         },
