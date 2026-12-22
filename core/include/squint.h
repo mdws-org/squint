@@ -99,6 +99,36 @@ SquintResult squint_strip_typed(const uint8_t *input, size_t input_len, const ch
 
 void squint_result_free(SquintResult result);
 
+// A recipe: a named treatment read from a text file (docs/recipes.md). Text
+// fields are UTF-8, ended by a zero byte.
+typedef struct {
+    int mode;           // SQUINT_MODE_
+    int format;         // SQUINT_FORMAT_JPEG or SQUINT_FORMAT_AVIF
+    int max_dimension;  // 0 when the recipe gives none
+    int quality;
+    int png_quality;    // -1 for lossless
+    double target;
+    char name[164];
+    char suffix[36];    // empty when the recipe gives none
+    char summary[484];  // empty when the recipe gives none
+} SquintRecipe;
+
+// Reads a recipe file. Returns 0 and fills out, or the number of problems
+// found (-1 for a null argument), in which case out is left alone and message,
+// when not null, receives the problems as text, one to a line, cut to fit.
+int squint_recipe_parse(const uint8_t *text, size_t len, SquintRecipe *out,
+                        char *message, size_t message_len);
+
+// Whether id can name a recipe, which is its file's name without ".recipe".
+int squint_recipe_valid_id(const char *id);
+
+#define SQUINT_RECIPE_EMAIL  0
+#define SQUINT_RECIPE_SOCIAL 1
+
+// A recipe that ships inside the engine. Returns 0 and fills out, or 1 for a
+// value that names none.
+int squint_recipe_built_in(int which, SquintRecipe *out);
+
 // Static string, never null, never freed.
 const char *squint_error_message(int code);
 

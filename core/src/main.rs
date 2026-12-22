@@ -106,7 +106,9 @@ fn usage() -> ! {
                  original, never over it. webp is lossless and suits what a PNG
                  suits; on a photograph it will be refused for growing the file
   --recipe       a named treatment: email, social, or <id> for <id>.recipe in
-                 the recipes folder, or a path to a recipe file (docs/recipes.md)
+                 the recipes folder, or a path to a recipe file (docs/recipes.md);
+                 takes the place of --mode, --format, --max-dimension, --target,
+                 --quality and --png-quality
   --apply        with --recipe, write the result where the recipe says
   --against      score this image against another instead of encoding"
     );
@@ -144,8 +146,10 @@ fn main() {
             "--probes" => probes = next.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--against" => against = Some(next.unwrap_or_else(|| usage()).clone()),
             "--out" => out_path = Some(next.unwrap_or_else(|| usage()).clone()),
-            // A recipe stands for the flags it holds, so a flag after it on
-            // the line still has the last word.
+            // A recipe stands for the flags it holds. Those flags are refused
+            // beside it, below: where the result goes is decided from the
+            // recipe, and a flag that changed what is written without changing
+            // where would put a resized or converted file over an original.
             "--recipe" => {
                 let named = next.unwrap_or_else(|| usage());
                 let r = squint_core::recipe::load(named).unwrap_or_else(|e| {
@@ -199,6 +203,14 @@ fn main() {
             std::process::exit(1)
         }
     };
+    if let Some(r) = &recipe {
+        const DECIDED: [&str; 6] = ["--mode", "--format", "--max-dimension", "--target", "--quality", "--png-quality"];
+        if let Some(flag) = args.iter().find(|a| DECIDED.contains(&a.as_str())) {
+            eprintln!("{flag} cannot be given with --recipe: the recipe {} decides it", r.name);
+            std::process::exit(2)
+        }
+    }
+
     // A recipe says where its result goes: over the original, or beside it
     // under the recipe's suffix. The extension is the kind of file the engine
     // will write for this input, which for anything but AVIF is the input's
@@ -221,9 +233,19 @@ fn main() {
                     eprintln!("--apply writes where the recipe says, and --out names somewhere else; give one of them");
                     std::process::exit(2)
                 }
+                // A recipe that writes beside the original must not land on
+                // it, which an AVIF recipe does for a file already named
+                // `.avif`. Compared without regard to case, because the volume
+                // very likely does not regard it either.
+                let on_source = destination.to_lowercase() == path.to_lowercase();
+                if on_source && !r.writes_in_place() {
+                    eprintln!("the result would be written over the original, so nothing was written");
+                    std::process::exit(1)
+                }
                 // Never over a file that is already there, unless it is the
-                // original the recipe replaces.
-                if destination != *path && std::path::Path::new(&destination).exists() {
+                // original the recipe replaces. Asked of the name itself, so a
+                // link that points nowhere still counts as there.
+                if !on_source && std::fs::symlink_metadata(&destination).is_ok() {
                     eprintln!("{destination} already exists, so nothing was written");
                     std::process::exit(1)
                 }

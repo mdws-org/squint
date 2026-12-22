@@ -10,11 +10,11 @@ One file per recipe, named `<id>.recipe`, in Squint's Application Support folder
 - Linux: `$XDG_CONFIG_HOME/squint/recipes/`, or `~/.config/squint/recipes/`
 - Windows: `%APPDATA%\Squint\Recipes\`
 
-The id is the file's name without `.recipe`: 1 to 32 characters from `a-z`, `0-9` and `-`, starting with a letter or digit. `squint photo.jpg --recipe <id>` uses it, and the window lists it after the built-in treatments. `--recipe` also takes a path to a file, which is any argument containing a `/` or ending in `.recipe`. A file named `email.recipe` or `social.recipe` does not replace the built-in of that name; the built-in wins and the file is reported as shadowed.
+The id is the file's name without `.recipe`: 1 to 32 characters from `a-z`, `0-9` and `-`, starting with a letter or digit. `squint photo.jpg --recipe <id>` uses it, and the window lists it after the built-in treatments (the first 24, by file name; only plain files are read, not links). `--recipe` also takes a path to a file, which is any argument containing a `/` or ending in `.recipe`. A file named `email.recipe` or `social.recipe` does not replace the built-in of that name; the built-in wins and the file is reported as shadowed.
 
 ## The file
 
-One `key = value` per line. Blank lines and lines starting with `#` are ignored. Keys are lower case. Spaces around the key and the value are dropped; the value is everything else on the line, and nothing is quoted or escaped. The file is UTF-8, at most 4096 bytes. Lines end with a line feed; a carriage return before it is dropped. A whole number is digits only, with a leading `-` allowed for `png-quality`; a number for `target` is digits with at most one `.` among them.
+One `key = value` per line. Blank lines and lines starting with `#` are ignored. Keys are lower case. Spaces and tabs around a line, a key and a value are dropped, so a comment may be indented; the value is everything else on the line, and nothing is quoted or escaped. The file is UTF-8, at most 4096 bytes. Lines end with a line feed; a carriage return before it is dropped. A whole number is one to six digits and nothing else; `-1` is the one negative value, and only `png-quality` takes it. A number for `target` is digits, or digits, a `.` and more digits, twelve characters at most.
 
 | Key | Value | Needed | Meaning |
 |---|---|---|---|
@@ -28,7 +28,9 @@ One `key = value` per line. Blank lines and lines starting with `#` are ignored.
 | `png-quality` | whole number, -1 to 100 | no, 70 | Colour floor for a PNG; -1 is lossless |
 | `summary` | 1 to 120 characters, none of them a control character | no | The line under the picker |
 
-A recipe with no `suffix` and `format = jpeg` replaces the file in place. One with `format = avif` writes `name.avif` beside the original, or `name<suffix>.avif` with a suffix. A `max-dimension` needs a `suffix` unless the format is `avif`: a resized copy never replaces the original.
+A recipe with no `suffix` and `format = jpeg` replaces the file in place. One with `format = avif` writes `name.avif` beside the original, or `name<suffix>.avif` with a suffix. A `max-dimension` needs a `suffix` unless the format is `avif`: a resized copy never replaces the original. For the same reason a recipe that writes beside the original is refused for a file its result would land on, which is an AVIF recipe with no suffix given a file already named `.avif`.
+
+On the command line `--recipe` measures and reports, and `--apply` writes the result where the recipe says, never over a file that is already there other than an original the recipe replaces. `--mode`, `--format`, `--max-dimension`, `--target`, `--quality` and `--png-quality` cannot be given with `--recipe`.
 
 ## What is refused
 

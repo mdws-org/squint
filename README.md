@@ -243,7 +243,7 @@ squint <image> [--mode fast|quality|strip] [--target <score>] [--quality <n>] [-
 
 It reads every format the application reads, including a PDF, and reports what it wrote, the score where one was measured, and whether the colour profile and the HDR gain map survived. Without `--out` it writes nothing and reports what it would have done, which is how a result is measured before a file is touched.
 
-A recipe is a treatment with a name: a mode, a format and their numbers, in a text file of `key = value` lines. Shrink for Email and Shrink for Social are the two built in (`--recipe email`, `--recipe social`); one of your own goes in `~/Library/Application Support/Squint/Recipes/` as `<id>.recipe` and is used as `--recipe <id>`. A file with a mistake in it is not used, and every mistake is reported with its line. The format is in [docs/recipes.md](docs/recipes.md).
+A recipe is a treatment with a name: a mode, a format and their numbers, in a text file of `key = value` lines. Shrink for Email and Shrink for Social are the two built in (`--recipe email`, `--recipe social`); one of your own goes in `~/Library/Application Support/Squint/Recipes/` as `<id>.recipe` and is used as `--recipe <id>`; the window lists it in its picker after the built-in treatments. `--recipe` alone measures, and `--apply` writes the result where the recipe says. A file with a mistake in it is not used, and every mistake is reported with its line. The format is in [docs/recipes.md](docs/recipes.md).
 
 ## Shipped
 

@@ -344,3 +344,142 @@ mode = fast
 ok mode=fast format=jpeg max-dimension=- suffix=- target=80 quality=75 png-quality=70
 name=Fits
 summary=-
+
+# Added after review, with the rule's wording on numbers made exact.
+
+=== a target that ends in a point
+name = Point
+mode = quality
+target = 80.
+---
+error 3 bad-value
+
+=== a target that begins with a point
+name = Point
+mode = quality
+target = .5
+---
+error 3 bad-value
+
+=== a target of twelve characters fits and thirteen does not
+name = Long
+mode = quality
+target = 75.000000000
+png-quality = 000070
+---
+ok mode=quality format=jpeg max-dimension=- suffix=- target=75 quality=75 png-quality=70
+name=Long
+summary=-
+
+=== numbers past their length
+name = Longer
+mode = quality
+target = 75.0000000000
+png-quality = 0000070
+---
+error 3 bad-value
+error 4 bad-value
+
+=== minus one is the only negative
+name = Negative
+mode = fast
+png-quality = -0
+quality = -1
+---
+error 3 bad-value
+error 4 bad-value
+
+# Added after a reader mapped each rule to a case and found these without one.
+
+=== a size past the largest
+name = Huge
+mode = fast
+max-dimension = 65536
+suffix = -h
+---
+error 3 bad-value
+
+=== a suffix of thirty-two characters fits
+name = Long suffix
+mode = fast
+@repeat 1 suffix = -aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+---
+ok mode=fast format=jpeg max-dimension=- suffix=-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa target=80 quality=75 png-quality=70
+name=Long suffix
+summary=-
+
+=== the lowest target and the highest quality
+name = Thirty
+mode = quality
+target = 30
+---
+ok mode=quality format=jpeg max-dimension=- suffix=- target=30 quality=75 png-quality=70
+name=Thirty
+summary=-
+
+=== a target and a quality past the top
+name = Over
+mode = quality
+target = 100.5
+png-quality = 101
+---
+error 3 bad-value
+error 4 bad-value
+
+=== a quality of one hundred fits and one hundred and one does not
+name = Top
+mode = fast
+quality = 100
+---
+ok mode=fast format=jpeg max-dimension=- suffix=- target=80 quality=100 png-quality=70
+name=Top
+summary=-
+
+=== a quality of one hundred and one
+name = Past
+mode = fast
+quality = 101
+---
+error 3 bad-value
+
+=== a summary of one hundred and twenty characters fits
+name = Summary
+mode = fast
+summary = ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+---
+ok mode=fast format=jpeg max-dimension=- suffix=- target=80 quality=75 png-quality=70
+name=Summary
+summary=ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+
+=== a summary of one hundred and twenty-one characters
+name = Summary
+mode = fast
+summary = sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+---
+error 3 bad-value
+
+=== a summary with a control character in it
+name = Summary
+mode = fast
+summary = bell\x01
+---
+error 3 bad-value
+
+=== strip with a target or a fixed quality
+name = Strip numbers
+mode = strip
+target = 80
+quality = 60
+---
+error 3 conflict
+error 4 conflict
+
+=== an avif recipe with a suffix
+name = Both
+mode = quality
+format = avif
+suffix = -web
+---
+ok mode=quality format=avif max-dimension=- suffix=-web target=80 quality=75 png-quality=70
+name=Both
+summary=-

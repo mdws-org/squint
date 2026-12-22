@@ -260,7 +260,8 @@ pub fn parse(bytes: &[u8]) -> Result<Recipe, Vec<Problem>> {
                 png_quality.is_some()
             }
             "target" => {
-                let plain = value.bytes().any(|b| b.is_ascii_digit())
+                let plain = value.starts_with(|c: char| c.is_ascii_digit())
+                    && value.ends_with(|c: char| c.is_ascii_digit())
                     && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
                     && value.bytes().filter(|b| *b == b'.').count() <= 1
                     && value.len() <= 12;
@@ -412,14 +413,14 @@ mod tests {
             let lines: Vec<&str> = rest.lines().collect();
             let split = lines.iter().position(|l| *l == "---").expect("a --- line");
             let expected: Vec<String> =
-                lines[split + 1..].iter().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
+                lines[split + 1..].iter().filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.to_string()).collect();
             let got = said(&parse(&recipe_bytes(&lines[..split])));
             if got != expected {
                 wrong.push(format!("{title}\n  expected {expected:?}\n  got      {got:?}"));
             }
             cases += 1;
         }
-        assert_eq!(cases, 41, "the case file was not read whole");
+        assert_eq!(cases, 57, "the case file was not read whole");
         assert!(wrong.is_empty(), "{} of {cases} cases:\n{}", wrong.len(), wrong.join("\n"));
     }
 
@@ -440,6 +441,8 @@ mod tests {
         assert_eq!(destination(&email, source, "jpg"), Some("/photos/IMG_1234-email.jpg".into()));
         let avif = parse(b"name = A\nmode = quality\nformat = avif\n").expect("valid");
         assert_eq!(destination(&avif, source, "avif"), Some("/photos/IMG_1234.avif".into()));
+        let both = parse(b"name = B\nmode = quality\nformat = avif\nsuffix = -web\n").expect("valid");
+        assert_eq!(destination(&both, source, "avif"), Some("/photos/IMG_1234-web.avif".into()));
         let plain = parse(b"name = P\nmode = fast\n").expect("valid");
         assert_eq!(destination(&plain, source, "jpg"), None);
     }
