@@ -285,10 +285,14 @@ fn decode_image(doc: &Document, stream: &lopdf::Stream, filter: Option<&[u8]>) -
             Image::decode(&stream.content).ok()
         }
         // JPXDecode alone and without parameters: the stream is a JPEG 2000
-        // file as it would be on disk.
+        // file as it would be on disk. Only under a device space: the file
+        // names sRGB or grey itself, and a reader that went by the file
+        // rather than by a profile in the dictionary would draw the JPEG
+        // written back, which has only the profile, in other colours.
         Some(b"JPXDecode") => {
             let bare = filter_names(doc, &stream.dict)?.len() == 1;
-            if !bare || stream.dict.has(b"DecodeParms") || stream.dict.has(b"DecodeParams") {
+            let device = matches!(doc.dereference(space).ok()?.1, Object::Name(_));
+            if !bare || !device || stream.dict.has(b"DecodeParms") || stream.dict.has(b"DecodeParams") {
                 return None;
             }
             decode_jpx(&stream.content, width, height, components)
@@ -329,8 +333,11 @@ fn decode_jpx(data: &[u8], width: usize, height: usize, components: usize) -> Op
     if !jp2_is_plain(data, width, height, components) {
         return None;
     }
-    let mut decoder = j2k::J2kDecoder::new(data).ok()?;
-    let decoded = decoder.decode_native_components().ok()?;
+    // A panic inside the decoder leaves this picture alone, as an error does.
+    let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        j2k::J2kDecoder::new(data).ok()?.decode_native_components().ok()
+    }))
+    .ok()??;
     let planes = decoded.planes();
     let size = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
     let whole = |plane: &j2k::J2kNativeComponentPlane| {
@@ -344,7 +351,8 @@ fn decode_jpx(data: &[u8], width: usize, height: usize, components: usize) -> Op
     if decoded.has_alpha() || planes.len() != components || !planes.iter().all(whole) {
         return None;
     }
-    let mut rgb = Vec::with_capacity(width * height * 3);
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(width * height * 3).ok()?;
     match planes {
         [grey] => grey.data().iter().for_each(|&v| rgb.extend_from_slice(&[v, v, v])),
         [r, g, b] => {
@@ -361,52 +369,100 @@ fn decode_jpx(data: &[u8], width: usize, height: usize, components: usize) -> Op
 /// what a dictionary over `components` channels says they are, with nothing
 /// a reader could take another way.
 ///
-/// The file opens with the signature box and holds, at its top level, one
-/// `jp2h`, one `jp2c`, a file type box and otherwise only the metadata
-/// boxes Strip removes. `jp2h` holds one `ihdr`, one `colr` and otherwise
-/// only resolution boxes: no per-component depths, palette, channel
+/// The file opens with the signature box and then a file type box of
+/// brand `jp2 `, and holds after them one `jp2h`, then one `jp2c`, and
+/// otherwise only the metadata boxes Strip removes. `jp2h` holds `ihdr`
+/// first, one `colr` and otherwise only resolution boxes: no per-component depths, palette, channel
 /// mapping or channel definitions. `ihdr` gives this width and height,
 /// this many components, eight unsigned bits each and the JPEG 2000
 /// compression type. `colr` names, by the enumerated method, sRGB for
 /// three components and greyscale for one. sYCC and an embedded profile
 /// are refused, because readers differ on whether the dictionary's colour
 /// space overrides them. A bare codestream is refused, having no header.
+/// The codestream's own header must say the same of its components
+/// (`codestream_is_plain`).
 fn jp2_is_plain(data: &[u8], width: usize, height: usize, components: usize) -> bool {
-    jp2_plain_header(data).is_some_and(|(w, h, count, enumerated)| {
+    jp2_plain_header(data).is_some_and(|(w, h, count, enumerated, codestream)| {
         let named = match components {
             3 => JP2_SRGB,
             1 => JP2_GREYSCALE,
             _ => return false,
         };
         (w as usize, h as usize, usize::from(count), enumerated) == (width, height, components, named)
+            && codestream_is_plain(codestream, w, h, components)
     })
+}
+
+/// Whether a codestream's main header gives a picture of this size placed
+/// at the origin, uses nothing beyond the first part of the standard, has
+/// `components` components, each eight bits, unsigned and not subsampled,
+/// and holds no component registration marker (CRG), which shifts one
+/// component against another by a fraction of a sample and which readers
+/// do not all apply.
+fn codestream_is_plain(codestream: &[u8], width: u32, height: u32, components: usize) -> bool {
+    const SOT: u8 = 0x90;
+    const CRG: u8 = 0x63;
+    let walk = || -> Option<bool> {
+        if !codestream.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
+            return Some(false);
+        }
+        let length = |at: usize| Some(usize::from(u16::from_be_bytes([*codestream.get(at)?, *codestream.get(at + 1)?])));
+        // SIZ: 36 bytes of sizes and a count, then depth and two sampling
+        // factors for each component.
+        let mut i = 4 + length(4)?;
+        let siz = codestream.get(6..i)?;
+        let each = siz.get(36..)?;
+        let declared = usize::from(u16::from_be_bytes([siz[34], siz[35]]));
+        let word = |at: usize| u32::from_be_bytes([siz[at], siz[at + 1], siz[at + 2], siz[at + 3]]);
+        // Capabilities with the top bit set are the standard's extensions;
+        // then the far corner, and the picture's offset from the origin.
+        if siz[0] & 0x80 != 0 || (word(2), word(6), word(10), word(14)) != (width, height, 0, 0) {
+            return Some(false);
+        }
+        if declared != components || each.len() != 3 * components || each.chunks(3).any(|c| c != [7, 1, 1]) {
+            return Some(false);
+        }
+        loop {
+            match *codestream.get(i..i + 2)? {
+                [0xFF, SOT] => return Some(true),
+                [0xFF, CRG] => return Some(false),
+                [0xFF, _] => i += 2 + length(i + 2)?,
+                _ => return Some(false),
+            }
+        }
+    };
+    walk().unwrap_or(false)
 }
 
 /// The enumerated colour spaces of a JP2 `colr` box that are read.
 const JP2_SRGB: u32 = 16;
 const JP2_GREYSCALE: u32 = 17;
 
-/// The width, height, component count and enumerated colour space of a JP2
-/// file laid out as `jp2_is_plain` requires, or `None` when it is not.
-fn jp2_plain_header(data: &[u8]) -> Option<(u32, u32, u16, u32)> {
+/// The width, height, component count, enumerated colour space and
+/// codestream of a JP2 file laid out as `jp2_is_plain` requires, or `None`
+/// when it is not.
+fn jp2_plain_header(data: &[u8]) -> Option<(u32, u32, u16, u32, &[u8])> {
     let (signature, first) = jp2_box(data, 0)?;
     if signature != b"jP  " || data[first.clone()] != [0x0D, 0x0A, 0x87, 0x0A][..] {
         return None;
     }
-    let (mut header, mut codestreams) = (None, 0);
-    let mut i = first.end;
+    let (file_type, second) = jp2_box(data, first.end)?;
+    if file_type != b"ftyp" || !data[second.clone()].starts_with(b"jp2 ") {
+        return None;
+    }
+    let (mut header, mut codestream) = (None, None);
+    let mut i = second.end;
     while i < data.len() {
         let (kind, body) = jp2_box(data, i)?;
         i = body.end;
         match kind {
-            b"jp2h" if header.is_none() => header = Some(&data[body]),
-            b"jp2c" => codestreams += 1,
-            b"ftyp" => {}
+            b"jp2h" if header.is_none() && codestream.is_none() => header = Some(&data[body]),
+            b"jp2c" if header.is_some() && codestream.is_none() => codestream = Some(&data[body]),
             other if JP2_DROP.contains(&other) => {}
             _ => return None,
         }
     }
-    let header = header.filter(|_| codestreams == 1)?;
+    let (header, codestream) = (header?, codestream?);
     let (mut size, mut colour) = (None, None);
     let mut i = 0;
     while i < header.len() {
@@ -414,7 +470,7 @@ fn jp2_plain_header(data: &[u8]) -> Option<(u32, u32, u16, u32)> {
         i = body.end;
         let body = &header[body];
         match kind {
-            b"ihdr" if size.is_none() && body.len() == 14 => {
+            b"ihdr" if i == body.len() + 8 && body.len() == 14 => {
                 // Depth 7 is eight bits unsigned; type 7 is JPEG 2000.
                 if body[10..12] != [7, 7] {
                     return None;
@@ -430,7 +486,7 @@ fn jp2_plain_header(data: &[u8]) -> Option<(u32, u32, u16, u32)> {
         }
     }
     let (width, height, count) = size?;
-    Some((width, height, count, colour?))
+    Some((width, height, count, colour?, codestream))
 }
 
 /// What a JPEG's markers up to its first scan say about its samples: the
@@ -6787,11 +6843,20 @@ mod tests {
         }
 
         fn bytes(&self) -> Vec<u8> {
+            self.bytes_with_header_order(false)
+        }
+
+        /// With `extra_first`, the extra header boxes come before `ihdr`
+        /// and no `colr` of this file's own is written.
+        fn bytes_with_header_order(&self, extra_first: bool) -> Vec<u8> {
             let mut ihdr = [128u32.to_be_bytes(), 128u32.to_be_bytes()].concat();
             ihdr.extend(self.components.to_be_bytes());
             ihdr.extend([self.depth, 7, 0, 0]);
-            let mut header = [jp2_box_bytes(b"ihdr", &ihdr), jp2_box_bytes(b"colr", &self.colr)].concat();
-            header.extend(self.header_extra.concat());
+            let header = if extra_first {
+                [self.header_extra.concat(), jp2_box_bytes(b"ihdr", &ihdr)].concat()
+            } else {
+                [jp2_box_bytes(b"ihdr", &ihdr), jp2_box_bytes(b"colr", &self.colr), self.header_extra.concat()].concat()
+            };
             let mut file = b"\x00\x00\x00\x0cjP  \r\n\x87\n".to_vec();
             file.extend(jp2_box_bytes(b"ftyp", b"jp2 \x00\x00\x00\x00jp2 "));
             file.extend(jp2_box_bytes(b"jp2h", &header));
@@ -6835,6 +6900,9 @@ mod tests {
             assert_eq!(after.dict.get(b"Filter").and_then(Object::as_name).ok(), Some(&b"DCTDecode"[..]), "{mode:?}");
             assert_eq!(after.dict.get(b"ColorSpace").and_then(Object::as_name).ok(), Some(&b"DeviceRGB"[..]), "{mode:?}");
             assert_eq!(after.dict.get(b"BitsPerComponent").and_then(Object::as_i64).ok(), Some(8), "{mode:?}");
+            for side in [&b"Width"[..], b"Height"] {
+                assert_eq!(after.dict.get(side).and_then(Object::as_i64).ok(), Some(128), "{mode:?}");
+            }
             assert!(!after.dict.has(b"SMaskInData"), "{mode:?}: /SMaskInData describes JPEG 2000 data");
             let decoded = Image::decode(&after.content).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
             assert_eq!((decoded.width, decoded.height), (128, 128), "{mode:?}");
@@ -6859,20 +6927,17 @@ mod tests {
         assert!(difference < 8.0, "the JPEG is not the picture, mean difference {difference}");
     }
 
-    /// A profile over three components stays the space the samples are read
-    /// through, and a metadata box beside the picture does not stop the
-    /// re-encode.
+    /// A metadata box beside the picture, and a resolution box in its
+    /// header, do not stop the re-encode.
     #[test]
-    fn a_jpeg_2000_picture_keeps_its_profile_and_may_carry_metadata() {
+    fn a_jpeg_2000_picture_may_carry_metadata_and_a_resolution() {
         let mut jp2 = Jp2::plain(3);
         jp2.top_extra = vec![jp2_box_bytes(b"xml ", b"<x/>")];
-        let (bytes, id) = jpx_pdf(|doc| dictionary! { "ColorSpace" => icc(doc, 3) }, jp2.bytes());
+        jp2.header_extra = vec![jp2_box_bytes(b"res ", &jp2_box_bytes(b"resc", &[0, 150, 0, 1, 0, 150, 0, 1, 0, 0]))];
+        let (bytes, id) = jpx_pdf(|_| dictionary! { "ColorSpace" => name("DeviceRGB") }, jp2.bytes());
         let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(out.images_rewritten, 1, "the picture was not re-encoded");
-        let after = stream_in(&out.data, id);
-        assert_eq!(after.dict.get(b"Filter").and_then(Object::as_name).ok(), Some(&b"DCTDecode"[..]));
-        let space = after.dict.get(b"ColorSpace").unwrap();
-        assert_eq!(space.as_array().unwrap()[0].as_name().unwrap(), b"ICCBased", "the profile was dropped: {space:?}");
+        assert_eq!(stream_in(&out.data, id).dict.get(b"Filter").and_then(Object::as_name).ok(), Some(&b"DCTDecode"[..]));
     }
 
     /// JPEG 2000 pictures that are left with the bytes they arrived with:
@@ -6903,7 +6968,9 @@ mod tests {
         add("grey_dictionary_over_three_components", &|_| dictionary! { "ColorSpace" => name("DeviceGray") }, plain.clone());
         add("rgb_dictionary_over_one_component", &|_| rgb(), grey.clone());
         add("one_channel_profile", &|doc| dictionary! { "ColorSpace" => icc(doc, 1) }, grey);
+        add("three_channel_profile", &|doc| dictionary! { "ColorSpace" => icc(doc, 3) }, plain.clone());
         add("width_differs", &|_| dictionary! { "ColorSpace" => name("DeviceRGB"), "Width" => 120 }, plain);
+        add("height_differs", &|_| dictionary! { "ColorSpace" => name("DeviceRGB"), "Height" => 120 }, Jp2::plain(3).bytes());
         add("sycc", &|_| rgb(), varied(&|j| j.colr[6] = 18));
         add("embedded_profile", &|_| rgb(), varied(&|j| j.colr = [&[2u8, 0, 0][..], &[0; 128]].concat()));
         add("two_colour_boxes", &|_| rgb(), varied(&|j| j.header_extra = vec![jp2_box_bytes(b"colr", &[1, 0, 0, 0, 0, 0, 16])]));
@@ -6922,6 +6989,29 @@ mod tests {
         add("two_codestreams", &|_| rgb(), varied(&|j| j.top_extra = vec![jp2_box_bytes(b"jp2c", &j.codestream.clone())]));
         add("codestream_cut_short", &|_| rgb(), varied(&|j| j.codestream.truncate(60)));
         add("bare_codestream", &|_| rgb(), Jp2::plain(3).codestream);
+        // The file type box is the 20 bytes after the 12 of the signature.
+        let whole = Jp2::plain(3).bytes();
+        add("no_file_type", &|_| rgb(), [&whole[..12], &whole[32..]].concat());
+        add("two_file_types", &|_| rgb(), [&whole[..32], &whole[12..]].concat());
+        add("jpx_brand", &|_| rgb(), [&whole[..20], b"jpx ", &whole[24..]].concat());
+        let colour_first = Jp2 { header_extra: vec![jp2_box_bytes(b"colr", &[1, 0, 0, 0, 0, 0, 16])], colr: Vec::new(), ..Jp2::plain(3) };
+        add("colour_before_the_header_box", &|_| rgb(), colour_first.bytes_with_header_order(true));
+        add("extended_capabilities", &|_| rgb(), varied(&|j| j.codestream[6] = 0x80));
+        add("offset_from_the_origin", &|_| rgb(), varied(&|j| {
+            // The far corner and the offset both moved by eight: still 128 across.
+            j.codestream[8..12].copy_from_slice(&136u32.to_be_bytes());
+            j.codestream[16..20].copy_from_slice(&8u32.to_be_bytes());
+        }));
+        let header_at = whole.windows(4).position(|w| w == b"jp2h").unwrap() - 4;
+        let codestream_at = whole.windows(4).position(|w| w == b"jp2c").unwrap() - 4;
+        let reordered = [&whole[..header_at], &whole[codestream_at..], &whole[header_at..codestream_at]].concat();
+        add("codestream_before_the_header", &|_| rgb(), reordered);
+        // The second component registered half a sample to the right.
+        let registration = [&[0xFFu8, 0x63, 0, 14][..], &[0, 0, 0, 0], &[0x80, 0, 0, 0], &[0, 0, 0, 0]].concat();
+        add("component_registration", &|_| rgb(), varied(&|j| {
+            let after_siz = 4 + usize::from(u16::from_be_bytes([j.codestream[4], j.codestream[5]]));
+            j.codestream.splice(after_siz..after_siz, registration.clone());
+        }));
         add("flat_picture_a_jpeg_would_enlarge", &|_| rgb(), varied(&|j| j.codestream = jpx_codestream(&jpx_samples(3, true), 3, 8)));
         fixtures
     }
@@ -6946,6 +7036,17 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// The filter may be written as a one-element array.
+    #[test]
+    fn a_jpeg_2000_filter_written_as_an_array_is_read() {
+        let filter = Object::Array(vec![name("JPXDecode")]);
+        let entries = |_: &mut Document| dictionary! { "ColorSpace" => name("DeviceRGB"), "Filter" => filter.clone() };
+        let (bytes, id) = pdf_with_picture(128, 612, entries, Jp2::plain(3).bytes());
+        let out = rewrite(&bytes, Mode::Fast, 80.0, 75.0, 8, Some(DEFAULT_MAX_DPI)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out.images_rewritten, 1, "the picture was not re-encoded");
+        assert_eq!(stream_in(&out.data, id).dict.get(b"Filter").and_then(Object::as_name).ok(), Some(&b"DCTDecode"[..]));
     }
 
     /// Strip leaves a JPEG 2000 picture's codestream as it is.

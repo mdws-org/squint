@@ -259,7 +259,7 @@ Formats are tracked separately for reading and writing. Squint reads anything a 
 
 - Lossy WebP, which would mean a C dependency.
 - AVIF written anywhere but macOS, which would mean a pure-Rust encoder that can embed a colour profile.
-- Inside a PDF, a fax-coded page and a CMYK image are left as they were. A JPEG 2000 image is re-encoded as a JPEG when it is plain: eight bits a channel, sRGB or grey, with no palette, alpha or embedded profile inside the JPEG 2000 data. Any other JPEG 2000 image is left as it was. The 150 dpi cap is not a control.
+- Inside a PDF, a fax-coded page and a CMYK image are left as they were. A JPEG 2000 image is re-encoded as a JPEG when it is plain: eight bits a channel, sRGB or grey, with no palette, alpha or embedded profile inside the JPEG 2000 data, and no colour profile named for it in the PDF. Any other JPEG 2000 image is left as it was. The 150 dpi cap is not a control.
 - Balanced mode, parked for the reason under Modes.
 - A Finder Sync extension, so the presets are a submenu rather than six entries under Services.
 - Further recipes beyond the Email and Social presets.
