@@ -611,73 +611,11 @@ pub fn search_as(
         return Err(Error::TooSmall { shorter_side: reference.shorter_side() });
     }
 
-    let mut probes: Vec<Probe> = Vec::new();
-    let mut best: Option<(Probe, Vec<u8>)> = None;
-    // The bracket spans the whole legal range and the prediction decides only
-    // where to probe first. An earlier version narrowed the bracket to a window
-    // around the prediction and meant to widen it on demand, but the widening
-    // could never fire: it asked whether the first probe had landed at an edge,
-    // and the first probe is the prediction, which sits in the middle by
-    // construction. A picture needing a quality outside that window was refused
-    // as unreachable, quoting a best score measured only inside a window the
-    // search had never left. Spending the prediction on the opener rather than
-    // on the bounds keeps the speed and drops the false refusal.
-    let mut lo = 20.0f32;
-    let mut hi = 98.0f32;
-    let mut next = format.predict_quality(target);
-
-    for _ in 0..max_probes {
-        let mut q = next.round().clamp(lo, hi);
-        if probes.iter().any(|p| p.quality == q) {
-            // Interpolation landed somewhere already measured. Bisect rather
-            // than stop: the bracket can still be several points wide, and the
-            // smallest satisfying encode may be inside it.
-            let mid = ((lo + hi) / 2.0).round().clamp(lo, hi);
-            if mid == q || probes.iter().any(|p| p.quality == mid) {
-                break; // genuinely collapsed onto measured points
-            }
-            q = mid;
-        }
-
+    let (probes, best) = find_quality(format.predict_quality(target), target, max_probes, |q| {
         let data = format.encode(reference, q, icc)?;
         let decoded = format.decode_back(&data)?;
-        let s = score(reference, &decoded)?;
-        let probe = Probe { quality: q, score: s, bytes: data.len() };
-        probes.push(probe.clone());
-
-        if s >= target {
-            // Satisfies. Keep it if it is the smallest satisfying result so far.
-            let better = best.as_ref().is_none_or(|(b, _)| probe.bytes < b.bytes);
-            if better {
-                best = Some((probe, data));
-            }
-            hi = q;
-        } else {
-            lo = q;
-        }
-
-        if hi - lo <= 1.0 {
-            break;
-        }
-
-        // Interpolate once the target is bracketed. Before that the two
-        // directions are not symmetric, and treating them the same is what made
-        // the old search refuse images it could have encoded.
-        //
-        // With nothing satisfying yet, go straight to the ceiling. Whether the
-        // target is reachable at all is the only question outstanding, one probe
-        // answers it, and creeping upward can exhaust the budget before arriving
-        // — which turns a reachable target into a refusal just as surely as a
-        // bracket that could not widen. With nothing failing yet there is already
-        // an answer in hand and only its size is in question, so step down
-        // gently and keep the interpolation accurate.
-        const STEP: f32 = 8.0;
-        next = match interpolate(&probes, target) {
-            Some(between) => between,
-            None if best.is_none() => hi,
-            None => (q - STEP).max(lo),
-        };
-    }
+        Ok((score(reference, &decoded)?, data.len(), data))
+    })?;
 
     match best {
         Some((chosen, data)) => {
@@ -700,19 +638,131 @@ pub fn search_as(
     }
 }
 
-/// Inverse linear interpolation on the two probes closest to the target.
-fn interpolate(probes: &[Probe], target: f64) -> Option<f32> {
-    let mut below = None::<&Probe>;
-    let mut above = None::<&Probe>;
-    for p in probes {
-        if p.score < target && below.is_none_or(|b| p.score > b.score) {
-            below = Some(p);
-        }
-        if p.score >= target && above.is_none_or(|a| p.score < a.score) {
-            above = Some(p);
-        }
+/// What `find_quality` hands back: every probe it made, and the smallest
+/// one that met the target with whatever the measurement kept for it.
+type Found<D> = (Vec<Probe>, Option<(Probe, D)>);
+
+/// Look for the lowest quality whose score meets `target`, in at most
+/// `max_probes` measurements, opening at `first`.
+///
+/// `measure` encodes at a quality and returns the score, the size, and
+/// whatever the caller wants kept for the probe that wins.
+fn find_quality<D>(
+    first: f32,
+    target: f64,
+    max_probes: usize,
+    mut measure: impl FnMut(f32) -> Result<(f64, usize, D), Error>,
+) -> Result<Found<D>, Error> {
+    let mut probes: Vec<Probe> = Vec::new();
+    let mut best: Option<(Probe, D)> = None;
+    if !target.is_finite() || !first.is_finite() {
+        return Ok((probes, best));
     }
-    let (b, a) = (below?, above?);
+    // The bracket spans the whole legal range and the prediction decides only
+    // where to probe first. An earlier version narrowed the bracket to a window
+    // around the prediction and meant to widen it on demand, but the widening
+    // could never fire: it asked whether the first probe had landed at an edge,
+    // and the first probe is the prediction, which sits in the middle by
+    // construction. A picture needing a quality outside that window was refused
+    // as unreachable, quoting a best score measured only inside a window the
+    // search had never left. Spending the prediction on the opener rather than
+    // on the bounds keeps the speed and drops the false refusal.
+    let mut lo = 20.0f32;
+    let mut hi = 98.0f32;
+    let mut next = first;
+    // Whether the last probe met the target, and how many probes running
+    // have come out the same way without halving the bracket.
+    let mut last_met = None::<bool>;
+    let mut run = 0i32;
+
+    for _ in 0..max_probes {
+        let mut q = next.round().clamp(lo, hi);
+        if probes.iter().any(|p| p.quality == q) {
+            // Interpolation landed somewhere already measured. Bisect rather
+            // than stop: the bracket can still be several points wide, and the
+            // smallest satisfying encode may be inside it.
+            let mid = ((lo + hi) / 2.0).round().clamp(lo, hi);
+            if mid == q || probes.iter().any(|p| p.quality == mid) {
+                break; // genuinely collapsed onto measured points
+            }
+            q = mid;
+        }
+
+        let (s, bytes, kept) = measure(q)?;
+        let probe = Probe { quality: q, score: s, bytes };
+        probes.push(probe.clone());
+
+        let met = s >= target;
+        let left = if met { q - lo } else { hi - q };
+        let slow = left > (hi - lo) / 2.0;
+        run = if last_met == Some(met) && slow { run + 1 } else { 1 };
+        last_met = Some(met);
+        if met {
+            // Satisfies. Keep it if it is the smallest satisfying result so far.
+            let better = best.as_ref().is_none_or(|(b, _)| probe.bytes < b.bytes);
+            if better {
+                best = Some((probe, kept));
+            }
+            hi = q;
+        } else {
+            lo = q;
+        }
+
+        if hi - lo <= 1.0 {
+            // The bracket opens on the two ends of the range, and neither
+            // has been measured until a probe lands on it. With nothing
+            // satisfying yet the top end is the one quality left that might;
+            // otherwise the bottom end may be a smaller file still.
+            let measured = |q: f32| probes.iter().any(|p| p.quality == q);
+            next = if best.is_none() { hi } else { lo };
+            if measured(next) {
+                break;
+            }
+            continue;
+        }
+
+        // Interpolate once the target is bracketed. Before that the two
+        // directions are not symmetric, and treating them the same is what made
+        // the old search refuse images it could have encoded.
+        //
+        // With nothing satisfying yet, go straight to the ceiling. Whether the
+        // target is reachable at all is the only question outstanding, one probe
+        // answers it, and creeping upward can exhaust the budget before arriving
+        // — which turns a reachable target into a refusal just as surely as a
+        // bracket that could not widen. With nothing failing yet there is already
+        // an answer in hand and only its size is in question, so step down
+        // gently and keep the interpolation accurate.
+        const STEP: f32 = 8.0;
+        next = match interpolate(&probes, lo, hi, target) {
+            // A score that misses the target by a hair sits at the foot of a
+            // long chord to the far end of the bracket, and the chord then
+            // lands one step above it, again and again, until the budget is
+            // gone with the bracket still wide and the only satisfying probe
+            // far too high. So the step has a floor: one point, doubling each
+            // time a probe falls on the same side of the target as the last
+            // without halving the bracket, measured from the end of the
+            // bracket that just moved. A chord that is closing in at least as
+            // fast as bisection would is left alone.
+            Some(between) => {
+                let least = 2f32.powi(run - 1);
+                let strode = if met { between.min(hi - least) } else { between.max(lo + least) };
+                strode.clamp(lo + 1.0, hi - 1.0)
+            }
+            None if best.is_none() => hi,
+            None => (q - STEP).max(lo),
+        };
+    }
+    Ok((probes, best))
+}
+
+/// Where the chord between the probes at the two ends of the bracket
+/// crosses the target: nothing until both ends have been measured. The ends
+/// are used, and not the two scores nearest the target, because a score
+/// that falls as quality rises can put the nearest scores outside the
+/// bracket.
+fn interpolate(probes: &[Probe], lo: f32, hi: f32, target: f64) -> Option<f32> {
+    let at = |q: f32| probes.iter().find(|p| p.quality == q);
+    let (b, a) = (at(lo)?, at(hi)?);
     if (a.score - b.score).abs() < f64::EPSILON {
         return None;
     }
@@ -1807,6 +1857,133 @@ mod tests {
             })
             .collect();
         encode_jpeg(&Image::from_rgb8(&pixels, side, side), 95.0, None).expect("encodes")
+    }
+
+    /// The size and score of a JPEG at every quality from 20 to 98, measured
+    /// on forty photographs of 6 to 24 megapixels by encoding and scoring
+    /// each one: what a search would see, without the encoding.
+    const QUALITY_CURVES: &str = include_str!("../tests/fixtures/quality-curves.csv");
+
+    /// Each photograph's curve, as (bytes, score) indexed by quality less 20.
+    fn quality_curves() -> Vec<Vec<(usize, f64)>> {
+        let mut curves: Vec<Vec<(usize, f64)>> = Vec::new();
+        let mut last = "";
+        for line in QUALITY_CURVES.lines().skip(1) {
+            let field: Vec<&str> = line.split(',').collect();
+            if field[0] != last {
+                curves.push(Vec::new());
+                last = field[0];
+            }
+            let quality: usize = field[1].parse().unwrap();
+            let curve = curves.last_mut().unwrap();
+            assert_eq!(quality, 20 + curve.len(), "{}: qualities out of order", field[0]);
+            curve.push((field[2].parse().unwrap(), field[3].parse().unwrap()));
+        }
+        assert_eq!((curves.len(), curves[0].len()), (40, 79));
+        curves
+    }
+
+    /// The search settles on the smallest file that meets the target, give
+    /// or take two percent, in the six probes the application allows, and
+    /// refuses nothing that some quality would have satisfied.
+    ///
+    /// A curve whose score falls back under the target above the smallest
+    /// satisfying quality is left out: narrowing a bracket assumes a score
+    /// that rises with quality, and no order of probes finds that one.
+    #[test]
+    fn the_search_finds_the_smallest_file_that_meets_the_target() {
+        let (mut searched, mut probes_made) = (0, 0);
+        for target in [70.0, 75.0, 80.0, 85.0, 90.0] {
+            for (photo, curve) in quality_curves().iter().enumerate() {
+                let passing = curve.iter().enumerate().filter(|(_, (_, s))| *s >= target);
+                let Some((at, &(smallest, _))) = passing.min_by_key(|(_, (bytes, _))| *bytes) else { continue };
+                if curve[at..].iter().any(|(_, s)| *s < target) {
+                    continue;
+                }
+                let first = OutputFormat::Jpeg.predict_quality(target);
+                let (probes, best) = find_quality(first, target, 6, |q| {
+                    let (bytes, s) = curve[q as usize - 20];
+                    Ok((s, bytes, ()))
+                })
+                .unwrap();
+                let (chosen, ()) = best.unwrap_or_else(|| panic!("photo {photo} at {target}: refused"));
+                assert!(
+                    chosen.bytes as f64 <= smallest as f64 * 1.02,
+                    "photo {photo} at {target}: quality {} is {} bytes where {smallest} would do; probes {:?}",
+                    chosen.quality,
+                    chosen.bytes,
+                    probes.iter().map(|p| (p.quality, p.score)).collect::<Vec<_>>()
+                );
+                searched += 1;
+                assert!(probes.len() <= 6, "photo {photo} at {target}: {} probes", probes.len());
+                probes_made += probes.len();
+            }
+        }
+        assert_eq!(searched, 174, "the fixture no longer covers what it did");
+        assert!(probes_made <= searched * 5, "{probes_made} probes over {searched} searches");
+    }
+
+    /// A search over a made-up curve: the score at each quality, with a
+    /// file that grows by a kilobyte a point.
+    fn search_over(score_at: impl Fn(f32) -> f64, first: f32, target: f64) -> Found<()> {
+        find_quality(first, target, 6, |q| Ok((score_at(q), 1000 * q as usize, ()))).unwrap()
+    }
+
+    /// The score at a quality, read off straight lines between measurements.
+    fn along(measured: &[(f32, f64)], q: f32) -> f64 {
+        let above = measured.iter().position(|(at, _)| *at >= q).unwrap_or(measured.len() - 1).max(1);
+        let ((q0, s0), (q1, s1)) = (measured[above - 1], measured[above]);
+        s0 + (s1 - s0) * f64::from((q - q0) / (q1 - q0))
+    }
+
+    /// The ends of the range are probed like any other quality: a target
+    /// only the top quality meets is met, and the bottom quality is chosen
+    /// when it will do.
+    #[test]
+    fn the_search_measures_the_ends_of_the_range_before_giving_up_on_them() {
+        // Opening one below the top, where the score misses by a hair.
+        let (probes, best) = search_over(|q| if q >= 98.0 { 87.0 } else { 86.0 }, 97.0, 86.3);
+        assert_eq!(best.map(|(p, ())| p.quality), Some(98.0), "probes {probes:?}");
+        // Everything satisfies, down to the bottom of the range.
+        let (probes, best) = search_over(|_| 90.0, 37.0, 52.4);
+        assert_eq!(best.map(|(p, ())| p.quality), Some(20.0), "probes {probes:?}");
+        // Nothing satisfies, and the top was measured to find that out.
+        let (probes, best) = search_over(|_| 10.0, 97.0, 86.3);
+        assert!(best.is_none() && probes.iter().any(|p| p.quality == 98.0), "probes {probes:?}");
+    }
+
+    /// A chord that is already closing in is not pushed past the answer.
+    /// The scores are a photograph's through the system encoder, whose
+    /// opening guess for this target was thirty points low: the probes at
+    /// 98, 50 and 42 all satisfy, each better than halving the bracket, and
+    /// the quality just under 42 is the answer.
+    #[test]
+    fn a_search_that_is_converging_is_left_to_converge() {
+        const MEASURED: [(f32, f64); 7] =
+            [(31.0, 61.398), (38.0, 67.712), (40.0, 69.495), (41.0, 70.044), (42.0, 71.442), (50.0, 76.261), (98.0, 91.008)];
+        let (probes, best) = search_over(|q| along(&MEASURED, q), 31.0, 70.0);
+        assert_eq!(best.map(|(p, ())| p.quality), Some(41.0), "probes {probes:?}");
+    }
+
+    /// The search holds where the score falls as quality rises. The scores
+    /// are a photograph's through the system encoder, which scores 98 below
+    /// 92 and 92 below 90: the two scores nearest the target are then at 74
+    /// and 98 whatever the bracket has narrowed to.
+    #[test]
+    fn the_chord_runs_between_the_ends_of_the_bracket() {
+        const MEASURED: [(f32, f64); 9] = [
+            (74.0, 86.449), (78.0, 88.123), (79.0, 88.561), (81.0, 89.253), (83.0, 90.134),
+            (86.0, 91.141), (90.0, 92.103), (92.0, 91.523), (98.0, 91.078),
+        ];
+        let (probes, best) = search_over(|q| along(&MEASURED, q), 74.0, 90.0);
+        assert_eq!(best.map(|(p, ())| p.quality), Some(83.0), "probes {probes:?}");
+    }
+
+    /// A target that is not a number is answered with no result.
+    #[test]
+    fn a_target_that_is_not_a_number_is_not_searched_for() {
+        let (probes, best) = search_over(|_| 90.0, 60.0, f64::NAN);
+        assert!(probes.is_empty() && best.is_none());
     }
 
     /// A 12 MP phone photograph (4032x3024) must stay searchable on an 8 GB

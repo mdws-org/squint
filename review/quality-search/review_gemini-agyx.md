@@ -1,0 +1,59 @@
+No files were modified and no commands were run. All line references below are to [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs) (matching the post-patch side of [changes.diff.txt](file:///Users/bemeadows/Projects/.lanes/squint-qfix/review/quality-search/changes.diff.txt)) unless noted.
+
+### 1. Score sequence that panics, loops without progress, probes outside 20..98, or probes twice
+**None found** for any sequence of scores (including `f64::NAN`, `f64::INFINITY`, and `f64::NEG_INFINITY`), given a non-`NaN` `first`:
+- **Bounds / duplicates / termination:** `lo` and `hi` start at `20.0` and `98.0` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L666-L667)) and are only updated to `q`, which is rounded and clamped to `[lo, hi]` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L675), [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L681)). Every probe quality is therefore an exact integer in `20..=98`. The duplicate check ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L676-L685)) either picks an unprobed `mid` or `break`s, so no quality is probed twice and the loop ends in at most `min(max_probes, 79)` iterations.
+- **No `NaN` propagation from extreme scores:** If `b.score = -inf` and `a.score = +inf`, `interpolate` computes `t = NaN` and returns `Some(NaN)` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L758-L760)), but Rust's `f32::min` / `f32::max` return the non-`NaN` operand ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L735)), recovering to `hi - least` or `lo + least` before clamping to `[lo + 1.0, hi - 1.0]`.
+- **`run` / `powi` overflow:** With at most 79 distinct probes, `run - 1 <= 78`, so `2f32.powi(run - 1)` stays finite (`<= 2^78 < f32::MAX`).
+
+(`first = f32::NAN` does break these properties; that is noted under #6 since it is not a score sequence.)
+
+### 2. Can `lo + 1.0 > hi - 1.0` be reached at `strode.clamp(lo + 1.0, hi - 1.0)`?
+**No** (for non-`NaN` `first`). By induction from [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L666-L667), [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L675), [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L681), and [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L702-L704), `lo` and `hi` are exact integers in `20.0..=98.0` with `lo <= hi`. Failing the guard `if hi - lo <= 1.0 { break; }` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L707-L709)) guarantees `hi - lo >= 2.0`, so `lo + 1.0 <= hi - 1.0` holds exactly in `f32` at [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L736). (This relies on integrality; fractional bounds with `1.0 < hi - lo < 2.0` would panic.)
+
+### 3. Increasing score curve where the new rule loses badly to plain bisection in 6 probes
+**Yes.** With `target = 70.0`, `max_probes = 6`, and `first = 61.0` (which is `OutputFormat::Jpeg.predict_quality(70.0)` rounded, [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L586)), take the strictly increasing curve:
+- `q` in `20..=69`: `score(q) = 69.99 + 0.0001 * (q - 20)` (`score(61) = 69.9941`, `score(69) = 69.9949`)
+- `q` in `70..=98`: `score(q) = 90.0 + 0.1 * (q - 70)` (`score(70) = 90.0`, `score(98) = 92.8`)
+
+True smallest passing quality is **`70`**. Trace of `find_quality` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L674-L741)):
+1. `q = 61` (`69.9941 < 70`): `met = false`, `left = 37 <= 78/2`, `slow = false`, `run = 1`, `lo = 61`, `next = 98` (line 738).
+2. `q = 98` (`92.8 >= 70`): `met = true`, `best = 98`, `left = 37 > 37/2`, `slow = true`, `run = 1` (side flipped), `hi = 98`. Chord `between ≈ 61.0096`, `least = 1`, `strode = min(61.0096, 97) = 61.0096`, clamped to `lo + 1.0 = 62.0`.
+3. `q = 62` (`69.9942 < 70`): `met = false`, `left = 36 > 37/2`, `slow = true`, `run = 1` (side flipped again), `lo = 62`. Chord `≈ 62.0092`, `least = 1`, `next = 63`.
+4. `q = 63` (`69.9943 < 70`): `met = false`, `left = 35 > 36/2`, `slow = true`, `run = 2`, `lo = 63`. `least = 2`, `next = 65`.
+5. `q = 65` (`69.9945 < 70`): `met = false`, `left = 33 > 35/2`, `slow = true`, `run = 3`, `lo = 65`. `least = 4`, `next = 69`.
+6. `q = 69` (`69.9949 < 70`): budget exhausted.
+
+`find_quality` ends on **`q = 98`** (28 points above optimum). Because the floor starts at `1`, gets measured from the wrong end (`hi`) on probe 2, and resets `run = 1` when `met` flips on probe 3, the four bracketed probes advance only `1 + 1 + 2 + 4 = 8` points.
+
+Plain bisection of the bracket (same opener `61`, ceiling check `98`, then `mid = ((lo + hi) / 2.0).round()`) probes `61` (fail), `98` (pass), `80` (pass), `71` (pass), `66` (fail), `69` (fail) and ends on **`q = 71`** (1 point above optimum; 27 points lower). Plain bisection of `[20, 98]` from probe 1 (`59, 79, 69, 74, 72, 71`) also ends on **`q = 71`**.
+
+### 4. Does counting unbracketed probes in `run` make the first bracketed step behave badly?
+**None found.** The value of `run` is only read inside `Some(between) =>` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L733-L734)). On the first probe that brackets the target (observing the second side of `target`), `met` is necessarily the opposite of `last_met`, so [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L694):
+```rust
+run = if last_met == Some(met) && slow { run + 1 } else { 1 };
+```
+unconditionally resets `run` to `1` (`least = 1.0`). Even in the degenerate case where `interpolate` returns `None` due to `(a.score - b.score).abs() < f64::EPSILON` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L758)) or ignores a `NaN` probe while `best.is_some()`, line 739 forces `(q - STEP).max(lo)` which hits the duplicate-probe bisection fallback ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L681)); because `((lo + hi) / 2.0).round()` rounds half up, `hi - mid <= (hi - lo) / 2.0`, so `slow` is `false` for `met = false` and `run` stays `1` until `met` flips. The unbracketed `run` counts are never observed by the step floor.
+
+### 5. New test assertions that pass without the floor, and untested behaviours
+**Assertions in `the_search_finds_the_smallest_file_that_meets_the_target` / `quality_curves` that can pass with the step floor removed:**
+- `assert_eq!(quality, 20 + curve.len(), ...)` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L1871)) — fixture ordering only.
+- `assert_eq!((curves.len(), curves[0].len()), (40, 79))` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L1874)) — fixture shape only.
+- `best.unwrap_or_else(...)` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L1901)) — reachability already held without the floor via the jump to `hi = 98` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L738)).
+- `assert_eq!(searched, 174, ...)` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L1913)) — fixture coverage count only.
+- `assert!(probes_made <= searched * 5, ...)` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L1914)) — an aggregate average across 174 searches that does not isolate the step floor (cannot verify from reading alone whether it fails without the floor).
+- Only `chosen.bytes as f64 <= smallest as f64 * 1.02` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L1902-L1908)) directly catches the stalling failure, and it does not distinguish the doubling rule from a simpler floor (e.g. a constant step floor).
+
+**Behaviours of the change left untested:**
+- Direct verification of `least = 2f32.powi(run - 1)` doubling ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L734)), `slow` threshold ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L693)), and `run` resetting on side flip or halving ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L694)).
+- Dedicated coverage of both branches of `if met { between.min(hi - least) } else { between.max(lo + least) }` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L735)) and both clamp bounds `lo + 1.0` / `hi - 1.0` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L736)), including when `least` exceeds the bracket width.
+- Returning the winning probe's `kept: D` value (the test passes `()`, [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L1898)), and propagating `Err` from `measure` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L687)).
+- Non-monotonic curves where the score dips below `target` above `at` (skipped at [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L1892-L1894)).
+- Other targets outside `[70.0, 75.0, 80.0, 85.0, 90.0]`, other `first` values / format predictors (`Avif`, `JpegSystem` at [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L582-L585)), and `search_as`'s post-processing of `find_quality`'s result (`original_bytes`, `Error::Unreachable`).
+- Direct assertions on the returned `probes` (length `<= 6`, no duplicates, all in `20..=98`, and `chosen.score >= target`).
+
+### 6. Other defects
+- **Unrelated public API removal:** [changes.diff.txt](file:///Users/bemeadows/Projects/.lanes/squint-qfix/review/quality-search/changes.diff.txt#L14) deletes `-pub mod recipe;` from `core/src/lib.rs`. Any downstream caller importing `recipe` fails to compile.
+- **`first = f32::NAN` bypasses clamping and can probe `NaN` repeatedly or panic:** At [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L675), `f32::NAN.round().clamp(20.0, 98.0)` returns `NaN`. Passing `first = f32::NAN` invokes `measure(f32::NAN)` (outside `20..=98`); `p.quality == q` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L676)) is always `false` for `NaN`, so it re-probes `NaN` every iteration; `lo` or `hi` becomes `NaN` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L702-L704)); and if both `met = true` and `met = false` occur across probes, `strode.clamp(lo + 1.0, hi - 1.0)` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L736)) panics on `NaN` bounds.
+- **Inconsistent `NaN` score handling between bracketing and interpolation:** On `s = f64::NAN`, [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L691) sets `met = false` and moves `lo = q` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L704)), treating the probe as a failure, whereas `interpolate` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L750-L753)) ignores the probe completely. Trigger: bracket with `(61, 69.0)` and `(98, 80.0)`, then return `f64::NAN` at `q = 64` — `lo` advances to `64` while `interpolate` still fits against `(61, 69.0)`.
+- **Incomplete fixture-shape assertion:** [lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L1874) checks only `(curves.len(), curves[0].len()) == (40, 79)`. If `p02` (or any photo after `p01`) in `quality-curves.csv` is truncated below 79 rows, `quality_curves()` passes and the test can either silently skip missing high qualities or panic on `curve[q as usize - 20]` ([lib.rs](file:///Users/bemeadows/Projects/.lanes/squint-qfix/core/src/lib.rs#L1897)).
