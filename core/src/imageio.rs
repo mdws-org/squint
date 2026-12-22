@@ -68,7 +68,7 @@ struct CGRect {
     size: CGSize,
 }
 
-const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
+const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 /// `kCGImageStatusComplete`. Anything else means the container is truncated,
 /// unreadable or still being parsed, and a draw from it would come out black
 /// or half-filled with no error raised anywhere.
@@ -77,8 +77,11 @@ const K_CG_COLOR_SPACE_MODEL_RGB: i32 = 1;
 const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 5;
 const K_CG_BITMAP_BYTE_ORDER_DEFAULT: u32 = 0;
 
-const K_CF_NUMBER_DOUBLE_TYPE: i32 = 13;
-const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
+const K_CF_NUMBER_DOUBLE_TYPE: isize = 13;
+const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+/// `kCVPixelFormatType_OneComponent8`, the four characters `L008`: one byte a
+/// pixel. Every gain map measured, from an iPhone JPEG or HEIC, is stored so.
+const K_PIXEL_FORMAT_ONE_COMPONENT_8: i64 = 0x4C30_3038;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -89,6 +92,10 @@ extern "C" {
     fn CFRelease(cf: CFTypeRef);
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFDictionaryGetTypeID() -> usize;
+    fn CFDataGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFDictionaryCreateMutableCopy(allocator: CFTypeRef, capacity: isize, theDict: CFDictionaryRef) -> CFDictionaryRef;
+    fn CFDictionarySetValue(theDict: CFDictionaryRef, key: *const c_void, value: *const c_void);
     fn CFDataCreate(allocator: CFTypeRef, bytes: *const u8, length: isize) -> CFDataRef;
     fn CFDataCreateMutable(allocator: CFTypeRef, capacity: isize) -> CFMutableDataRef;
     fn CFDataGetLength(theData: CFDataRef) -> isize;
@@ -102,8 +109,8 @@ extern "C" {
         keyCallBacks: *const c_void,
         valueCallBacks: *const c_void,
     ) -> CFDictionaryRef;
-    fn CFNumberGetValue(number: CFNumberRef, theType: i32, valuePtr: *mut c_void) -> bool;
-    fn CFNumberCreate(allocator: CFTypeRef, theType: i32, valuePtr: *const c_void) -> CFNumberRef;
+    fn CFNumberGetValue(number: CFNumberRef, theType: isize, valuePtr: *mut c_void) -> bool;
+    fn CFNumberCreate(allocator: CFTypeRef, theType: isize, valuePtr: *const c_void) -> CFNumberRef;
     fn CFStringCreateWithCString(
         allocator: CFTypeRef,
         cStr: *const std::ffi::c_char,
@@ -157,6 +164,12 @@ extern "C" {
     static kCGImagePropertyMakerAppleDictionary: CFStringRef;
     static kCGImageAuxiliaryDataTypeHDRGainMap: CFStringRef;
     static kCGImageAuxiliaryDataTypeISOGainMap: CFStringRef;
+    static kCGImageAuxiliaryDataInfoData: CFStringRef;
+    static kCGImageAuxiliaryDataInfoDataDescription: CFStringRef;
+    static kCGImageAuxiliaryDataInfoMetadata: CFStringRef;
+
+    fn CGImageMetadataGetTypeID() -> usize;
+    fn CGImageMetadataCreateXMPData(metadata: *const c_void, options: CFDictionaryRef) -> CFDataRef;
     static kCGImageDestinationLossyCompressionQuality: CFStringRef;
     static kCGImageSourceTypeIdentifierHint: CFStringRef;
 
@@ -634,6 +647,54 @@ pub fn encode_avif(image: &crate::Image, quality: f32, icc: Option<&[u8]>) -> Re
     encode_system(image, quality, icc, c"public.avif", "AVIF", None, None)
 }
 
+/// A source's gain map made ready to be written into an AVIF of the picture,
+/// or the reason it cannot be.
+///
+/// `orientation` is the turn the source's pixels were given to stand upright
+/// and `width` and `height` the upright picture's size. The map is turned the
+/// same way, and it must then lie over the picture: no larger than it and of
+/// its shape. The ISO 21496-1 map is tried first and Apple's own kind second,
+/// so a source whose first map cannot be carried still keeps its range when
+/// the other can.
+pub fn gain_map_for_avif(source: &[u8], orientation: u16, width: usize, height: usize) -> Result<GainMap, Error> {
+    read_gain_map(source, orientation, Some((width, height)))
+}
+
+/// Encode as AVIF through the system, carrying a gain map made ready by
+/// `gain_map_for_avif`.
+///
+/// The map is the source's as the system read it, as on the JPEG path, with
+/// one difference. There the picture keeps the source's layout and says how to
+/// turn it in a tag. An AVIF is turned by a property of its container, which
+/// Image I/O does not write: given the tag it stores it as EXIF, which a
+/// reader of an AVIF ignores, and a portrait photograph measured this way
+/// opened on its side. So `image` is upright, no tag is written, and the map
+/// was turned to match.
+///
+/// Attaching a map reports nothing, so the result is read back: an AVIF the
+/// system wrote without the map, or with one of another size, is an error
+/// here and not a file that claims a range it does not have.
+pub fn encode_avif_with_gain_map(
+    image: &crate::Image,
+    quality: f32,
+    icc: Option<&[u8]>,
+    map: &GainMap,
+) -> Result<Vec<u8>, Error> {
+    let encoded = encode_system(image, quality, icc, c"public.avif", "AVIF", None, Some(map))?;
+    let written = || -> Option<(usize, usize)> {
+        let data = data_from(&encoded)?;
+        let src = image_source(&data)?;
+        // SAFETY: `map.kind` is a framework constant.
+        let info = unsafe { auxiliary_data(&src, primary_index(&src), map.kind) }?;
+        let layout = layout_of(&info)?;
+        Some((layout.width, layout.height))
+    };
+    if written() != Some(map.size) {
+        return Err(Error::Encode("the system wrote the AVIF without its gain map".into()));
+    }
+    Ok(encoded)
+}
+
 /// Encode a JPEG through the system encoder, without a gain map.
 ///
 /// Used to search for a quality when the result will carry a gain map: the
@@ -662,7 +723,8 @@ pub fn encode_jpeg_with_gain_map(
     orientation: u16,
     source: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    encode_system(image, quality, icc, c"public.jpeg", "JPEG", Some(orientation), Some(source))
+    let map = read_gain_map(source, 1, None)?;
+    encode_system(image, quality, icc, c"public.jpeg", "JPEG", Some(orientation), Some(&map))
 }
 
 /// A source's gain map as the system reads it.
@@ -673,25 +735,319 @@ pub fn encode_jpeg_with_gain_map(
 /// 48; without them a photograph measured at 4.00 of headroom came back at
 /// 3.48. They say how bright the picture may go and nothing about who took it
 /// or where, so they are carried and the rest of the maker note is not.
-struct GainMap {
+pub struct GainMap {
     _data: Cf<c_void>,
     _source: Cf<c_void>,
     kind: CFStringRef,
     info: Cf<c_void>,
     headroom: Option<Cf<c_void>>,
+    /// The map's width and height as it will be written.
+    size: (usize, usize),
 }
 
-fn read_gain_map(source: &[u8]) -> Result<GainMap, Error> {
+/// Read the source's gain map, turned by `turn`.
+///
+/// With `fits` given, each kind of map is tried in turn and the first that can
+/// be carried is taken: turned, and lying over an upright picture of that
+/// size. Without it the first kind the source holds is the one, as it is laid
+/// out.
+///
+/// Either way the map's own metadata must hold nothing but the parameters that
+/// apply it. The system writes that metadata out beside the map, and a source
+/// measured with a place and a name planted in it had both in the result.
+fn read_gain_map(source: &[u8], turn: u16, fits: Option<(usize, usize)>) -> Result<GainMap, Error> {
     let data = data_from(source).ok_or_else(|| Error::Encode("Image I/O could not read the source".into()))?;
     let src = image_source(&data).ok_or_else(|| Error::Encode("Image I/O could not read the source".into()))?;
     let index = primary_index(&src);
-    let (kind, info) = gain_map_kinds()
-        .into_iter()
+    let mut refusal = Error::Encode("the source's gain map could not be read".into());
+    for kind in gain_map_kinds() {
         // SAFETY: each kind is a framework constant.
-        .find_map(|kind| unsafe { auxiliary_data(&src, index, kind) }.map(|info| (kind, info)))
-        .ok_or_else(|| Error::Encode("the source's gain map could not be read".into()))?;
-    let headroom = maker_headroom(&src, index);
-    Ok(GainMap { _data: data, _source: src, kind, info, headroom })
+        let Some(info) = (unsafe { auxiliary_data(&src, index, kind) }) else {
+            continue;
+        };
+        match carried(info, turn, fits) {
+            Ok((info, size)) => {
+                let headroom = maker_headroom(&src, index);
+                return Ok(GainMap { _data: data, _source: src, kind, info, headroom, size });
+            }
+            Err(e) if fits.is_some() => refusal = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(refusal)
+}
+
+/// One kind of gain map, checked and turned for writing, with its final size.
+fn carried(info: Cf<c_void>, turn: u16, fits: Option<(usize, usize)>) -> Result<(Cf<c_void>, (usize, usize)), Error> {
+    if !metadata_is_rendering_only(&info) {
+        return Err(Error::Encode("the gain map's XMP holds more than its rendering parameters".into()));
+    }
+    let unreadable = || Error::Encode("the source's gain map is stored in a layout that cannot be read".into());
+    let layout = layout_of(&info).ok_or_else(unreadable)?;
+    let turns = (2..=8).contains(&turn);
+    let size = if turns && turn >= 5 { (layout.height, layout.width) } else { (layout.width, layout.height) };
+    if let Some((width, height)) = fits {
+        // Checked before the map is copied, so a map far larger than its
+        // picture is refused rather than turned. A map is a whole fraction of
+        // the picture, give or take a rounded pixel.
+        let same_shape = (size.0 * height).abs_diff(size.1 * width) <= 2 * width.max(height);
+        if size.0 > width || size.1 > height || !same_shape {
+            return Err(Error::Encode("the source's gain map does not lie over its picture".into()));
+        }
+    }
+    let info = if turns { turned(&info, &layout, turn)? } else { info };
+    Ok((info, size))
+}
+
+/// Whether the metadata beside a gain map holds only what applies the map.
+///
+/// The metadata is serialized the way the system will write it and held to
+/// the rule Strip holds a map's XMP to. A description with no metadata passes.
+fn metadata_is_rendering_only(info: &Cf<c_void>) -> bool {
+    // SAFETY: a framework constant, initialized before any code here runs and
+    // never written.
+    let key = unsafe { kCGImageAuxiliaryDataInfoMetadata };
+    // SAFETY: `info` is a live dictionary and `key` a framework constant.
+    let metadata = unsafe { lookup(info.as_ptr() as CFDictionaryRef, key) };
+    if metadata.is_null() {
+        return true;
+    }
+    // SAFETY: `metadata` is a live CF object borrowed from `info`.
+    let metadata_type = unsafe { CFGetTypeID(metadata) };
+    // SAFETY: takes no arguments and returns a constant.
+    if metadata_type != unsafe { CGImageMetadataGetTypeID() } {
+        return false;
+    }
+    // SAFETY: `metadata` was checked to be a CGImageMetadata; a null options
+    // dictionary is allowed.
+    let Some(xmp) = Cf::wrap(unsafe { CGImageMetadataCreateXMPData(metadata, ptr::null()) }) else {
+        return false;
+    };
+    let xmp = data_bytes(&xmp);
+    crate::heif::xmp_is_rendering_only(&xmp) || is_tone_map_only(&xmp)
+}
+
+/// Whether a serialized metadata packet is the system's own description of an
+/// ISO 21496-1 gain map and nothing else.
+///
+/// An ISO map's parameters are binary in the file. The system hands them back
+/// as properties in a namespace of its own, `HDRToneMap`, which no file holds
+/// and Strip's rule therefore does not know. This is the same rule for that
+/// one shape, and it fails closed the same way: every element must be one the
+/// system writes here, every attribute one of the six it writes, and every
+/// value a number or a truth value.
+fn is_tone_map_only(packet: &[u8]) -> bool {
+    const ELEMENTS: [&str; 15] = [
+        "x:xmpmeta",
+        "rdf:RDF",
+        "rdf:Description",
+        "rdf:Seq",
+        "rdf:li",
+        "HDRToneMap:Version",
+        "HDRToneMap:BaseHeadroom",
+        "HDRToneMap:AlternateHeadroom",
+        "HDRToneMap:ChannelMetadata",
+        "HDRToneMap:GainMapMin",
+        "HDRToneMap:GainMapMax",
+        "HDRToneMap:Gamma",
+        "HDRToneMap:BaseOffset",
+        "HDRToneMap:AlternateOffset",
+        "HDRToneMap:BaseColorIsWorkingColor",
+    ];
+    // Each prefix is bound to one namespace and no other is declared, so a
+    // name above can only mean what it means here.
+    const ATTRIBUTES: [(&str, Option<&str>); 6] = [
+        ("xmlns:x", Some("adobe:ns:meta/")),
+        ("x:xmptk", None),
+        ("xmlns:rdf", Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#")),
+        ("rdf:about", Some("")),
+        ("xmlns:HDRToneMap", Some("http://ns.apple.com/HDRToneMap/1.0/")),
+        ("rdf:parseType", Some("Resource")),
+    ];
+    let Ok(text) = std::str::from_utf8(packet) else {
+        return false;
+    };
+    if text.contains("<!") || text.contains("<?") || text.contains('&') {
+        return false;
+    }
+    let is_value = |v: &str| {
+        v.is_empty()
+            || v == "True"
+            || v == "False"
+            || (v.len() <= 32 && v.chars().all(|c| c.is_ascii_digit() || ".+-eE".contains(c)))
+    };
+    let mut found = false;
+    let mut rest = text;
+    while let Some(lt) = rest.find('<') {
+        if !is_value(rest[..lt].trim()) {
+            return false;
+        }
+        let Some(gt) = rest[lt..].find('>') else {
+            return false;
+        };
+        let tag = rest[lt + 1..lt + gt].trim_start_matches('/').trim_end_matches('/');
+        rest = &rest[lt + gt + 1..];
+        let name = tag.split_whitespace().next().unwrap_or("");
+        if !ELEMENTS.contains(&name) {
+            return false;
+        }
+        found |= name.starts_with("HDRToneMap:");
+        let mut attrs = tag[name.len()..].trim_start();
+        while !attrs.is_empty() {
+            let Some((key, after)) = attrs.split_once("=\"") else {
+                return false;
+            };
+            let Some((value, after)) = after.split_once('"') else {
+                return false;
+            };
+            let known = ATTRIBUTES.iter().any(|(k, v)| *k == key.trim() && v.is_none_or(|v| v == value));
+            if !known || value.len() > 64 {
+                return false;
+            }
+            attrs = after.trim_start();
+        }
+    }
+    found && rest.trim().is_empty()
+}
+
+/// How a gain map's bytes are laid out, as its description says.
+struct Layout {
+    width: usize,
+    height: usize,
+    row: usize,
+    format: i64,
+}
+
+fn layout_of(info: &Cf<c_void>) -> Option<Layout> {
+    // SAFETY: a framework constant, initialized before any code here runs and
+    // never written.
+    let key = unsafe { kCGImageAuxiliaryDataInfoDataDescription };
+    // SAFETY: `info` is a live dictionary and `key` a framework constant.
+    let description = unsafe { lookup(info.as_ptr() as CFDictionaryRef, key) };
+    if description.is_null() {
+        return None;
+    }
+    // The value comes from the file by way of the system, so it is checked to
+    // be the type it is about to be read as.
+    // SAFETY: `description` is a live CF object borrowed from `info`.
+    let description_type = unsafe { CFGetTypeID(description) };
+    // SAFETY: takes no arguments and returns a constant.
+    if description_type != unsafe { CFDictionaryGetTypeID() } {
+        return None;
+    }
+    // SAFETY: `description` was checked to be a dictionary and is borrowed
+    // from `info`, which outlives this function.
+    let read = |key: &CStr| unsafe { number_at(description as CFDictionaryRef, key) };
+    let size = |key: &CStr| read(key).and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
+    // Sizes whose products fit a usize with room to spare, so the arithmetic
+    // on them cannot overflow.
+    let small = |n: &usize| *n <= 1 << 24;
+    Some(Layout {
+        width: size(c"Width").filter(small)?,
+        height: size(c"Height").filter(small)?,
+        row: size(c"BytesPerRow").filter(small)?,
+        format: read(c"PixelFormat")?,
+    })
+}
+
+/// The whole number a description holds under `key`, if it holds one.
+///
+/// # Safety
+/// `dict` must be a live CFDictionary.
+unsafe fn number_at(dict: CFDictionaryRef, key: &CStr) -> Option<i64> {
+    let key = cf_string(key)?;
+    // SAFETY: `dict` is live (the caller's contract) and `key` a live CFString.
+    let value = unsafe { lookup(dict, key.as_ptr() as CFStringRef) };
+    if value.is_null() {
+        return None;
+    }
+    // SAFETY: `value` is a live CF object borrowed from `dict`.
+    let value_type = unsafe { CFGetTypeID(value) };
+    // SAFETY: takes no arguments and returns a constant.
+    if value_type != unsafe { CFNumberGetTypeID() } {
+        return None;
+    }
+    let mut n = 0_i64;
+    // SAFETY: `value` is a live CFNumber and `n` an i64, the size
+    // kCFNumberSInt64Type writes.
+    unsafe { CFNumberGetValue(value as CFNumberRef, K_CF_NUMBER_SINT64_TYPE, (&raw mut n).cast::<c_void>()) }.then_some(n)
+}
+
+/// A gain map description with the map turned by an EXIF orientation.
+///
+/// The description is the system's: the map's bytes, how they are laid out,
+/// and beside them the parameters that apply the map, which say nothing about
+/// its layout and are carried across untouched. Only a map of one byte a pixel
+/// is turned. Any other layout is refused, and the caller writes the picture
+/// without the map and says so. The turned map is described from nothing, by
+/// its size, row length and format alone, so that no key describing the old
+/// layout outlives it.
+fn turned(info: &Cf<c_void>, layout: &Layout, orientation: u16) -> Result<Cf<c_void>, Error> {
+    let unreadable = || Error::Encode("the source's gain map is stored in a layout that cannot be turned".into());
+    if layout.format != K_PIXEL_FORMAT_ONE_COMPONENT_8 {
+        return Err(unreadable());
+    }
+    let (w, h, row) = (layout.width, layout.height, layout.row);
+    let dict = info.as_ptr() as CFDictionaryRef;
+    // SAFETY: a framework constant, initialized before any code here runs and
+    // never written.
+    let data_key = unsafe { kCGImageAuxiliaryDataInfoData };
+    // SAFETY: as above.
+    let description_key = unsafe { kCGImageAuxiliaryDataInfoDataDescription };
+    // SAFETY: `dict` is a live dictionary and the key a framework constant.
+    let data = unsafe { lookup(dict, data_key) };
+    if data.is_null() {
+        return Err(unreadable());
+    }
+    // SAFETY: `data` is a live CF object borrowed from `info`.
+    let data_type = unsafe { CFGetTypeID(data) };
+    // SAFETY: takes no arguments and returns a constant.
+    if data_type != unsafe { CFDataGetTypeID() } {
+        return Err(unreadable());
+    }
+    // SAFETY: `data` was checked to be a CFData and is borrowed from `info`.
+    let len = usize::try_from(unsafe { CFDataGetLength(data as CFDataRef) }).map_err(|_| unreadable())?;
+    // SAFETY: as above.
+    let bytes = unsafe { CFDataGetBytePtr(data as CFDataRef) };
+    // Rows may be padded past the width; the last one need not be. The sizes
+    // are small enough (see `layout_of`) that this cannot overflow.
+    let needed = (h - 1) * row + w;
+    if row < w || bytes.is_null() || needed > len {
+        return Err(unreadable());
+    }
+    // SAFETY: `bytes` points at the `len` bytes `data` owns, and `data` is
+    // borrowed from `info`, which outlives the copy made below.
+    let stored = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let tight: Vec<u8> = (0..h).flat_map(|y| stored[y * row..y * row + w].iter().copied()).collect();
+    let (map, nw, nh) = crate::oriented(&tight, w, h, orientation);
+
+    let number = |n: i64| {
+        // SAFETY: `n` is an i64, the size kCFNumberSInt64Type reads, and
+        // CFNumberCreate copies it.
+        Cf::wrap(unsafe { CFNumberCreate(ptr::null(), K_CF_NUMBER_SINT64_TYPE, (&raw const n).cast::<c_void>()) })
+    };
+    let made = || Error::Encode("Image I/O could not describe the turned gain map".into());
+    let new_data = data_from(&map).ok_or_else(made)?;
+    let mut names = Vec::new();
+    let mut numbers = Vec::new();
+    for (key, n) in [(c"Width", nw as i64), (c"Height", nh as i64), (c"BytesPerRow", nw as i64), (c"PixelFormat", layout.format)] {
+        names.push(cf_string(key).ok_or_else(made)?);
+        numbers.push(number(n).ok_or_else(made)?);
+    }
+    let keys: Vec<*const c_void> = names.iter().map(Cf::as_ptr).collect();
+    let values: Vec<*const c_void> = numbers.iter().map(Cf::as_ptr).collect();
+    // SAFETY: the keys are CFStrings and the values CFNumbers, held in `names`
+    // and `numbers` until this function returns.
+    let new_description = unsafe { dictionary(&keys, &values) }.ok_or_else(made)?;
+    // A copy, so that the parameters beside the map are carried across.
+    // SAFETY: `dict` is a live dictionary; a zero capacity lets the copy grow.
+    let new_info = Cf::wrap(unsafe { CFDictionaryCreateMutableCopy(ptr::null(), 0, dict) }).ok_or_else(made)?;
+    // SAFETY: `new_info` is a mutable dictionary this function owns; it
+    // retains the value, and the key is a framework constant.
+    unsafe { CFDictionarySetValue(new_info.as_ptr() as CFDictionaryRef, data_key, new_data.as_ptr()) };
+    // SAFETY: as above.
+    unsafe { CFDictionarySetValue(new_info.as_ptr() as CFDictionaryRef, description_key, new_description.as_ptr()) };
+    Ok(new_info)
 }
 
 /// Maker-note tags 33 and 48 from the source, alone in a dictionary of their
@@ -715,6 +1071,8 @@ fn maker_headroom(src: &Cf<c_void>, index: usize) -> Option<Cf<c_void>> {
     if maker_type != unsafe { CFDictionaryGetTypeID() } {
         return None;
     }
+    // SAFETY: takes no arguments and returns a constant.
+    let number_type = unsafe { CFNumberGetTypeID() };
     let mut names = Vec::new();
     let (mut keys, mut values) = (Vec::new(), Vec::new());
     for tag in [c"33", c"48"] {
@@ -723,7 +1081,11 @@ fn maker_headroom(src: &Cf<c_void>, index: usize) -> Option<Cf<c_void>> {
         // `props`, which lives to the end of this function; `name` is a live
         // CFString.
         let value = unsafe { lookup(maker as CFDictionaryRef, name.as_ptr() as CFStringRef) };
-        if !value.is_null() {
+        // The two values are numbers. Anything else under those tags is not
+        // headroom, and carrying it would write the file's own bytes out.
+        // SAFETY: `value` is read only once it is known not to be null.
+        let is_number = !value.is_null() && unsafe { CFGetTypeID(value) } == number_type;
+        if is_number {
             keys.push(name.as_ptr());
             values.push(value);
         }
@@ -744,7 +1106,7 @@ fn encode_system(
     uti: &CStr,
     what: &str,
     orientation: Option<u16>,
-    gain_map_from: Option<&[u8]>,
+    carried: Option<&GainMap>,
 ) -> Result<Vec<u8>, Error> {
     // Four bytes per pixel with the last ignored: the only RGB layout
     // `CGBitmapContextCreate` accepts at eight bits per component.
@@ -833,10 +1195,6 @@ fn encode_system(
         }
         None => None,
     };
-    let carried = match gain_map_from {
-        Some(source) => Some(read_gain_map(source)?),
-        None => None,
-    };
     // SAFETY: framework constants, initialized before any code here runs and
     // never written.
     let quality_key = unsafe { kCGImageDestinationLossyCompressionQuality };
@@ -847,7 +1205,7 @@ fn encode_system(
         keys.push(unsafe { kCGImagePropertyOrientation });
         values.push(t.as_ptr());
     }
-    if let Some(h) = carried.as_ref().and_then(|g| g.headroom.as_ref()) {
+    if let Some(h) = carried.and_then(|g| g.headroom.as_ref()) {
         // SAFETY: as above.
         keys.push(unsafe { kCGImagePropertyMakerAppleDictionary });
         values.push(h.as_ptr());
@@ -865,7 +1223,7 @@ fn encode_system(
             props.as_ptr() as CFDictionaryRef,
         )
     };
-    if let Some(g) = &carried {
+    if let Some(g) = carried {
         // SAFETY: `dest` is live, `g.kind` is a framework constant and
         // `g.info` a dictionary `g` owns; the destination retains it.
         unsafe {
@@ -889,4 +1247,72 @@ fn encode_system(
         return Err(Error::Encode(format!("Image I/O wrote an empty {what}")));
     }
     Ok(encoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the system serializes for an iPhone photograph's ISO gain map.
+    const TONE_MAP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 6.0.0">
+   <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about=""
+            xmlns:HDRToneMap="http://ns.apple.com/HDRToneMap/1.0/">
+         <HDRToneMap:Version>1</HDRToneMap:Version>
+         <HDRToneMap:BaseHeadroom>0.000000</HDRToneMap:BaseHeadroom>
+         <HDRToneMap:AlternateHeadroom>1.505592</HDRToneMap:AlternateHeadroom>
+         <HDRToneMap:ChannelMetadata>
+            <rdf:Seq>
+               <rdf:li rdf:parseType="Resource">
+                  <HDRToneMap:GainMapMin>-0.708984</HDRToneMap:GainMapMin>
+                  <HDRToneMap:GainMapMax>1.505592</HDRToneMap:GainMapMax>
+                  <HDRToneMap:Gamma>1.086914</HDRToneMap:Gamma>
+                  <HDRToneMap:BaseOffset>0.000010</HDRToneMap:BaseOffset>
+                  <HDRToneMap:AlternateOffset>0.000010</HDRToneMap:AlternateOffset>
+               </rdf:li>
+            </rdf:Seq>
+         </HDRToneMap:ChannelMetadata>
+         <HDRToneMap:BaseColorIsWorkingColor>True</HDRToneMap:BaseColorIsWorkingColor>
+      </rdf:Description>
+   </rdf:RDF>
+</x:xmpmeta>
+"#;
+
+    #[test]
+    fn the_systems_tone_map_description_is_carried() {
+        assert!(is_tone_map_only(TONE_MAP.as_bytes()));
+    }
+
+    #[test]
+    fn a_tone_map_description_holding_anything_else_is_not() {
+        let with = |from: &str, to: &str| {
+            assert!(TONE_MAP.contains(from), "{from}");
+            TONE_MAP.replacen(from, to, 1)
+        };
+        for planted in [
+            // A place, as a property in another namespace.
+            with(
+                "xmlns:HDRToneMap=",
+                "xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" xmlns:HDRToneMap=",
+            ),
+            with("<HDRToneMap:Version>", "<exif:GPSLatitude>51,30.4N</exif:GPSLatitude><HDRToneMap:Version>"),
+            // A name where a number belongs.
+            with(">1.086914<", ">PLANTED-OWNER-NAME<"),
+            // A name as an attribute, and as the value of one that is allowed.
+            with("rdf:about=\"\"", "rdf:about=\"PLANTED-OWNER-NAME\""),
+            with("rdf:parseType=\"Resource\"", "rdf:parseType=\"Resource\" owner=\"PLANTED\""),
+            // The prefix bound to another namespace.
+            with("http://ns.apple.com/HDRToneMap/1.0/", "http://example.com/"),
+            // Text outside any property, a comment, and an entity.
+            with("</x:xmpmeta>", "</x:xmpmeta>PLANTED"),
+            with("<rdf:Seq>", "<!-- PLANTED --><rdf:Seq>"),
+            with(">True<", ">&planted;<"),
+            // An element the system does not write here.
+            with("<HDRToneMap:Version>1</HDRToneMap:Version>", "<HDRToneMap:Owner>1</HDRToneMap:Owner>"),
+        ] {
+            assert!(!is_tone_map_only(planted.as_bytes()), "{planted}");
+        }
+        // A packet with no tone map property at all says nothing to carry.
+        assert!(!is_tone_map_only(br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"></x:xmpmeta>"#));
+    }
 }
