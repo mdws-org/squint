@@ -1,0 +1,364 @@
+diff --git a/core/src/imageio.rs b/core/src/imageio.rs
+index 8c382fe..10618c8 100644
+--- a/core/src/imageio.rs
++++ b/core/src/imageio.rs
+@@ -79,6 +79,9 @@ const K_CG_BITMAP_BYTE_ORDER_DEFAULT: u32 = 0;
+ 
+ const K_CF_NUMBER_DOUBLE_TYPE: i32 = 13;
+ const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
++/// `kCVPixelFormatType_OneComponent8`, the four characters `L008`: one byte a
++/// pixel. Every gain map measured, from an iPhone JPEG or HEIC, is stored so.
++const K_PIXEL_FORMAT_ONE_COMPONENT_8: i64 = 0x4C30_3038;
+ const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+ 
+ #[link(name = "CoreFoundation", kind = "framework")]
+@@ -89,6 +92,10 @@ extern "C" {
+     fn CFRelease(cf: CFTypeRef);
+     fn CFGetTypeID(cf: CFTypeRef) -> usize;
+     fn CFDictionaryGetTypeID() -> usize;
++    fn CFDataGetTypeID() -> usize;
++    fn CFNumberGetTypeID() -> usize;
++    fn CFDictionaryCreateMutableCopy(allocator: CFTypeRef, capacity: isize, theDict: CFDictionaryRef) -> CFDictionaryRef;
++    fn CFDictionarySetValue(theDict: CFDictionaryRef, key: *const c_void, value: *const c_void);
+     fn CFDataCreate(allocator: CFTypeRef, bytes: *const u8, length: isize) -> CFDataRef;
+     fn CFDataCreateMutable(allocator: CFTypeRef, capacity: isize) -> CFMutableDataRef;
+     fn CFDataGetLength(theData: CFDataRef) -> isize;
+@@ -157,6 +164,8 @@ extern "C" {
+     static kCGImagePropertyMakerAppleDictionary: CFStringRef;
+     static kCGImageAuxiliaryDataTypeHDRGainMap: CFStringRef;
+     static kCGImageAuxiliaryDataTypeISOGainMap: CFStringRef;
++    static kCGImageAuxiliaryDataInfoData: CFStringRef;
++    static kCGImageAuxiliaryDataInfoDataDescription: CFStringRef;
+     static kCGImageDestinationLossyCompressionQuality: CFStringRef;
+     static kCGImageSourceTypeIdentifierHint: CFStringRef;
+ 
+@@ -634,6 +643,26 @@ pub fn encode_avif(image: &crate::Image, quality: f32, icc: Option<&[u8]>) -> Re
+     encode_system(image, quality, icc, c"public.avif", "AVIF", None, None)
+ }
+ 
++/// Encode as AVIF through the system, carrying the source's gain map.
++///
++/// The map is copied across as the system read it from the source, as
++/// `encode_jpeg_with_gain_map` does it, with one difference. There the picture
++/// keeps the source's layout and says how to turn it in a tag. An AVIF is
++/// turned by a property of its container, which Image I/O does not write: given
++/// the tag it stores it as EXIF, which a reader of an AVIF ignores, and a
++/// portrait photograph measured this way opened on its side. So `image` is
++/// upright, no tag is written, and the map is turned by `orientation`, the
++/// same turn the source's pixels were given, to stay laid over the picture.
++pub fn encode_avif_with_gain_map(
++    image: &crate::Image,
++    quality: f32,
++    icc: Option<&[u8]>,
++    orientation: u16,
++    source: &[u8],
++) -> Result<Vec<u8>, Error> {
++    encode_system(image, quality, icc, c"public.avif", "AVIF", None, Some((source, orientation)))
++}
++
+ /// Encode a JPEG through the system encoder, without a gain map.
+ ///
+ /// Used to search for a quality when the result will carry a gain map: the
+@@ -662,7 +691,7 @@ pub fn encode_jpeg_with_gain_map(
+     orientation: u16,
+     source: &[u8],
+ ) -> Result<Vec<u8>, Error> {
+-    encode_system(image, quality, icc, c"public.jpeg", "JPEG", Some(orientation), Some(source))
++    encode_system(image, quality, icc, c"public.jpeg", "JPEG", Some(orientation), Some((source, 1)))
+ }
+ 
+ /// A source's gain map as the system reads it.
+@@ -681,7 +710,7 @@ struct GainMap {
+     headroom: Option<Cf<c_void>>,
+ }
+ 
+-fn read_gain_map(source: &[u8]) -> Result<GainMap, Error> {
++fn read_gain_map(source: &[u8], turn: u16) -> Result<GainMap, Error> {
+     let data = data_from(source).ok_or_else(|| Error::Encode("Image I/O could not read the source".into()))?;
+     let src = image_source(&data).ok_or_else(|| Error::Encode("Image I/O could not read the source".into()))?;
+     let index = primary_index(&src);
+@@ -690,10 +719,122 @@ fn read_gain_map(source: &[u8]) -> Result<GainMap, Error> {
+         // SAFETY: each kind is a framework constant.
+         .find_map(|kind| unsafe { auxiliary_data(&src, index, kind) }.map(|info| (kind, info)))
+         .ok_or_else(|| Error::Encode("the source's gain map could not be read".into()))?;
++    let info = if (2..=8).contains(&turn) { turned(&info, turn)? } else { info };
+     let headroom = maker_headroom(&src, index);
+     Ok(GainMap { _data: data, _source: src, kind, info, headroom })
+ }
+ 
++/// The whole number a description holds under `key`, if it holds one.
++///
++/// # Safety
++/// `dict` must be a live CFDictionary.
++unsafe fn number_at(dict: CFDictionaryRef, key: &CStr) -> Option<i64> {
++    let key = cf_string(key)?;
++    // SAFETY: `dict` is live (the caller's contract) and `key` a live CFString.
++    let value = unsafe { lookup(dict, key.as_ptr() as CFStringRef) };
++    if value.is_null() {
++        return None;
++    }
++    // SAFETY: `value` is a live CF object borrowed from `dict`.
++    let value_type = unsafe { CFGetTypeID(value) };
++    // SAFETY: takes no arguments and returns a constant.
++    if value_type != unsafe { CFNumberGetTypeID() } {
++        return None;
++    }
++    let mut n = 0_i64;
++    // SAFETY: `value` is a live CFNumber and `n` an i64, the size
++    // kCFNumberSInt64Type writes.
++    unsafe { CFNumberGetValue(value as CFNumberRef, K_CF_NUMBER_SINT64_TYPE, (&raw mut n).cast::<c_void>()) }.then_some(n)
++}
++
++/// A gain map description with the map turned by an EXIF orientation.
++///
++/// The description is the system's: the map's bytes, their width, height, row
++/// length and pixel format, and beside them the parameters that apply the map,
++/// which say nothing about its layout and are carried across untouched. Only a
++/// map of one byte a pixel is turned. Any other layout is refused, and the
++/// caller writes the picture without the map and says so.
++fn turned(info: &Cf<c_void>, orientation: u16) -> Result<Cf<c_void>, Error> {
++    let unreadable = || Error::Encode("the source's gain map is stored in a layout that cannot be turned".into());
++    let dict = info.as_ptr() as CFDictionaryRef;
++    // SAFETY: a framework constant, initialized before any code here runs and
++    // never written.
++    let data_key = unsafe { kCGImageAuxiliaryDataInfoData };
++    // SAFETY: as above.
++    let description_key = unsafe { kCGImageAuxiliaryDataInfoDataDescription };
++    // SAFETY: `dict` is a live dictionary and the key a framework constant.
++    let data = unsafe { lookup(dict, data_key) };
++    // SAFETY: as above.
++    let description = unsafe { lookup(dict, description_key) };
++    if data.is_null() || description.is_null() {
++        return Err(unreadable());
++    }
++    // The values come from the file by way of the system, so each is checked
++    // to be the type it is about to be read as.
++    // SAFETY: `data` is a live CF object borrowed from `info`.
++    let data_type = unsafe { CFGetTypeID(data) };
++    // SAFETY: `description` is a live CF object borrowed from `info`.
++    let description_type = unsafe { CFGetTypeID(description) };
++    // SAFETY: takes no arguments and returns a constant.
++    let is_data = data_type == unsafe { CFDataGetTypeID() };
++    // SAFETY: as above.
++    let is_dictionary = description_type == unsafe { CFDictionaryGetTypeID() };
++    if !is_data || !is_dictionary {
++        return Err(unreadable());
++    }
++    let description = description as CFDictionaryRef;
++    // SAFETY: `description` was checked to be a dictionary and is borrowed
++    // from `info`, which outlives this function.
++    let read = |key: &CStr| unsafe { number_at(description, key) };
++    if read(c"PixelFormat") != Some(K_PIXEL_FORMAT_ONE_COMPONENT_8) {
++        return Err(unreadable());
++    }
++    let size = |key: &CStr| read(key).and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
++    let (Some(w), Some(h), Some(row)) = (size(c"Width"), size(c"Height"), size(c"BytesPerRow")) else {
++        return Err(unreadable());
++    };
++    // SAFETY: `data` was checked to be a CFData and is borrowed from `info`.
++    let len = unsafe { CFDataGetLength(data as CFDataRef) };
++    // SAFETY: as above.
++    let bytes = unsafe { CFDataGetBytePtr(data as CFDataRef) };
++    // Rows may be padded past the width; the last one need not be.
++    let needed = (h - 1).checked_mul(row).and_then(|n| n.checked_add(w));
++    if row < w || bytes.is_null() || needed.is_none_or(|n| n > len as usize) {
++        return Err(unreadable());
++    }
++    // SAFETY: `bytes` points at the `len` bytes `data` owns, and `data` is
++    // borrowed from `info`, which outlives the copy made below.
++    let stored = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
++    let tight: Vec<u8> = (0..h).flat_map(|y| stored[y * row..y * row + w].iter().copied()).collect();
++    let (map, nw, nh) = crate::oriented(&tight, w, h, orientation);
++
++    let number = |n: usize| {
++        let n = n as i64;
++        // SAFETY: `n` is an i64, the size kCFNumberSInt64Type reads, and
++        // CFNumberCreate copies it.
++        Cf::wrap(unsafe { CFNumberCreate(ptr::null(), K_CF_NUMBER_SINT64_TYPE, (&raw const n).cast::<c_void>()) })
++    };
++    let made = || Error::Encode("Image I/O could not describe the turned gain map".into());
++    let new_data = data_from(&map).ok_or_else(made)?;
++    // Copies, so that whatever else each dictionary holds is carried across.
++    // SAFETY: both are live dictionaries; a zero capacity lets the copy grow.
++    let new_description = Cf::wrap(unsafe { CFDictionaryCreateMutableCopy(ptr::null(), 0, description) }).ok_or_else(made)?;
++    // SAFETY: as above.
++    let new_info = Cf::wrap(unsafe { CFDictionaryCreateMutableCopy(ptr::null(), 0, dict) }).ok_or_else(made)?;
++    for (key, n) in [(c"Width", nw), (c"Height", nh), (c"BytesPerRow", nw)] {
++        let (key, n) = (cf_string(key).ok_or_else(made)?, number(n).ok_or_else(made)?);
++        // SAFETY: `new_description` is a mutable dictionary this function
++        // owns, and it retains the key and the value.
++        unsafe { CFDictionarySetValue(new_description.as_ptr() as CFDictionaryRef, key.as_ptr(), n.as_ptr()) };
++    }
++    // SAFETY: `new_info` is a mutable dictionary this function owns; it
++    // retains the values, and the keys are framework constants.
++    unsafe { CFDictionarySetValue(new_info.as_ptr() as CFDictionaryRef, data_key, new_data.as_ptr()) };
++    // SAFETY: as above.
++    unsafe { CFDictionarySetValue(new_info.as_ptr() as CFDictionaryRef, description_key, new_description.as_ptr()) };
++    Ok(new_info)
++}
++
+ /// Maker-note tags 33 and 48 from the source, alone in a dictionary of their
+ /// own, or nothing if the source has neither.
+ fn maker_headroom(src: &Cf<c_void>, index: usize) -> Option<Cf<c_void>> {
+@@ -744,7 +885,7 @@ fn encode_system(
+     uti: &CStr,
+     what: &str,
+     orientation: Option<u16>,
+-    gain_map_from: Option<&[u8]>,
++    gain_map_from: Option<(&[u8], u16)>,
+ ) -> Result<Vec<u8>, Error> {
+     // Four bytes per pixel with the last ignored: the only RGB layout
+     // `CGBitmapContextCreate` accepts at eight bits per component.
+@@ -834,7 +975,7 @@ fn encode_system(
+         None => None,
+     };
+     let carried = match gain_map_from {
+-        Some(source) => Some(read_gain_map(source)?),
++        Some((source, turn)) => Some(read_gain_map(source, turn)?),
+         None => None,
+     };
+     // SAFETY: framework constants, initialized before any code here runs and
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index 33043ec..8b1248d 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -1181,18 +1181,35 @@ fn optimize_within(bytes: &[u8], format: OutputFormat, settings: &Settings, qual
+     let mode = if quality_fallback { Mode::Fast } else { mode };
+ 
+     // A JPEG photograph with a gain map, rewritten in place at its own size,
+-    // keeps the map. Copies, caps and conversions do not: they are made to be
+-    // sent somewhere small, and the original beside them keeps its range.
++    // keeps the map, and so does a photograph converted to AVIF at its own
++    // size. Email and Social copies and capped pictures do not: they are made
++    // to be sent somewhere small, and the original beside them keeps its range.
+     #[cfg(target_os = "macos")]
+-    if format == OutputFormat::Jpeg
+-        && max_dimension.is_none()
+-        && converted_from.is_none()
+-        && gainmap::extract(bytes).is_some_and(|found| found.has_gain_map)
+-    {
++    if max_dimension.is_none() {
+         let hdr = HdrSource { bytes, orientation };
+-        let mut r = hdr_in_place(&hdr, &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat)?;
+-        r.quality_fallback = quality_fallback;
+-        return Ok(r);
++        if format == OutputFormat::Jpeg
++            && converted_from.is_none()
++            && gainmap::extract(bytes).is_some_and(|found| found.has_gain_map)
++        {
++            let mut r =
++                hdr_kept(&hdr, OutputFormat::Jpeg, &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat)?;
++            r.quality_fallback = quality_fallback;
++            return Ok(r);
++        }
++        if format == OutputFormat::Avif && (has_gain_map(bytes) || src.has_gain_map) {
++            match hdr_kept(&hdr, OutputFormat::Avif, &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat) {
++                Ok(mut r) => {
++                    r.quality_fallback = quality_fallback;
++                    r.converted_from = converted_from;
++                    return Ok(r);
++                }
++                // A map the system cannot read or will not write is not a
++                // reason to refuse the conversion: the picture is written
++                // without it below and the result says the range was removed.
++                Err(Error::Encode(_)) => {}
++                Err(e) => return Err(e),
++            }
++        }
+     }
+     #[cfg(not(target_os = "macos"))]
+     let _ = orientation;
+@@ -1221,11 +1238,11 @@ fn optimize_within(bytes: &[u8], format: OutputFormat, settings: &Settings, qual
+         }
+     };
+ 
+-    // Reached by a copy, a capped or converted picture, or a picture with no
+-    // map. A map is carried only by `hdr_in_place`, which needs the system
+-    // encoder and the source's own layout; here the picture was encoded by
+-    // mozjpeg and turned upright, so a map it carried would be dropped either
+-    // way, and it is reported as dropped rather than lost quietly.
++    // Reached by a copy, a capped picture, a conversion to JPEG or WebP, or a
++    // picture with no map. A map is carried only by `hdr_kept`, which needs
++    // the system encoder and the source's own layout; here the picture was
++    // turned upright and written without one, and that is reported as dropped
++    // rather than lost quietly.
+     let hdr = if has_gain_map(bytes) || src.has_gain_map { Hdr::Dropped } else { Hdr::Absent };
+ 
+     // Checked on the finished file rather than the picture alone: carrying the
+@@ -1271,19 +1288,20 @@ struct HdrSource<'a> {
+     orientation: u16,
+ }
+ 
+-/// Rewrite a JPEG photograph in place, keeping its gain map.
++/// Write a photograph at its own size, keeping its gain map: a JPEG rewritten
++/// in place, or any photograph converted to AVIF.
+ ///
+ /// The system encoder writes the whole file and copies the map across from the
+ /// source, as `imageio::encode_jpeg_with_gain_map` explains. The map is laid out
+-/// the way the source's pixels were, so the picture is turned back to that
+-/// layout and the orientation is written as a tag rather than applied; every
+-/// other path turns the pixels upright and writes no tag. The search runs on
++/// the way the source's pixels were, so a JPEG is turned back to that layout
++/// and the orientation is written as a tag rather than applied. The search runs on
+ /// the picture without the map, which does not change it, and the map is
+ /// attached once to the encode that was chosen.
+ #[cfg(target_os = "macos")]
+ #[expect(clippy::too_many_arguments, reason = "the search settings optimize_as received, passed through unchanged")]
+-fn hdr_in_place(
++fn hdr_kept(
+     source: &HdrSource,
++    format: OutputFormat,
+     upright: &Image,
+     icc: Option<&[u8]>,
+     mode: Mode,
+@@ -1292,18 +1310,31 @@ fn hdr_in_place(
+     max_probes: usize,
+     size_to_beat: SizeToBeat,
+ ) -> Result<Optimized, Error> {
+-    let back = inverse_orientation(source.orientation);
+-    let (pixels, width, height) = oriented(&upright.pixels, upright.width, upright.height, back);
+-    let laid = Image { pixels, width, height };
++    let avif = format == OutputFormat::Avif;
++    // A JPEG keeps the source's layout and a tag that says how to turn it; an
++    // AVIF is written upright with the map turned to match, for the reason
++    // `imageio::encode_avif_with_gain_map` gives.
++    let laid = if avif {
++        Image { pixels: upright.pixels.clone(), width: upright.width, height: upright.height }
++    } else {
++        let back = inverse_orientation(source.orientation);
++        let (pixels, width, height) = oriented(&upright.pixels, upright.width, upright.height, back);
++        Image { pixels, width, height }
++    };
+ 
+     let (quality, score, probes) = match mode {
+         Mode::Quality => {
+-            if target > JPEG_SCORE_CEILING {
++            // The ceiling is JPEG's; AVIF was measured past it.
++            if !avif && target > JPEG_SCORE_CEILING {
+                 return Err(Error::Unreachable { best_score: JPEG_SCORE_CEILING });
+             }
+-            let r = search_as(OutputFormat::JpegSystem, &laid, target, max_probes, size_to_beat, icc)?;
++            let searched = if avif { OutputFormat::Avif } else { OutputFormat::JpegSystem };
++            let r = search_as(searched, &laid, target, max_probes, size_to_beat, icc)?;
+             (r.chosen.quality, Some(r.chosen.score), r.probes)
+         }
++        // AVIF is written by the system encoder with or without a map, so the
++        // fixed quality means here what it means everywhere else.
++        _ if avif => (fixed_quality, None, Vec::new()),
+         // Fast measures nothing, so the fixed quality is carried across to the
+         // system encoder's scale: mozjpeg at 75 scored 77.0 on the photograph
+         // the curve above was fitted to, and the system encoder at 50 scored
+@@ -1311,7 +1342,12 @@ fn hdr_in_place(
+         _ => ((fixed_quality * 2.0 / 3.0).clamp(20.0, 98.0), None, Vec::new()),
+     };
+ 
+-    let data = imageio::encode_jpeg_with_gain_map(&laid, quality, icc, source.orientation.max(1), source.bytes)?;
++    let orientation = source.orientation.max(1);
++    let data = if avif {
++        imageio::encode_avif_with_gain_map(&laid, quality, icc, orientation, source.bytes)?
++    } else {
++        imageio::encode_jpeg_with_gain_map(&laid, quality, icc, orientation, source.bytes)?
++    };
+     if let Some(limit) = size_to_beat {
+         if data.len() >= limit {
+             return Err(Error::NoSmallerResult { best_bytes: data.len(), original_bytes: limit });

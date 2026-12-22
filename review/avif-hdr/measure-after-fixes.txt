@@ -1,0 +1,22 @@
+d-fast.avif: 4032x3024 orientation=1 props=true decode=true iso=none apple=none headroom=1.00
+d-quality.avif: 4032x3024 orientation=1 props=true decode=true iso=none apple=none headroom=1.00
+IMG_0110-fast.avif: 3024x4032 orientation=1 props=true decode=true iso=none apple=1512x2016 headroom=4.00
+IMG_0110-quality.avif: 3024x4032 orientation=1 props=true decode=true iso=none apple=1512x2016 headroom=4.00
+IMG_0172-fast.avif: 4284x5712 orientation=1 props=true decode=true iso=2142x2856 apple=none headroom=3.50
+IMG_0172-quality.avif: 4284x5712 orientation=1 props=true decode=true iso=2142x2856 apple=none headroom=3.50
+sample-fast.avif: 4032x3024 orientation=1 props=true decode=true iso=2016x1512 apple=none headroom=2.84
+sample-quality.avif: 4032x3024 orientation=1 props=true decode=true iso=2016x1512 apple=none headroom=2.84
+sample-fast.avif: 256x192 headroom 2.84->2.84 peak 2.58->2.57 mean diff 0.0023 (mirrored control 0.2248) above-white samples 17288 mean diff there 0.0039
+sample-quality.avif: 256x192 headroom 2.84->2.84 peak 2.58->2.57 mean diff 0.0018 (mirrored control 0.2248) above-white samples 17288 mean diff there 0.0030
+IMG_0110-fast.avif: 192x256 headroom 4.00->4.00 peak 1.70->1.70 mean diff 0.0013 (mirrored control 0.2403) above-white samples 3607 mean diff there 0.0043
+IMG_0110-quality.avif: 192x256 headroom 4.00->4.00 peak 1.70->1.70 mean diff 0.0009 (mirrored control 0.2403) above-white samples 3607 mean diff there 0.0031
+IMG_0172-fast.avif: 192x256 headroom 3.50->3.50 peak 3.58->3.58 mean diff 0.0022 (mirrored control 0.4531) above-white samples 13377 mean diff there 0.0105
+IMG_0172-quality.avif: 192x256 headroom 3.50->3.50 peak 3.58->3.58 mean diff 0.0022 (mirrored control 0.4531) above-white samples 13377 mean diff there 0.0105
+== planted metadata in the map
+hdr gain map preserved  written as AVIF 
+         wrote inplace-iso.jpg
+planted-iso.avif planted strings=0  inplace-iso.jpg planted strings=0 (source has 1)
+encode failed: the gain map's XMP holds more than its rendering parameters; the file was not changed
+planted-apple.avif planted strings=0  inplace-apple.jpg planted strings=1 (source has 1)
+inplace.jpg: 4032x3024 orientation=1 props=true decode=true iso=2016x1512 apple=none headroom=2.84
+inplace.jpg: 4032x3024 orientation=6 props=true decode=true iso=none apple=2016x1512 headroom=4.00

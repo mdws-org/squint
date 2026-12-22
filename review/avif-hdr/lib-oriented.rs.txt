@@ -1,0 +1,46 @@
+        }
+        out
+    }
+}
+
+/// Apply an EXIF orientation to a grid of pixels, returning it and its new size.
+///
+/// Written once and used for both the picture and its gain map. The two are a
+/// matched pair, so a map turned differently from the image it lifts would
+/// brighten the wrong corner of it.
+pub fn oriented<P: Copy + Default>(
+    pixels: &[P],
+    width: usize,
+    height: usize,
+    orientation: u16,
+) -> (Vec<P>, usize, usize) {
+    if !(2..=8).contains(&orientation) {
+        return (pixels.to_vec(), width, height);
+    }
+    let (w, h) = (width, height);
+    let transposed = matches!(orientation, 5..=8);
+    let (nw, nh) = if transposed { (h, w) } else { (w, h) };
+    let mut out = vec![P::default(); w * h];
+
+    for y in 0..h {
+        for x in 0..w {
+            let (nx, ny) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                8 => (y, w - 1 - x),
+                _ => (x, y),
+            };
+            out[ny * nw + nx] = pixels[y * w + x];
+        }
+    }
+    (out, nw, nh)
+}
+
+/// Score a candidate against its reference. 100 is identical, 90 is visually
+/// lossless under a flicker test, 80 is the highest quality useful for web
+/// delivery, 70 is a good general web target.
+///

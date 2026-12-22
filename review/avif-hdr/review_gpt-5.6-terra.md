@@ -1,0 +1,1 @@
+API Error: Request rejected (429) · All credentials for model gpt-5.6-terra are cooling down via provider codex (last error: usage_limit_reached: The usage limit has been reached) (retry after 359h35m23s)
