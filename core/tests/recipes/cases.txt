@@ -1,0 +1,485 @@
+# Recipe validator cases. Written before the validator; docs/recipes.md is the rule.
+#
+# A case is "=== <title>", the recipe text up to a line holding only "---",
+# then the expectation up to the next "===".
+#
+# An expectation is either one line starting "ok" followed by every field as
+# field=value (absent optional fields are written as "-"; the summary and name
+# are given last because they may hold spaces, each to the end of its line), or
+# one "error <line> <kind>" per problem, in the order the validator must report
+# them.
+#
+# In recipe text only, "\r" stands for a carriage return, "\x01" for that
+# control byte, "\xff" for that byte (not UTF-8), and a line
+# "@repeat <n> <text>" for <text> repeated <n> times on one line. The recipe is
+# its lines, each followed by a line feed.
+
+=== the built-in email recipe
+name = Email
+mode = fast
+max-dimension = 2048
+suffix = -email
+summary = Writes name-email.jpg at 2048 pixels beside the original.
+---
+ok mode=fast format=jpeg max-dimension=2048 suffix=-email target=80 quality=75 png-quality=70
+name=Email
+summary=Writes name-email.jpg at 2048 pixels beside the original.
+
+=== the built-in social recipe
+name = Social
+mode = fast
+max-dimension = 1440
+suffix = -social
+summary = Writes name-social.jpg at 1440 pixels beside the original.
+---
+ok mode=fast format=jpeg max-dimension=1440 suffix=-social target=80 quality=75 png-quality=70
+name=Social
+summary=Writes name-social.jpg at 1440 pixels beside the original.
+
+=== the least a recipe can hold
+name = Plain
+mode = fast
+---
+ok mode=fast format=jpeg max-dimension=- suffix=- target=80 quality=75 png-quality=70
+name=Plain
+summary=-
+
+=== comments, blank lines and loose spacing
+# a comment
+
+   name   =   Web hero image
+mode=quality
+	target = 72.5
+  # an indented comment
+format = avif
+---
+ok mode=quality format=avif max-dimension=- suffix=- target=72.5 quality=75 png-quality=70
+name=Web hero image
+summary=-
+
+=== a value keeps everything after the first equals sign
+name = a = b # not a comment
+mode = strip
+---
+ok mode=strip format=jpeg max-dimension=- suffix=- target=80 quality=75 png-quality=70
+name=a = b # not a comment
+summary=-
+
+=== avif with a size cap needs no suffix
+name = Small AVIF
+mode = quality
+format = avif
+max-dimension = 1600
+target = 85
+---
+ok mode=quality format=avif max-dimension=1600 suffix=- target=85 quality=75 png-quality=70
+name=Small AVIF
+summary=-
+
+=== lossless png and the limits of each number
+name = Edges
+mode = fast
+quality = 1
+png-quality = -1
+max-dimension = 16
+suffix = _A-z_09
+---
+ok mode=fast format=jpeg max-dimension=16 suffix=_A-z_09 target=80 quality=1 png-quality=-1
+name=Edges
+summary=-
+
+=== the upper limits
+name = Upper
+mode = quality
+target = 100
+png-quality = 100
+max-dimension = 65535
+suffix = -x
+---
+ok mode=quality format=jpeg max-dimension=65535 suffix=-x target=100 quality=75 png-quality=100
+name=Upper
+summary=-
+
+=== windows line endings
+name = Returns\r
+mode = fast\r
+---
+ok mode=fast format=jpeg max-dimension=- suffix=- target=80 quality=75 png-quality=70
+name=Returns
+summary=-
+
+=== an empty file
+---
+error 0 missing-key
+error 0 missing-key
+
+=== mode is missing
+name = No mode
+---
+error 0 missing-key
+
+=== a line with no equals sign
+name = Broken
+mode = fast
+just some words
+---
+error 3 not-a-pair
+
+=== an unknown key
+name = Typo
+mode = fast
+max-dimention = 2048
+---
+error 3 unknown-key
+
+=== keys are lower case
+Name = Upper
+mode = fast
+---
+error 1 unknown-key
+error 0 missing-key
+
+=== a key given twice
+name = Twice
+mode = fast
+mode = quality
+---
+error 3 duplicate-key
+
+=== a mode that does not exist
+name = Balanced
+mode = balanced
+---
+error 2 bad-value
+
+=== a format the recipe cannot name
+name = WebP
+mode = fast
+format = webp
+---
+error 3 bad-value
+
+=== numbers out of range, all reported
+name = Ranges
+mode = fast
+max-dimension = 15
+quality = 0
+png-quality = -2
+suffix = -ok
+---
+error 3 bad-value
+error 4 bad-value
+error 5 bad-value
+
+=== numbers that are not numbers
+name = Words
+mode = quality
+target = high
+max-dimension = 20.5
+suffix = -w
+---
+error 3 bad-value
+error 4 bad-value
+
+=== a target that is not finite or is out of range
+name = Targets
+mode = quality
+target = NaN
+---
+error 3 bad-value
+
+=== a target below the floor
+name = Low
+mode = quality
+target = 29.9
+---
+error 3 bad-value
+
+=== a number with a sign or spaces inside it
+name = Signs
+mode = fast
+quality = +75
+max-dimension = 2 048
+suffix = -s
+---
+error 3 bad-value
+error 4 bad-value
+
+=== a suffix that would leave the folder
+name = Escape
+mode = fast
+suffix = -../../x
+---
+error 3 bad-value
+
+=== a suffix that does not start with a dash or underscore
+name = Bare
+mode = fast
+suffix = email
+---
+error 3 bad-value
+
+=== a suffix that is too long
+name = Long
+mode = fast
+@repeat 1 suffix = -aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+---
+error 3 bad-value
+
+=== an empty value
+name =
+mode = fast
+---
+error 1 bad-value
+
+=== a name that is too long
+@repeat 1 name = 12345678901234567890123456789012345678901
+mode = fast
+---
+error 1 bad-value
+
+=== a name of exactly forty characters, counted as characters not bytes
+name = ééééééééééééééééééééééééééééééééééééééééé
+mode = fast
+---
+error 1 bad-value
+
+=== forty accented characters fit
+name = éééééééééééééééééééééééééééééééééééééééé
+mode = fast
+---
+ok mode=fast format=jpeg max-dimension=- suffix=- target=80 quality=75 png-quality=70
+name=éééééééééééééééééééééééééééééééééééééééé
+summary=-
+
+=== a control character in the name
+name = Bell\x01
+mode = fast
+---
+error 1 bad-value
+
+=== strip takes nothing else
+name = Strip plus
+mode = strip
+format = avif
+max-dimension = 1000
+suffix = -s
+png-quality = 50
+---
+error 3 conflict
+error 4 conflict
+error 5 conflict
+error 6 conflict
+
+=== strip written after the keys it conflicts with
+name = Late strip
+suffix = -s
+mode = strip
+---
+error 3 conflict
+
+=== strip with jpeg named is fine
+name = Strip jpeg
+mode = strip
+format = jpeg
+---
+ok mode=strip format=jpeg max-dimension=- suffix=- target=80 quality=75 png-quality=70
+name=Strip jpeg
+summary=-
+
+=== a target in fast mode
+name = Fast target
+mode = fast
+target = 80
+---
+error 3 conflict
+
+=== a fixed quality in quality mode
+name = Both
+quality = 60
+mode = quality
+---
+error 3 conflict
+
+=== a resize that would replace the original
+name = Shrink in place
+mode = fast
+max-dimension = 1200
+---
+error 3 conflict
+
+=== a resize in place, with the format named after it
+name = Shrink in place
+max-dimension = 1200
+mode = fast
+format = jpeg
+---
+error 2 conflict
+
+=== line problems come before file problems
+mode = fast
+color = red
+---
+error 2 unknown-key
+error 0 missing-key
+
+=== not UTF-8
+name = Bad\xff
+mode = fast
+---
+error 0 not-utf8
+
+=== over 4096 bytes
+name = Big
+mode = fast
+@repeat 4096 #
+---
+error 0 too-large
+
+=== exactly 4096 bytes is allowed
+name = Fits
+mode = fast
+@repeat 4071 #
+---
+ok mode=fast format=jpeg max-dimension=- suffix=- target=80 quality=75 png-quality=70
+name=Fits
+summary=-
+
+# Added after review, with the rule's wording on numbers made exact.
+
+=== a target that ends in a point
+name = Point
+mode = quality
+target = 80.
+---
+error 3 bad-value
+
+=== a target that begins with a point
+name = Point
+mode = quality
+target = .5
+---
+error 3 bad-value
+
+=== a target of twelve characters fits and thirteen does not
+name = Long
+mode = quality
+target = 75.000000000
+png-quality = 000070
+---
+ok mode=quality format=jpeg max-dimension=- suffix=- target=75 quality=75 png-quality=70
+name=Long
+summary=-
+
+=== numbers past their length
+name = Longer
+mode = quality
+target = 75.0000000000
+png-quality = 0000070
+---
+error 3 bad-value
+error 4 bad-value
+
+=== minus one is the only negative
+name = Negative
+mode = fast
+png-quality = -0
+quality = -1
+---
+error 3 bad-value
+error 4 bad-value
+
+# Added after a reader mapped each rule to a case and found these without one.
+
+=== a size past the largest
+name = Huge
+mode = fast
+max-dimension = 65536
+suffix = -h
+---
+error 3 bad-value
+
+=== a suffix of thirty-two characters fits
+name = Long suffix
+mode = fast
+@repeat 1 suffix = -aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+---
+ok mode=fast format=jpeg max-dimension=- suffix=-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa target=80 quality=75 png-quality=70
+name=Long suffix
+summary=-
+
+=== the lowest target and the highest quality
+name = Thirty
+mode = quality
+target = 30
+---
+ok mode=quality format=jpeg max-dimension=- suffix=- target=30 quality=75 png-quality=70
+name=Thirty
+summary=-
+
+=== a target and a quality past the top
+name = Over
+mode = quality
+target = 100.5
+png-quality = 101
+---
+error 3 bad-value
+error 4 bad-value
+
+=== a quality of one hundred fits and one hundred and one does not
+name = Top
+mode = fast
+quality = 100
+---
+ok mode=fast format=jpeg max-dimension=- suffix=- target=80 quality=100 png-quality=70
+name=Top
+summary=-
+
+=== a quality of one hundred and one
+name = Past
+mode = fast
+quality = 101
+---
+error 3 bad-value
+
+=== a summary of one hundred and twenty characters fits
+name = Summary
+mode = fast
+summary = ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+---
+ok mode=fast format=jpeg max-dimension=- suffix=- target=80 quality=75 png-quality=70
+name=Summary
+summary=ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+
+=== a summary of one hundred and twenty-one characters
+name = Summary
+mode = fast
+summary = sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+---
+error 3 bad-value
+
+=== a summary with a control character in it
+name = Summary
+mode = fast
+summary = bell\x01
+---
+error 3 bad-value
+
+=== strip with a target or a fixed quality
+name = Strip numbers
+mode = strip
+target = 80
+quality = 60
+---
+error 3 conflict
+error 4 conflict
+
+=== an avif recipe with a suffix
+name = Both
+mode = quality
+format = avif
+suffix = -web
+---
+ok mode=quality format=avif max-dimension=- suffix=-web target=80 quality=75 png-quality=70
+name=Both
+summary=-

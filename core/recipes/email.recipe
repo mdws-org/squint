@@ -1,0 +1,5 @@
+name = Email
+mode = fast
+max-dimension = 2048
+suffix = -email
+summary = Writes name-email.jpg at 2048 pixels beside the original.

@@ -333,6 +333,149 @@ pub extern "C" fn squint_error_message(code: c_int) -> *const c_char {
     s.as_ptr() as *const c_char
 }
 
+/// A recipe as the application reads one. Text fields are UTF-8, ended by a
+/// zero byte, and sized for the longest value the format allows.
+#[repr(C)]
+pub struct SquintRecipe {
+    pub mode: c_int,
+    pub format: c_int,
+    /// Longest side in pixels, or 0 when the recipe gives none.
+    pub max_dimension: c_int,
+    pub quality: c_int,
+    /// The colour floor for a PNG, or -1 for lossless.
+    pub png_quality: c_int,
+    pub target: f64,
+    pub name: [c_char; 164],
+    /// Empty when the recipe gives none.
+    pub suffix: [c_char; 36],
+    /// Empty when the recipe gives none.
+    pub summary: [c_char; 484],
+}
+
+/// Copy `text` into `field` with a zero byte after it. Every field is sized
+/// for the longest value `recipe::parse` lets through.
+fn fill(field: &mut [c_char], text: &str) {
+    let room = field.len().saturating_sub(1);
+    let bytes = &text.as_bytes()[..text.len().min(room)];
+    for (slot, byte) in field.iter_mut().zip(bytes) {
+        *slot = *byte as c_char;
+    }
+    field[bytes.len()] = 0;
+}
+
+fn recipe_out(r: &crate::recipe::Recipe) -> SquintRecipe {
+    let mut out = SquintRecipe {
+        mode: match r.mode {
+            Mode::Fast => SQUINT_MODE_FAST,
+            Mode::Quality => SQUINT_MODE_QUALITY,
+            Mode::Strip => SQUINT_MODE_STRIP,
+        },
+        format: if r.format == OutputFormat::Avif { SQUINT_FORMAT_AVIF } else { SQUINT_FORMAT_JPEG },
+        max_dimension: r.max_dimension.map_or(0, |n| n as c_int),
+        quality: c_int::from(r.quality),
+        png_quality: c_int::from(r.png_quality),
+        target: r.target,
+        name: [0; 164],
+        suffix: [0; 36],
+        summary: [0; 484],
+    };
+    fill(&mut out.name, &r.name);
+    fill(&mut out.suffix, r.suffix.as_deref().unwrap_or(""));
+    fill(&mut out.summary, r.summary.as_deref().unwrap_or(""));
+    out
+}
+
+/// Read a recipe file. Returns 0 and fills `out`, or the number of problems
+/// found, in which case `out` is left alone and `message` receives them as
+/// text, one to a line, cut to fit and ended by a zero byte.
+///
+/// # Safety
+/// `text` must point to `len` readable bytes, `out` to a writable
+/// `SquintRecipe`, and `message` to `message_len` writable bytes or be null.
+#[no_mangle]
+pub unsafe extern "C" fn squint_recipe_parse(
+    text: *const u8,
+    len: usize,
+    out: *mut SquintRecipe,
+    message: *mut c_char,
+    message_len: usize,
+) -> c_int {
+    if out.is_null() || (text.is_null() && len != 0) {
+        return -1;
+    }
+    let bytes: &[u8] = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: `text` is not null, a `u8` pointer has no alignment to meet,
+        // and the caller guarantees `len` readable bytes behind it.
+        unsafe { std::slice::from_raw_parts(text, len) }
+    };
+    // Nothing may unwind past this frame into Swift.
+    let parsed = std::panic::catch_unwind(|| crate::recipe::parse(bytes));
+    match parsed {
+        Ok(Ok(recipe)) => {
+            // SAFETY: `out` is not null and the caller guarantees it writable.
+            unsafe { out.write(recipe_out(&recipe)) };
+            0
+        }
+        Ok(Err(problems)) => {
+            if !message.is_null() && message_len > 0 {
+                let said: Vec<String> = problems.iter().map(ToString::to_string).collect();
+                let said = said.join("\n");
+                // Cut on a character boundary, leaving room for the zero byte.
+                let mut end = said.len().min(message_len - 1);
+                while !said.is_char_boundary(end) {
+                    end -= 1;
+                }
+                // SAFETY: `message` has `message_len` writable bytes, and
+                // `end` is at most one less than that.
+                unsafe { std::ptr::copy_nonoverlapping(said.as_ptr(), message.cast::<u8>(), end) };
+                // SAFETY: `end` is inside the buffer, so the pointer is too.
+                let last = unsafe { message.add(end) };
+                // SAFETY: `last` points at a writable byte of the buffer.
+                unsafe { last.write(0) };
+            }
+            problems.len() as c_int
+        }
+        Err(_) => -1,
+    }
+}
+
+/// Whether `id`, a zero-ended string, can name a recipe. 1 or 0.
+///
+/// # Safety
+/// `id` must be null or point to a zero-ended string.
+#[no_mangle]
+pub unsafe extern "C" fn squint_recipe_valid_id(id: *const c_char) -> c_int {
+    if id.is_null() {
+        return 0;
+    }
+    // SAFETY: `id` is not null and the caller guarantees it zero-ended.
+    let id = unsafe { std::ffi::CStr::from_ptr(id) };
+    c_int::from(id.to_str().is_ok_and(crate::recipe::valid_id))
+}
+
+pub const SQUINT_RECIPE_EMAIL: c_int = 0;
+pub const SQUINT_RECIPE_SOCIAL: c_int = 1;
+
+/// A recipe that ships inside the engine, by one of the `SQUINT_RECIPE_`
+/// values. Returns 0 and fills `out`, or 1 for a value that names none.
+///
+/// # Safety
+/// `out` must point to a writable `SquintRecipe`.
+#[no_mangle]
+pub unsafe extern "C" fn squint_recipe_built_in(which: c_int, out: *mut SquintRecipe) -> c_int {
+    let id = usize::try_from(which).ok().and_then(|i| crate::recipe::BUILT_IN.get(i)).map(|(id, _)| *id);
+    match id.and_then(crate::recipe::built_in) {
+        Some(recipe) if !out.is_null() => {
+            // SAFETY: `out` is not null and the caller guarantees it writable.
+            unsafe { out.write(recipe_out(&recipe)) };
+            0
+        }
+        _ => 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,5 +746,84 @@ mod tests {
         assert_eq!(r.error, SQUINT_ERR_READ_ONLY);
         assert!(r.data.is_null());
         free(r);
+    }
+
+    fn text_of(field: &[c_char]) -> String {
+        let bytes: Vec<u8> = field.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+        String::from_utf8(bytes).expect("utf-8")
+    }
+
+    fn blank() -> SquintRecipe {
+        SquintRecipe {
+            mode: -9,
+            format: -9,
+            max_dimension: -9,
+            quality: -9,
+            png_quality: -9,
+            target: -9.0,
+            name: [1; 164],
+            suffix: [1; 36],
+            summary: [1; 484],
+        }
+    }
+
+    #[test]
+    fn a_recipe_crosses_the_c_interface_whole() {
+        // The longest name and summary the format allows, in four-byte characters.
+        let name = "\u{1F600}".repeat(40);
+        let summary = "\u{1F600}".repeat(120);
+        let text = format!("name = {name}\nmode = quality\nformat = avif\ntarget = 72.5\nsuffix = -{}\nsummary = {summary}\nmax-dimension = 65535\npng-quality = -1\n", "s".repeat(31));
+        let mut out = blank();
+        // SAFETY: `text` is a live string of the length given and `out` a live struct.
+        let problems = unsafe { squint_recipe_parse(text.as_ptr(), text.len(), &raw mut out, std::ptr::null_mut(), 0) };
+        assert_eq!(problems, 0);
+        assert_eq!((out.mode, out.format, out.max_dimension, out.png_quality), (SQUINT_MODE_QUALITY, SQUINT_FORMAT_AVIF, 65535, -1));
+        assert_eq!(out.target, 72.5);
+        assert_eq!(text_of(&out.name), name);
+        assert_eq!(text_of(&out.suffix), format!("-{}", "s".repeat(31)));
+        assert_eq!(text_of(&out.summary), summary);
+    }
+
+    #[test]
+    fn a_bad_recipe_crosses_as_its_problems_and_leaves_the_output_alone() {
+        let text = "name = Bad\nmode = fast\nmax-dimention = 9\n";
+        let mut out = blank();
+        let mut message = [1 as c_char; 200];
+        // SAFETY: every pointer is to a live buffer of the length given.
+        let problems =
+            unsafe { squint_recipe_parse(text.as_ptr(), text.len(), &raw mut out, message.as_mut_ptr(), message.len()) };
+        assert_eq!(problems, 1);
+        assert_eq!(out.mode, -9, "the output was written for a recipe that was refused");
+        assert!(text_of(&message).contains("line 3"), "{}", text_of(&message));
+        // A buffer too small for the text holds what fits and still ends.
+        let mut small = [1 as c_char; 8];
+        // SAFETY: as above.
+        unsafe { squint_recipe_parse(text.as_ptr(), text.len(), &raw mut out, small.as_mut_ptr(), small.len()) };
+        assert_eq!(text_of(&small).len(), 7);
+    }
+
+    #[test]
+    fn an_id_is_checked_across_the_c_interface() {
+        // SAFETY: the pointer is null or to a zero-ended literal.
+        let valid = |id: *const c_char| unsafe { squint_recipe_valid_id(id) };
+        assert_eq!(valid(c"web-hero".as_ptr()), 1);
+        assert_eq!(valid(c"Web Hero".as_ptr()), 0);
+        assert_eq!(valid(c"../x".as_ptr()), 0);
+        assert_eq!(valid(std::ptr::null()), 0);
+    }
+
+    #[test]
+    fn the_built_in_recipes_cross_by_number() {
+        let mut out = blank();
+        // SAFETY: `out` is a live struct.
+        assert_eq!(unsafe { squint_recipe_built_in(SQUINT_RECIPE_EMAIL, &raw mut out) }, 0);
+        assert_eq!((text_of(&out.name).as_str(), out.max_dimension, text_of(&out.suffix).as_str()), ("Email", 2048, "-email"));
+        // SAFETY: as above.
+        assert_eq!(unsafe { squint_recipe_built_in(SQUINT_RECIPE_SOCIAL, &raw mut out) }, 0);
+        assert_eq!((out.max_dimension, text_of(&out.suffix).as_str()), (1440, "-social"));
+        // SAFETY: as above.
+        assert_eq!(unsafe { squint_recipe_built_in(2, &raw mut out) }, 1);
+        // SAFETY: as above.
+        assert_eq!(unsafe { squint_recipe_built_in(-1, &raw mut out) }, 1);
     }
 }

@@ -67,7 +67,7 @@ final class JobQueue: ObservableObject {
     }
 
     func add(_ urls: [URL], preset: Preset, target: Double? = nil) {
-        let requested = target ?? self.target
+        let requested = target ?? preset.target ?? self.target
         // A file already waiting or being worked on is not queued again. The
         // same file dropped twice, or sent from Finder while it sits in the
         // window's queue, would otherwise be read and replaced by two jobs at
@@ -186,6 +186,8 @@ final class JobQueue: ObservableObject {
                         mode: preset.mode,
                         format: preset.format,
                         target: target,
+                        fixedQuality: preset.fixedQuality,
+                        pngMinQuality: preset.pngMinQuality,
                         maxDimension: preset.maxDimension
                     )
                 let destination = preset.destination(for: url, outputExtension: result.outputExtension)

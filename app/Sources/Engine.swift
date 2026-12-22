@@ -105,6 +105,73 @@ enum Engine {
 
     /// Strip, naming the file's type as macOS gives it for the extension, so a
     /// camera raw that would no longer open once stripped is refused.
+    /// A recipe as the engine read it (docs/recipes.md). The engine is the only
+    /// reader of the format, so the application and the command line cannot
+    /// come to disagree about what a file means.
+    struct Recipe: Hashable {
+        let name: String
+        let mode: Mode
+        let format: Format
+        let maxDimension: Int32?
+        let suffix: String?
+        let target: Double
+        let quality: Float
+        let pngQuality: Int32
+        let summary: String?
+
+        fileprivate init?(_ raw: SquintRecipe) {
+            guard let mode = Mode(rawValue: raw.mode), let format = Format(rawValue: raw.format) else {
+                return nil
+            }
+            self.name = Engine.text(raw.name)
+            self.mode = mode
+            self.format = format
+            self.maxDimension = raw.max_dimension > 0 ? raw.max_dimension : nil
+            let suffix = Engine.text(raw.suffix)
+            self.suffix = suffix.isEmpty ? nil : suffix
+            self.target = raw.target
+            self.quality = Float(raw.quality)
+            self.pngQuality = raw.png_quality
+            let summary = Engine.text(raw.summary)
+            self.summary = summary.isEmpty ? nil : summary
+        }
+    }
+
+    /// Why a recipe file was not used: every problem in it, one to a line.
+    struct RecipeProblems: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    /// A zero-ended C field as a string.
+    private static func text<T>(_ field: T) -> String {
+        withUnsafeBytes(of: field) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+
+    static func recipe(_ file: Data) throws -> Recipe {
+        var raw = SquintRecipe()
+        var message = [CChar](repeating: 0, count: 2048)
+        let problems = file.withUnsafeBytes { bytes -> Int32 in
+            squint_recipe_parse(
+                bytes.bindMemory(to: UInt8.self).baseAddress, file.count, &raw, &message, message.count
+            )
+        }
+        guard problems == 0, let recipe = Recipe(raw) else {
+            throw RecipeProblems(message: String(cString: message))
+        }
+        return recipe
+    }
+
+    /// One of the recipes compiled into the engine, by a `SQUINT_RECIPE_` value.
+    static func builtInRecipe(_ which: Int32) -> Recipe? {
+        var raw = SquintRecipe()
+        return squint_recipe_built_in(which, &raw) == 0 ? Recipe(raw) : nil
+    }
+
+    static func isRecipeID(_ id: String) -> Bool {
+        id.withCString { squint_recipe_valid_id($0) == 1 }
+    }
+
     static func strip(_ input: Data, typeHint: String?) throws -> Result {
         let result = input.withUnsafeBytes { raw -> SquintResult in
             let base = raw.bindMemory(to: UInt8.self).baseAddress
