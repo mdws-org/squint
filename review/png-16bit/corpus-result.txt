@@ -1,0 +1,4 @@
+16-bit files 104
+lossless written 102 of 104 | exact 16-bit pixels 102 | changed 0 | no expected image 0 | output depth 16: 102 depth 8: 0 | crashes 0
+fast written 102 of 104 | exact 16-bit pixels 102 | changed 0 | no expected image 0 | output depth 16: 102 depth 8: 0 | crashes 0
+quality written 102 of 104 | exact 16-bit pixels 102 | changed 0 | no expected image 0 | output depth 16: 102 depth 8: 0 | crashes 0

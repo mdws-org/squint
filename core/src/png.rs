@@ -210,11 +210,57 @@ pub enum Effort {
 /// Lossless recompression. oxipng also reduces the colour type, which is what
 /// turns a quantized RGBA buffer into an indexed PNG.
 pub fn optimize_lossless(png: &[u8], effort: Effort) -> Result<Vec<u8>, Error> {
-    let opts = match effort {
+    optimize_lossless_as(png, effort, false)
+}
+
+/// Whether a PNG's colour chunks describe three colour channels: an RGB
+/// profile, or a `cICP`, which is defined for colour data only.
+///
+/// A profile says in its header what it is a profile of, and PNG requires that
+/// to agree with the colour type. An RGB profile on a greyscale file is not
+/// valid, and a reader measured with one (Image I/O) reported no profile at
+/// all.
+fn describes_colour(png: &[u8]) -> bool {
+    let Some(found) = chunks(png) else { return false };
+    found.into_iter().any(|(kind, whole)| {
+        if kind == b"cICP" {
+            return true;
+        }
+        if kind != b"iCCP" {
+            return false;
+        }
+        // A name, a zero, the compression method, then the profile deflated.
+        // The data colour space is four bytes sixteen into the profile.
+        let data = whole.get(8..whole.len().saturating_sub(4));
+        let Some(stream) = data.and_then(|d| d.get(d.iter().position(|b| *b == 0)? + 2..)) else {
+            return false;
+        };
+        let mut header = [0u8; 20];
+        std::io::Read::read_exact(&mut flate2::read::ZlibDecoder::new(stream), &mut header).is_ok()
+            && &header[16..20] == b"RGB "
+    })
+}
+
+/// `optimize_lossless`, keeping the result in a form the source's colour
+/// chunks can still be put back on.
+///
+/// oxipng stores grey pixels as greyscale, which would leave a carried RGB
+/// profile describing samples the file no longer has. With `colour` that one
+/// reduction is turned off; the others still run.
+fn optimize_lossless_as(png: &[u8], effort: Effort, colour: bool) -> Result<Vec<u8>, Error> {
+    let mut opts = match effort {
         Effort::Quick => oxipng::Options::from_preset(1),
         Effort::Thorough => oxipng::Options::from_preset(4),
     };
+    if colour {
+        opts.grayscale_reduction = false;
+    }
     oxipng::optimize_from_memory(png, &opts).map_err(|e| Error::Encode(e.to_string()))
+}
+
+/// Whether a PNG is an animation: it announces its frames in an `acTL`.
+pub fn is_animated(png: &[u8]) -> bool {
+    chunks(png).is_some_and(|found| found.iter().any(|(kind, _)| *kind == b"acTL"))
 }
 
 #[derive(Debug)]
@@ -251,6 +297,19 @@ pub(crate) fn optimize_png_within(
     max_dimension: Option<u32>,
     quality_pixels: usize,
 ) -> Result<PngResult, Error> {
+    // The decoder hands back an animation's first frame and nothing else, and
+    // there is no encoder here that writes frames. Strip keeps them.
+    if is_animated(bytes) {
+        return Err(Error::ReadOnlyFormat { format: "animated PNG" });
+    }
+
+    // Reducing colours means working at eight bits a sample, which a picture
+    // stored at sixteen cannot be brought down to without loss. It is
+    // recompressed, in every mode.
+    if is_sixteen_bit(bytes) {
+        return recompress_sixteen_bit(bytes, effort, max_dimension);
+    }
+
     let source = RgbaImage::decode_capped(bytes, max_dimension)?;
     let quality_fallback = target.is_some() && source.width.saturating_mul(source.height) > quality_pixels;
     let target = if quality_fallback { None } else { target };
@@ -267,7 +326,7 @@ pub(crate) fn optimize_png_within(
     };
 
     let encoded = candidate.encode_png()?;
-    let optimized = optimize_lossless(&encoded, effort)?;
+    let optimized = optimize_lossless_as(&encoded, effort, describes_colour(bytes))?;
 
     // The encoder writes no colour chunks at all, so they are put back from the
     // source. After the lossless pass rather than before it, since oxipng is free
@@ -290,6 +349,41 @@ pub(crate) fn optimize_png_within(
     };
 
     Ok(PngResult { data: optimized, score, quantized, quality_fallback })
+}
+
+/// Whether a PNG stores sixteen bits a sample, as its header says.
+pub fn is_sixteen_bit(png: &[u8]) -> bool {
+    // The header is the first chunk: its depth is the ninth byte of its data.
+    png.starts_with(SIGNATURE) && png.get(12..16) == Some(b"IHDR") && png.get(24) == Some(&16)
+}
+
+/// Recompress a sixteen-bit PNG without changing a sample.
+///
+/// The colours are never reduced and nothing is scored, since the result is
+/// the source's own pixels. The picture is still made smaller when a longest
+/// side is given, and a turn its `eXIf` records is still applied, both at
+/// sixteen bits. oxipng stores the samples in the smallest form that holds
+/// them exactly, so a picture whose sixteen bits carry only eight comes out at
+/// eight.
+fn recompress_sixteen_bit(bytes: &[u8], effort: Effort, max_dimension: Option<u32>) -> Result<PngResult, Error> {
+    let img = crate::capped(crate::decode_limited(bytes)?, max_dimension).into_rgba16();
+    let (width, height) = (img.width() as usize, img.height() as usize);
+    let raw = img.into_raw();
+    let (pixels, width, height) = crate::oriented(raw.as_chunks::<4>().0, width, height, orientation(bytes));
+    let samples: Vec<u16> = pixels.into_iter().flatten().collect();
+    let buf = image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(width as u32, height as u32, samples)
+        .ok_or_else(|| Error::Encode("pixel buffer did not match dimensions".into()))?;
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    buf.write_to(&mut encoded, image::ImageFormat::Png)
+        .map_err(|e| Error::Encode(e.to_string()))?;
+
+    let optimized = optimize_lossless_as(&encoded.into_inner(), effort, describes_colour(bytes))?;
+    let optimized = with_colour_chunks(&optimized, &colour_chunks(bytes))
+        .ok_or_else(|| Error::Encode("could not carry the colour profile across".into()))?;
+    if optimized.len() >= bytes.len() {
+        return Err(Error::NoSmallerResult { best_bytes: optimized.len(), original_bytes: bytes.len() });
+    }
+    Ok(PngResult { data: optimized, score: None, quantized: false, quality_fallback: false })
 }
 
 /// The colour floor to quantize at, or `None` to leave the colours alone.
@@ -494,6 +588,156 @@ mod tests {
         let back = image::load_from_memory(&out.data).expect("the result decodes");
         assert_eq!((back.width() as usize, back.height() as usize), (source.width, source.height));
         assert!(exif_chunks(&out.data).is_empty(), "the re-encode carried EXIF across");
+    }
+
+    /// A sixteen-bit picture that needs all sixteen bits, stored uncompressed
+    /// so that a recompression is smaller. Every fifth pixel is fully
+    /// transparent and still has a colour, which must come back too.
+    fn sixteen_bit_png(width: u32, height: u32) -> (Vec<u16>, Vec<u8>) {
+        let samples: Vec<u16> = (0..width * height * 4)
+            .map(|i| match (i % 4, (i / 4) % 5) {
+                (3, 0) => 0,
+                (3, _) => 0xFFFF - (i % 251) as u16,
+                _ => (i * 257 + i / 7) as u16 | 1,
+            })
+            .collect();
+        let mut raw = Vec::new();
+        for y in 0..height as usize {
+            raw.push(0);
+            for v in &samples[y * width as usize * 4..(y + 1) * width as usize * 4] {
+                raw.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        // One stored deflate block per row, which every row here is short enough for.
+        let mut idat = vec![0x78, 0x01];
+        let rows: Vec<&[u8]> = raw.chunks(width as usize * 8 + 1).collect();
+        for (i, row) in rows.iter().enumerate() {
+            idat.push(u8::from(i + 1 == rows.len()));
+            idat.extend_from_slice(&(row.len() as u16).to_le_bytes());
+            idat.extend_from_slice(&(!(row.len() as u16)).to_le_bytes());
+            idat.extend_from_slice(row);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for v in &raw {
+            a = (a + u32::from(*v)) % 65521;
+            b = (b + a) % 65521;
+        }
+        idat.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let mut header = Vec::new();
+        header.extend_from_slice(&width.to_be_bytes());
+        header.extend_from_slice(&height.to_be_bytes());
+        header.extend_from_slice(&[16, 6, 0, 0, 0]);
+        let mut png = SIGNATURE.to_vec();
+        png.extend(chunk(b"IHDR", &header));
+        png.extend(chunk(b"IDAT", &idat));
+        png.extend(chunk(b"IEND", &[]));
+        (samples, png)
+    }
+
+    #[test]
+    fn a_sixteen_bit_png_keeps_every_sample_in_every_mode() {
+        let (samples, source) = sixteen_bit_png(96, 64);
+        assert!(is_sixteen_bit(&source));
+        let decoded = image::load_from_memory(&source).expect("the fixture decodes");
+        assert_eq!(decoded.into_rgba16().into_raw(), samples, "the fixture is not what it was built from");
+
+        // Lossless, Fast with a colour floor, and Quality with a target.
+        for (floor, target, effort) in [
+            (None, None, Effort::Quick),
+            (Some(70), None, Effort::Quick),
+            (Some(70), Some(80.0), Effort::Thorough),
+        ] {
+            let out = optimize_png(&source, floor, target, effort, None).expect("recompresses");
+            assert!(out.data.len() < source.len());
+            assert!(!out.quantized);
+            assert!(is_sixteen_bit(&out.data), "came out at eight bits with floor {floor:?} target {target:?}");
+            let back = image::load_from_memory(&out.data).expect("the result decodes");
+            assert_eq!(back.into_rgba16().into_raw(), samples, "a sample changed with floor {floor:?} target {target:?}");
+        }
+    }
+
+    #[test]
+    fn a_sixteen_bit_png_made_smaller_is_still_sixteen_bit() {
+        let (_, source) = sixteen_bit_png(96, 64);
+        let out = optimize_png(&source, Some(70), None, Effort::Quick, Some(48)).expect("resizes");
+        let back = image::load_from_memory(&out.data).expect("the result decodes");
+        assert_eq!((back.width(), back.height()), (48, 32));
+        // The decoder's own account of the depth, and samples that use it.
+        assert_eq!(back.color(), image::ColorType::Rgba16);
+        assert!(back.into_rgba16().into_raw().iter().any(|v| v % 257 != 0), "no sample needs sixteen bits");
+    }
+
+    /// A small ICC header and nothing after it: enough to say what kind of
+    /// samples the profile is of, which is all that is read here.
+    fn profile_chunk(space: &[u8; 4]) -> Vec<u8> {
+        let mut profile = vec![0u8; 128];
+        profile[16..20].copy_from_slice(space);
+        let mut data = b"test\0\0".to_vec();
+        let mut deflate = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut deflate, &profile).expect("deflates");
+        data.extend(deflate.finish().expect("deflates"));
+        chunk(b"iCCP", &data)
+    }
+
+    /// An eight-bit RGB picture every pixel of which is grey, stored
+    /// uncompressed, with `extra` chunks after its header.
+    fn grey_as_rgb_png(extra: &[u8]) -> Vec<u8> {
+        let (width, height) = (64u32, 64u32);
+        let mut raw = Vec::new();
+        for y in 0..height {
+            raw.push(0);
+            for x in 0..width {
+                raw.extend_from_slice(&[(x * 3 + y) as u8; 3]);
+            }
+        }
+        let mut deflate = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+        std::io::Write::write_all(&mut deflate, &raw).expect("deflates");
+        let mut header = Vec::new();
+        header.extend_from_slice(&width.to_be_bytes());
+        header.extend_from_slice(&height.to_be_bytes());
+        header.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut png = SIGNATURE.to_vec();
+        png.extend(chunk(b"IHDR", &header));
+        png.extend_from_slice(extra);
+        png.extend(chunk(b"IDAT", &deflate.finish().expect("deflates")));
+        png.extend(chunk(b"IEND", &[]));
+        png
+    }
+
+    /// The colour type a PNG's header gives: 0 and 4 are greyscale.
+    fn colour_type(png: &[u8]) -> u8 {
+        png[25]
+    }
+
+    #[test]
+    fn a_grey_picture_with_an_rgb_profile_stays_a_colour_file() {
+        // With nothing describing it, grey pixels are stored as greyscale.
+        let bare = optimize_png(&grey_as_rgb_png(&[]), None, None, Effort::Quick, None).expect("recompresses");
+        assert_eq!(colour_type(&bare.data), 0, "the fixture is not reduced to grey on its own");
+
+        for carried in [profile_chunk(b"RGB "), chunk(b"cICP", &[9, 16, 0, 1])] {
+            let source = grey_as_rgb_png(&carried);
+            let out = optimize_png(&source, None, None, Effort::Quick, None).expect("recompresses");
+            assert!(matches!(colour_type(&out.data), 2 | 3 | 6), "stored as greyscale under a colour description");
+            assert_eq!(colour_chunks(&out.data), vec![carried], "the description was not carried");
+            let (before, after) = (image::load_from_memory(&source), image::load_from_memory(&out.data));
+            assert_eq!(before.expect("decodes").into_rgb8(), after.expect("decodes").into_rgb8());
+        }
+    }
+
+    #[test]
+    fn an_animated_png_is_refused_rather_than_cut_to_its_first_frame() {
+        let still = grey_as_rgb_png(&[]);
+        assert!(!is_animated(&still));
+        // Two frames announced; the refusal comes before any frame is read.
+        let animated = grey_as_rgb_png(&chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]));
+        assert!(is_animated(&animated));
+        for floor in [None, Some(70)] {
+            let refused = optimize_png(&animated, floor, None, Effort::Quick, None);
+            assert!(matches!(refused, Err(Error::ReadOnlyFormat { .. })), "{:?}", refused.map(|r| r.data.len()));
+        }
+        // Strip copies the file's chunks and keeps the animation.
+        assert!(is_animated(&strip_png(&animated).expect("strips")));
     }
 
     #[test]
