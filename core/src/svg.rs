@@ -3,18 +3,15 @@
 //! Squint does not encode SVG; an SVG source is rasterized to pixels and encoded
 //! beside the original as JPEG.
 
-use std::sync::{Arc, OnceLock};
-use resvg::usvg::{self, fontdb};
+use std::sync::OnceLock;
+use resvg::usvg;
 use resvg::tiny_skia;
 
-static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
-
-fn get_fontdb() -> Arc<fontdb::Database> {
-    FONTS.get_or_init(|| {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    }).clone()
+/// The system's fonts, read from disk the first time a document has text
+/// to draw and kept for every document after it.
+fn system_fonts() -> &'static usvg::FontdbResolver {
+    static FONTS: OnceLock<usvg::FontdbResolver> = OnceLock::new();
+    FONTS.get_or_init(usvg::FontdbResolver::system)
 }
 
 /// Check whether the input bytes look like an SVG document.
@@ -110,16 +107,15 @@ pub fn rasterize(
     // program whose purpose is removing what a picture discloses must not be
     // talked into reading the filesystem by the picture it was handed, so only
     // data URLs are honoured and a path resolves to nothing.
-    let opt = usvg::Options {
-        fontdb: get_fontdb(),
-        image_href_resolver: usvg::ImageHrefResolver {
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-            resolve_string: Box::new(|_href, _opts| None),
+            resolve_string: Box::new(|_href, _opts, _resolvers| None),
         },
-        ..usvg::Options::default()
+        font: system_fonts(),
     };
 
-    let tree = usvg::Tree::from_data(bytes, &opt)
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers)
         .map_err(|e| crate::Error::Decode(e.to_string()))?;
 
     let doc_w = tree.size().width();
