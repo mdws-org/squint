@@ -1066,6 +1066,12 @@ fn optimize_within(bytes: &[u8], format: OutputFormat, settings: &Settings, qual
         return Err(Error::ReadOnlyFormat { format: "WebP" });
     }
 
+    // An animated PNG, for the same reason: every path below would keep its
+    // first frame and report a smaller file.
+    if png::is_animated(bytes) {
+        return Err(Error::ReadOnlyFormat { format: "animated PNG" });
+    }
+
     // The ISOBMFF spelling of the same thing. `Source::open` refuses these too,
     // but the refusal belongs beside the other formats that cannot be
     // re-encoded, where a reader looking for what squint will not convert finds

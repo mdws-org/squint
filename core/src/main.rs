@@ -227,7 +227,13 @@ fn main() {
                     bytes.len() as f64 / 1024.0,
                     r.data.len() as f64 / 1024.0,
                     100.0 * r.data.len() as f64 / bytes.len() as f64,
-                    if r.quantized { "quantized" } else { "lossless" },
+                    // By what was written: a sixteen-bit file none of whose
+                    // samples needs the low byte is stored at eight.
+                    match (r.quantized, png::is_sixteen_bit(&r.data)) {
+                        (true, _) => "quantized",
+                        (false, true) => "lossless (16-bit kept)",
+                        (false, false) => "lossless",
+                    },
                     match r.score { Some(s) => format!("  score {s:.3}"), None => String::new() },
                     fallback_note(r.quality_fallback),
                     t0.elapsed().as_secs_f64()

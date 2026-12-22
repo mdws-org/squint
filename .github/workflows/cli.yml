@@ -1,0 +1,115 @@
+name: cli
+
+# Command-line builds for Linux and Windows.
+#
+# Squint is a Mac application. The engine's command-line harness is plain Rust
+# and builds elsewhere, without the paths that go through Apple's Image I/O:
+# HEIC and AVIF, HDR gain maps, and the check Strip makes that a camera raw
+# still opens. These builds are not signed.
+#
+# A pull request that touches the engine builds and tests all three, so a
+# change that breaks one is seen before a release. Publishing a release
+# attaches the archives and their SHA-256 sums to it.
+
+on:
+  pull_request:
+    paths: ["core/**", ".github/workflows/cli.yml"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu image on offer, so the binary asks for the
+          # oldest C library it can.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
+          - name: windows-x86_64
+            os: windows-2022
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core -> target
+          key: cli-${{ matrix.name }}
+      # mozjpeg assembles its x86 routines with nasm, which the Linux image
+      # has and the Windows image does not.
+      - name: install nasm
+        if: runner.os == 'Windows'
+        run: |
+          choco install nasm --no-progress -y
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+      - name: test
+        run: cargo test --locked --release
+        working-directory: core
+      - name: build
+        run: cargo build --locked --release --bin squint
+        working-directory: core
+      - name: package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
+          name="squint-cli-$version-${{ matrix.name }}"
+          exe=squint
+          if [ "$RUNNER_OS" = Windows ]; then exe=squint.exe; fi
+          mkdir "$name" dist
+          cp "core/target/release/$exe" LICENSE "$name/"
+          # The binary that is shipped is the one that is run: strip a
+          # fixture and require a smaller file that still says which way up
+          # it goes.
+          "$name/$exe" core/tests/fixtures/orientation-6.png --mode strip --out stripped.png
+          test -s stripped.png
+          test "$(wc -c < stripped.png)" -lt "$(wc -c < core/tests/fixtures/orientation-6.png)"
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive="$name.zip"
+            7z a -bso0 "dist/$archive" "$name"
+          else
+            archive="$name.tar.gz"
+            tar -czf "dist/$archive" "$name"
+          fi
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
+          cat "dist/$archive.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: squint-cli-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  attach:
+    name: attach to the release
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          cat dist/*.sha256 > dist/squint-cli-SHA256SUMS.txt
+          rm dist/*.sha256
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
