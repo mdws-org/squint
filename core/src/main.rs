@@ -141,7 +141,7 @@ fn main() {
         let next = args.get(i + 1);
         match args[i].as_str() {
             "--mode" => mode = next.unwrap_or_else(|| usage()).clone(),
-            "--target" => target = next.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+            "--target" => target = next.and_then(|v| v.parse().ok()).filter(|t: &f64| t.is_finite()).unwrap_or_else(|| usage()),
             "--quality" => fixed_quality = next.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--probes" => probes = next.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--against" => against = Some(next.unwrap_or_else(|| usage()).clone()),
