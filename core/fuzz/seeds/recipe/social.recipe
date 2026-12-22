@@ -1,0 +1,5 @@
+name = Social
+mode = fast
+max-dimension = 1440
+suffix = -social
+summary = Writes name-social.jpg at 1440 pixels beside the original.
