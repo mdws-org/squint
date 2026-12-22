@@ -11,6 +11,7 @@ pub mod tiff;
 pub mod gainmap;
 pub mod gif;
 pub mod png;
+pub mod recipe;
 pub mod source;
 pub mod svg;
 pub mod pdf;
@@ -1066,6 +1067,12 @@ fn optimize_within(bytes: &[u8], format: OutputFormat, settings: &Settings, qual
         return Err(Error::ReadOnlyFormat { format: "WebP" });
     }
 
+    // An animated PNG, for the same reason: every path below would keep its
+    // first frame and report a smaller file.
+    if png::is_animated(bytes) {
+        return Err(Error::ReadOnlyFormat { format: "animated PNG" });
+    }
+
     // The ISOBMFF spelling of the same thing. `Source::open` refuses these too,
     // but the refusal belongs beside the other formats that cannot be
     // re-encoded, where a reader looking for what squint will not convert finds
@@ -1181,18 +1188,38 @@ fn optimize_within(bytes: &[u8], format: OutputFormat, settings: &Settings, qual
     let mode = if quality_fallback { Mode::Fast } else { mode };
 
     // A JPEG photograph with a gain map, rewritten in place at its own size,
-    // keeps the map. Copies, caps and conversions do not: they are made to be
-    // sent somewhere small, and the original beside them keeps its range.
+    // keeps the map, and so does a photograph converted to AVIF at its own
+    // size. Email and Social copies and capped pictures do not: they are made
+    // to be sent somewhere small, and the original beside them keeps its range.
     #[cfg(target_os = "macos")]
-    if format == OutputFormat::Jpeg
-        && max_dimension.is_none()
-        && converted_from.is_none()
-        && gainmap::extract(bytes).is_some_and(|found| found.has_gain_map)
-    {
+    if max_dimension.is_none() {
         let hdr = HdrSource { bytes, orientation };
-        let mut r = hdr_in_place(&hdr, &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat)?;
-        r.quality_fallback = quality_fallback;
-        return Ok(r);
+        if format == OutputFormat::Jpeg
+            && converted_from.is_none()
+            && gainmap::extract(bytes).is_some_and(|found| found.has_gain_map)
+        {
+            let mut r = hdr_kept(&hdr, None, &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat)?;
+            r.quality_fallback = quality_fallback;
+            return Ok(r);
+        }
+        if format == OutputFormat::Avif && (has_gain_map(bytes) || src.has_gain_map) {
+            // A map that cannot be carried, or that the system will not write,
+            // is not a reason to refuse the conversion: the picture is written
+            // without it below and the result says the range was removed. It
+            // is made ready before anything is searched, so a map that cannot
+            // be carried costs no search.
+            if let Ok(map) = imageio::gain_map_for_avif(bytes, orientation, image.width, image.height) {
+                match hdr_kept(&hdr, Some(&map), &image, icc.as_deref(), mode, target, fixed_quality, max_probes, size_to_beat) {
+                    Ok(mut r) => {
+                        r.quality_fallback = quality_fallback;
+                        r.converted_from = converted_from;
+                        return Ok(r);
+                    }
+                    Err(Error::Encode(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = orientation;
@@ -1221,11 +1248,11 @@ fn optimize_within(bytes: &[u8], format: OutputFormat, settings: &Settings, qual
         }
     };
 
-    // Reached by a copy, a capped or converted picture, or a picture with no
-    // map. A map is carried only by `hdr_in_place`, which needs the system
-    // encoder and the source's own layout; here the picture was encoded by
-    // mozjpeg and turned upright, so a map it carried would be dropped either
-    // way, and it is reported as dropped rather than lost quietly.
+    // Reached by a copy, a capped picture, a conversion to JPEG or WebP, or a
+    // picture with no map. A map is carried only by `hdr_kept`, which needs
+    // the system encoder and the source's own layout; here the picture was
+    // turned upright and written without one, and that is reported as dropped
+    // rather than lost quietly.
     let hdr = if has_gain_map(bytes) || src.has_gain_map { Hdr::Dropped } else { Hdr::Absent };
 
     // Checked on the finished file rather than the picture alone: carrying the
@@ -1271,19 +1298,21 @@ struct HdrSource<'a> {
     orientation: u16,
 }
 
-/// Rewrite a JPEG photograph in place, keeping its gain map.
+/// Write a photograph at its own size, keeping its gain map: a JPEG rewritten
+/// in place, or, given a map made ready for it, any photograph converted to
+/// AVIF.
 ///
 /// The system encoder writes the whole file and copies the map across from the
 /// source, as `imageio::encode_jpeg_with_gain_map` explains. The map is laid out
-/// the way the source's pixels were, so the picture is turned back to that
-/// layout and the orientation is written as a tag rather than applied; every
-/// other path turns the pixels upright and writes no tag. The search runs on
+/// the way the source's pixels were, so a JPEG is turned back to that layout
+/// and the orientation is written as a tag rather than applied. The search runs on
 /// the picture without the map, which does not change it, and the map is
 /// attached once to the encode that was chosen.
 #[cfg(target_os = "macos")]
 #[expect(clippy::too_many_arguments, reason = "the search settings optimize_as received, passed through unchanged")]
-fn hdr_in_place(
+fn hdr_kept(
     source: &HdrSource,
+    avif_map: Option<&imageio::GainMap>,
     upright: &Image,
     icc: Option<&[u8]>,
     mode: Mode,
@@ -1292,18 +1321,31 @@ fn hdr_in_place(
     max_probes: usize,
     size_to_beat: SizeToBeat,
 ) -> Result<Optimized, Error> {
-    let back = inverse_orientation(source.orientation);
-    let (pixels, width, height) = oriented(&upright.pixels, upright.width, upright.height, back);
-    let laid = Image { pixels, width, height };
+    let avif = avif_map.is_some();
+    // A JPEG keeps the source's layout and a tag that says how to turn it; an
+    // AVIF is written upright with the map turned to match, for the reason
+    // `imageio::encode_avif_with_gain_map` gives.
+    let laid = if avif {
+        Image { pixels: upright.pixels.clone(), width: upright.width, height: upright.height }
+    } else {
+        let back = inverse_orientation(source.orientation);
+        let (pixels, width, height) = oriented(&upright.pixels, upright.width, upright.height, back);
+        Image { pixels, width, height }
+    };
 
     let (quality, score, probes) = match mode {
         Mode::Quality => {
-            if target > JPEG_SCORE_CEILING {
+            // The ceiling is JPEG's; AVIF was measured past it.
+            if !avif && target > JPEG_SCORE_CEILING {
                 return Err(Error::Unreachable { best_score: JPEG_SCORE_CEILING });
             }
-            let r = search_as(OutputFormat::JpegSystem, &laid, target, max_probes, size_to_beat, icc)?;
+            let searched = if avif { OutputFormat::Avif } else { OutputFormat::JpegSystem };
+            let r = search_as(searched, &laid, target, max_probes, size_to_beat, icc)?;
             (r.chosen.quality, Some(r.chosen.score), r.probes)
         }
+        // AVIF is written by the system encoder with or without a map, so the
+        // fixed quality means here what it means everywhere else.
+        _ if avif => (fixed_quality, None, Vec::new()),
         // Fast measures nothing, so the fixed quality is carried across to the
         // system encoder's scale: mozjpeg at 75 scored 77.0 on the photograph
         // the curve above was fitted to, and the system encoder at 50 scored
@@ -1311,7 +1353,10 @@ fn hdr_in_place(
         _ => ((fixed_quality * 2.0 / 3.0).clamp(20.0, 98.0), None, Vec::new()),
     };
 
-    let data = imageio::encode_jpeg_with_gain_map(&laid, quality, icc, source.orientation.max(1), source.bytes)?;
+    let data = match avif_map {
+        Some(map) => imageio::encode_avif_with_gain_map(&laid, quality, icc, map)?,
+        None => imageio::encode_jpeg_with_gain_map(&laid, quality, icc, source.orientation.max(1), source.bytes)?,
+    };
     if let Some(limit) = size_to_beat {
         if data.len() >= limit {
             return Err(Error::NoSmallerResult { best_bytes: data.len(), original_bytes: limit });

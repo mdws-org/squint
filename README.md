@@ -99,6 +99,14 @@ Note that an already-open Get Info window will keep showing camera and location 
 
 PNG has an option JPEG does not: leaving the pixels alone, which is identical to the source and so meets any target by construction. A perceptual target on a PNG is never unreachable, only expensive: where no reduction in colours will meet it, the result is the lossless one. Measured on a 400x300 Display P3 screenshot, a target of 80 returns 55 KB scoring 88.3, smaller than fast mode's 61 KB. A target of 90 finds no reduction that qualifies, and the answer is the 121 KB lossless file.
 
+A PNG stored at sixteen bits a sample is never reduced in colour, in any mode. Reducing colours works at eight bits, and a file kept at sixteen is usually kept that way on purpose (a scan, a height map, a master for print), so it is recompressed and every sample comes back as it went in. The command line says `lossless (16-bit kept)`. Shrink for Email and Shrink for Social still make it smaller in pixels, at sixteen bits. Checked against the 102 valid, still sixteen-bit files of the [difftest-png](https://github.com/MrMetric/difftest-png) corpus in Lossless, Fast and Quality: the suite's reference decoder reads back the original pixels from every one.
+
+An animated PNG is refused by every mode that re-encodes, as an animated WebP and a GIF are: the decoder hands back the first frame, and a 385 KB two-frame test file came out as a 401 byte still labelled lossless. Strip keeps the frames.
+
+A colour profile stays valid for the file it is put back on. oxipng stores a picture whose pixels are all grey as greyscale, and PNG does not allow an RGB profile on a greyscale file: Image I/O, given one, reported no profile at all. When the source carries an RGB profile or a `cICP`, that one reduction is turned off, and the same test file reads back as Display P3.
+
+Squint is not a PNG validator, and a PNG that breaks the format's rules is not always refused. The decoder tolerates some errors a strict one rejects, and Strip copies chunks without decoding the pixels. Of the 55 invalid files in the [difftest-png](https://github.com/MrMetric/difftest-png) corpus, the lossless path writes a valid PNG from 2 (an unknown critical chunk after the image data, and a bad checksum on trailing image data), and Strip writes one from 8, each an error in which chunks are present or in what order. A `tRNS` chunk of the wrong length is applied the way the decoder reads it, so one RGB test file with a seven-byte `tRNS` comes out with an alpha channel. A file that must be rejected when it is malformed should go through a validator first.
+
 **An SVG** is rasterized rather than optimized: it has no pixels of its own, so the engine draws it at whatever size was asked for and writes a JPEG. That is a conversion, not an optimization, so the result goes beside the original and never over it — a drawing and a picture of a drawing are not the same file, and the drawing is the one you can still edit. Two things worth knowing. The renderer is told to ignore any file a document names, so an `<image href="file:///...">` fetches nothing: a picture handed to this program must not be able to make it read the disk. And the drawing is composited onto white before the alpha is dropped, because JPEG has none and a transparent background over black looks like a mistake. In Finder, Shrink for Email and Shrink for Social accept an SVG, since both write beside the original; the in-place entries and Remove Location Data do not.
 
 **Strip** removes metadata and nothing else, and is the only mode that reads GIF or TIFF; HEIC is read by every mode. From a GIF it takes out comments and every application block it was not told to keep, which is how XMP and anything a future encoder invents leave without being named. It keeps the frame timing (the four bytes of each graphic control block and nothing after them), the animation loop count, the text a viewer draws into the frame (as many characters as its grid has cells), and the colour profile. The pixels are copied unchanged, so the result is identical to the input image, and only the container shrinks. An HDR gain map is kept, because it is part of the picture rather than a record of where it was taken.
@@ -152,6 +160,8 @@ Losing it is quiet. The file still opens, still looks right on an ordinary displ
 **Strip keeps the map.** It is picture data, not a record of where the picture was taken. Its own EXIF is removed and the parameters describing how to apply it are kept, since without those it is an unreadable grey picture. The map's XMP is kept only when it holds nothing but those parameters, as Apple and Google write them. If it holds anything else, Strip refuses the file and leaves it unchanged. Any other picture in the index loses its XMP. The result was checked against ImageIO, which reads the map back at full size and reports the headroom, exactly as it does for the untouched original.
 
 **Shrink and Shrink to a Quality Target keep it too, when they replace the file.** The system encoder writes the picture and the map is copied across from the original as macOS read it, because macOS will not decode a gain map beside a picture any other encoder wrote. That was measured on an iPhone photograph with every other part of the file held fixed: mozjpeg's defaults, its libjpeg-turbo settings, baseline and progressive scans, the quantization tables swapped both ways, the JFIF and EXIF headers, a restart interval, and a primary as large as the original's were each refused, while the same index and map beside Apple's own primary decoded. The system encoder costs about 30% more bytes than mozjpeg at the same score, so it is used only for a photograph that has a map. The picture keeps the layout its map was drawn for and says which way up it goes with an orientation tag. An older iPhone's map is applied by two values in the maker note, tags 33 and 48, which say how bright the picture may go; those two are kept and the rest of the maker note is not. Measured on a 4032x3024 photograph from an iPhone 12, a portrait: 3,995 KB to 1,505 KB with Shrink, the headroom 4.00 before and after, and no location, camera or date left in the file.
+
+**Convert to AVIF keeps it.** The system encoder writes the AVIF either way, so the map costs only its own bytes: on the sample photograph, 550 KB with the map against 491 KB without, from a 1,431 KB original. An AVIF is turned by a property of its container, which the system encoder does not write, so the picture is written upright and the map is turned with it. The map is carried only when it lies over the picture, its own metadata holds nothing but the numbers that apply it, and the finished AVIF reads back with the map in it. Otherwise it is left out and the row says `HDR removed`: in a test file with a place and a name planted in the map's metadata, neither reached the AVIF. A photograph from an older iPhone carries only Apple's own kind of map, and its AVIF shows its range in Apple's software and as a standard picture elsewhere. Measured on three iPhone photographs, a JPEG, a portrait JPEG from an older iPhone and a portrait HEIC: ImageIO reads each AVIF back upright with the original's headroom (2.84, 4.00 and 3.50), and each renders on an HDR display as its original does.
 
 **Shrink for Email and Shrink for Social drop it.** They make a smaller copy to send, the original beside them keeps its range, and the copy's row says `HDR removed`.
 
@@ -237,10 +247,26 @@ squint <image> [--mode fast|quality|strip] [--target <score>] [--quality <n>] [-
   --max-dimension  cap the long edge in pixels; never enlarges (default none)
   --out            write the result to this path
   --format         jpeg (default), avif, or webp; avif and webp are conversions, written beside the original
+  --recipe         a named treatment: email, social, or one of your own
+  --apply          with --recipe, write the result where the recipe says
   --against        score this image against another instead of encoding
 ```
 
 It reads every format the application reads, including a PDF, and reports what it wrote, the score where one was measured, and whether the colour profile and the HDR gain map survived. Without `--out` it writes nothing and reports what it would have done, which is how a result is measured before a file is touched.
+
+A recipe is a treatment with a name: a mode, a format and their numbers, in a text file of `key = value` lines. Shrink for Email and Shrink for Social are the two built in (`--recipe email`, `--recipe social`); one of your own goes in `~/Library/Application Support/Squint/Recipes/` as `<id>.recipe` and is used as `--recipe <id>`; the window lists it in its picker after the built-in treatments. `--recipe` alone measures, and `--apply` writes the result where the recipe says. A file with a mistake in it is not used, and every mistake is reported with its line. The format is in [docs/recipes.md](docs/recipes.md).
+
+### On Linux and Windows
+
+The same harness is built for Linux (x86-64 and arm64) and Windows (x86-64) and attached to each release as `squint-cli-<version>-<platform>`, with the SHA-256 of each archive in `squint-cli-SHA256SUMS.txt`. Compare the sum before running one:
+
+```
+sha256sum -c squint-cli-SHA256SUMS.txt --ignore-missing
+```
+
+These builds are not signed. Windows SmartScreen will say so the first time the program runs, and nothing but the sum ties the file to this repository. They are command-line only: there is no window and nothing in a file manager's menu.
+
+They do everything that does not go through Apple's Image I/O. JPEG, PNG, WebP, GIF, TIFF, SVG and PDF behave as on a Mac. A HEIC or an AVIF can have its metadata stripped but is not decoded or written, an HDR gain map is not carried through a re-encode (Strip keeps one, since it copies the file's own bytes), and Strip does not make its check that a camera raw still opens, so it refuses those files.
 
 ## Shipped
 

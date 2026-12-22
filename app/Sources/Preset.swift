@@ -18,6 +18,13 @@ struct Preset {
     /// conversion is written beside the original: the result is a different
     /// kind of file, and the original stays what it was.
     let format: Engine.Format
+    /// The quality a Fast encode is made at.
+    var fixedQuality: Float = 75
+    /// The colour floor for a PNG, or -1 for lossless.
+    var pngMinQuality: Int32 = 70
+    /// The target a recipe names. Nil for the treatments that take theirs from
+    /// the window's slider.
+    var target: Double?
 
     /// True when the result replaces the original. A preset that resizes or
     /// converts never does; the three plain modes always do.
@@ -47,7 +54,12 @@ struct Preset {
     /// on every phone and laptop it will be seen on. 2048 rather than smaller
     /// because a client zooms into exactly the detail a job photograph is sent
     /// to show.
-    static let email = Preset(mode: .fast, maxDimension: 2048, suffix: "-email", format: .jpeg)
+    ///
+    /// The numbers are the engine's built-in `email` recipe, the same one
+    /// `squint --recipe email` uses; the literal is what that file says, kept
+    /// for the case that cannot happen of the engine not having it.
+    static let email = Engine.builtInRecipe(SQUINT_RECIPE_EMAIL).map(Preset.init(recipe:))
+        ?? Preset(mode: .fast, maxDimension: 2048, suffix: "-email", format: .jpeg)
 
     /// Shrink for social: 1440 pixels on the long edge, written beside the
     /// original as `name-social.jpg`.
@@ -62,7 +74,10 @@ struct Preset {
     /// Re-encoding is what removes the location: a job-site photograph carries
     /// the client's address in its EXIF, and every mode but Strip drops all of
     /// it and keeps only the colour profile.
-    static let social = Preset(mode: .fast, maxDimension: 1440, suffix: "-social", format: .jpeg)
+    ///
+    /// The engine's built-in `social` recipe, as `email` is.
+    static let social = Engine.builtInRecipe(SQUINT_RECIPE_SOCIAL).map(Preset.init(recipe:))
+        ?? Preset(mode: .fast, maxDimension: 1440, suffix: "-social", format: .jpeg)
 
     /// Where this preset's output goes for a given input.
     ///
@@ -79,5 +94,25 @@ struct Preset {
             .deletingLastPathComponent()
             .appendingPathComponent(stem + (suffix ?? ""))
             .appendingPathExtension(outputExtension)
+    }
+}
+
+// In an extension so that the memberwise initializer the built-in presets
+// use is still synthesized.
+extension Preset {
+    /// What a recipe file asks for.
+    init(recipe: Engine.Recipe) {
+        self.init(
+            mode: recipe.mode,
+            maxDimension: recipe.maxDimension,
+            suffix: recipe.suffix,
+            format: recipe.format,
+            fixedQuality: recipe.quality,
+            pngMinQuality: recipe.pngQuality,
+            // Only a searched recipe has a target. One left out of the file is
+            // the format's default, not the slider's position: a recipe is
+            // decided in advance.
+            target: recipe.mode == .quality ? recipe.target : nil
+        )
     }
 }

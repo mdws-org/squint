@@ -1,0 +1,150 @@
+diff --git a/core/src/main.rs b/core/src/main.rs
+index e54b67a..e09b1c1 100644
+--- a/core/src/main.rs
++++ b/core/src/main.rs
+@@ -227,7 +227,11 @@ fn main() {
+                     bytes.len() as f64 / 1024.0,
+                     r.data.len() as f64 / 1024.0,
+                     100.0 * r.data.len() as f64 / bytes.len() as f64,
+-                    if r.quantized { "quantized" } else { "lossless" },
++                    match (r.quantized, png::is_sixteen_bit(&bytes)) {
++                        (true, _) => "quantized",
++                        (false, true) => "lossless (16-bit kept)",
++                        (false, false) => "lossless",
++                    },
+                     match r.score { Some(s) => format!("  score {s:.3}"), None => String::new() },
+                     fallback_note(r.quality_fallback),
+                     t0.elapsed().as_secs_f64()
+diff --git a/core/src/png.rs b/core/src/png.rs
+index 203d095..3b097eb 100644
+--- a/core/src/png.rs
++++ b/core/src/png.rs
+@@ -251,6 +251,13 @@ pub(crate) fn optimize_png_within(
+     max_dimension: Option<u32>,
+     quality_pixels: usize,
+ ) -> Result<PngResult, Error> {
++    // Reducing colours means working at eight bits a sample, which a picture
++    // stored at sixteen cannot be brought down to without loss. It is
++    // recompressed, in every mode.
++    if is_sixteen_bit(bytes) {
++        return recompress_sixteen_bit(bytes, effort, max_dimension);
++    }
++
+     let source = RgbaImage::decode_capped(bytes, max_dimension)?;
+     let quality_fallback = target.is_some() && source.width.saturating_mul(source.height) > quality_pixels;
+     let target = if quality_fallback { None } else { target };
+@@ -292,6 +299,41 @@ pub(crate) fn optimize_png_within(
+     Ok(PngResult { data: optimized, score, quantized, quality_fallback })
+ }
+ 
++/// Whether a PNG stores sixteen bits a sample, as its header says.
++pub fn is_sixteen_bit(png: &[u8]) -> bool {
++    // The header is the first chunk: its depth is the ninth byte of its data.
++    png.starts_with(SIGNATURE) && png.get(12..16) == Some(b"IHDR") && png.get(24) == Some(&16)
++}
++
++/// Recompress a sixteen-bit PNG without changing a sample.
++///
++/// The colours are never reduced and nothing is scored, since the result is
++/// the source's own pixels. The picture is still made smaller when a longest
++/// side is given, and a turn its `eXIf` records is still applied, both at
++/// sixteen bits. oxipng stores the samples in the smallest form that holds
++/// them exactly, so a picture whose sixteen bits carry only eight comes out at
++/// eight.
++fn recompress_sixteen_bit(bytes: &[u8], effort: Effort, max_dimension: Option<u32>) -> Result<PngResult, Error> {
++    let img = crate::capped(crate::decode_limited(bytes)?, max_dimension).into_rgba16();
++    let (width, height) = (img.width() as usize, img.height() as usize);
++    let raw = img.into_raw();
++    let (pixels, width, height) = crate::oriented(raw.as_chunks::<4>().0, width, height, orientation(bytes));
++    let samples: Vec<u16> = pixels.into_iter().flatten().collect();
++    let buf = image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(width as u32, height as u32, samples)
++        .ok_or_else(|| Error::Encode("pixel buffer did not match dimensions".into()))?;
++    let mut encoded = std::io::Cursor::new(Vec::new());
++    buf.write_to(&mut encoded, image::ImageFormat::Png)
++        .map_err(|e| Error::Encode(e.to_string()))?;
++
++    let optimized = optimize_lossless(&encoded.into_inner(), effort)?;
++    let optimized = with_colour_chunks(&optimized, &colour_chunks(bytes))
++        .ok_or_else(|| Error::Encode("could not carry the colour profile across".into()))?;
++    if optimized.len() >= bytes.len() {
++        return Err(Error::NoSmallerResult { best_bytes: optimized.len(), original_bytes: bytes.len() });
++    }
++    Ok(PngResult { data: optimized, score: None, quantized: false, quality_fallback: false })
++}
++
+ /// The colour floor to quantize at, or `None` to leave the colours alone.
+ #[cfg(feature = "lossy-png")]
+ fn reduction(source: &RgbaImage, min_quality: Option<u8>, target: Option<f64>) -> Result<Option<u8>, Error> {
+@@ -496,6 +538,72 @@ mod tests {
+         assert!(exif_chunks(&out.data).is_empty(), "the re-encode carried EXIF across");
+     }
+ 
++    /// A sixteen-bit picture none of whose samples fits in eight bits, stored
++    /// uncompressed so that a recompression is smaller.
++    fn sixteen_bit_png(width: u32, height: u32) -> (Vec<u16>, Vec<u8>) {
++        let samples: Vec<u16> = (0..width * height * 4)
++            .map(|i| if i % 4 == 3 { 0xFFFF - (i % 251) as u16 } else { (i * 257 + i / 7) as u16 | 1 })
++            .collect();
++        let mut raw = Vec::new();
++        for y in 0..height as usize {
++            raw.push(0);
++            for v in &samples[y * width as usize * 4..(y + 1) * width as usize * 4] {
++                raw.extend_from_slice(&v.to_be_bytes());
++            }
++        }
++        // One stored deflate block per row, which every row here is short enough for.
++        let mut idat = vec![0x78, 0x01];
++        let rows: Vec<&[u8]> = raw.chunks(width as usize * 8 + 1).collect();
++        for (i, row) in rows.iter().enumerate() {
++            idat.push(u8::from(i + 1 == rows.len()));
++            idat.extend_from_slice(&(row.len() as u16).to_le_bytes());
++            idat.extend_from_slice(&(!(row.len() as u16)).to_le_bytes());
++            idat.extend_from_slice(row);
++        }
++        let (mut a, mut b) = (1u32, 0u32);
++        for v in &raw {
++            a = (a + u32::from(*v)) % 65521;
++            b = (b + a) % 65521;
++        }
++        idat.extend_from_slice(&((b << 16) | a).to_be_bytes());
++        let mut header = Vec::new();
++        header.extend_from_slice(&width.to_be_bytes());
++        header.extend_from_slice(&height.to_be_bytes());
++        header.extend_from_slice(&[16, 6, 0, 0, 0]);
++        let mut png = SIGNATURE.to_vec();
++        png.extend(chunk(b"IHDR", &header));
++        png.extend(chunk(b"IDAT", &idat));
++        png.extend(chunk(b"IEND", &[]));
++        (samples, png)
++    }
++
++    #[test]
++    fn a_sixteen_bit_png_keeps_every_sample_in_every_mode() {
++        let (samples, source) = sixteen_bit_png(96, 64);
++        assert!(is_sixteen_bit(&source));
++        let decoded = image::load_from_memory(&source).expect("the fixture decodes");
++        assert_eq!(decoded.into_rgba16().into_raw(), samples, "the fixture is not what it was built from");
++
++        // Lossless, Fast with a colour floor, and Quality with a target.
++        for (floor, target) in [(None, None), (Some(70), None), (Some(70), Some(80.0))] {
++            let out = optimize_png(&source, floor, target, Effort::Quick, None).expect("recompresses");
++            assert!(out.data.len() < source.len());
++            assert!(!out.quantized);
++            assert!(is_sixteen_bit(&out.data), "came out at eight bits with floor {floor:?} target {target:?}");
++            let back = image::load_from_memory(&out.data).expect("the result decodes");
++            assert_eq!(back.into_rgba16().into_raw(), samples, "a sample changed with floor {floor:?} target {target:?}");
++        }
++    }
++
++    #[test]
++    fn a_sixteen_bit_png_made_smaller_is_still_sixteen_bit() {
++        let (_, source) = sixteen_bit_png(96, 64);
++        let out = optimize_png(&source, Some(70), None, Effort::Quick, Some(48)).expect("resizes");
++        assert!(is_sixteen_bit(&out.data));
++        let back = image::load_from_memory(&out.data).expect("the result decodes");
++        assert_eq!((back.width(), back.height()), (48, 32));
++    }
++
+     #[test]
+     fn a_chunk_checksum_is_the_one_png_readers_check() {
+         // The IEND chunk every PNG ends with has this checksum.
