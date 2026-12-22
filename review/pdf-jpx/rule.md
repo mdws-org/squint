@@ -12,10 +12,10 @@ Written before the code. Shrink and Shrink to a Quality Target (the fast and qua
 
 ## The JPEG 2000 data
 
-6. It is a JP2 file: it opens with the signature box, and holds exactly one `jp2h` box and exactly one `jp2c` box at the top level. A bare codestream is left alone, because nothing in it says what its components are.
-7. `jp2h` holds exactly one `ihdr` and at least one `colr`, and no `bpcc`, `pclr`, `cmap`, `cdef` or `opct` box (no per-component depths, palette, channel mapping, channel definitions or opacity).
-8. `ihdr` gives the width and height the dictionary gives, a component count equal to the colour space's (3, or 1 for `DeviceGray`), and a depth byte of 7 (eight bits, unsigned).
-9. The first `colr` box uses the enumerated method (1) and names sRGB (16) for three components or greyscale (17) for one. sYCC, an embedded profile and every other value are left alone: readers disagree about whether the dictionary's colour space overrides them.
+6. It is a JP2 file: it opens with the signature box, and holds at the top level exactly one `jp2h` box, exactly one `jp2c` box, a file type box, and otherwise only the metadata boxes Strip removes (`xml `, `uuid`, `uinf`, `jp2i`, `free`, `asoc`, `lbl `, `nlst`). Any other box, a JPX compositing or reader-requirements box included, leaves the picture alone. A bare codestream is left alone, because nothing in it says what its components are.
+7. `jp2h` holds exactly one `ihdr`, exactly one `colr`, and otherwise only resolution boxes (`res `). Any other box leaves the picture alone: no per-component depths (`bpcc`), palette (`pclr`), channel mapping (`cmap`) or channel definitions (`cdef`), and no second colour specification.
+8. `ihdr` gives the width and height the dictionary gives, a component count equal to the colour space's (3, or 1 for `DeviceGray`), and a depth byte of 7 (eight bits, unsigned) and a compression type of 7.
+9. The `colr` box uses the enumerated method (1) and names sRGB (16) for three components or greyscale (17) for one. sYCC, an embedded profile and every other value are left alone: readers disagree about whether the dictionary's colour space overrides them.
 
 ## The decode
 
