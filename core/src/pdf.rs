@@ -393,6 +393,17 @@ fn jp2_is_plain(data: &[u8], width: usize, height: usize, components: usize) -> 
     })
 }
 
+/// For the `jpx` fuzz target, which cannot reach a private function: read
+/// `data` as the JPEG 2000 picture of a PDF whose dictionary gives the size
+/// and component count the file's own header states, and return the
+/// picture's width, height and pixel count.
+#[doc(hidden)]
+pub fn fuzz_jpx(data: &[u8]) -> Option<(usize, usize, usize)> {
+    let (width, height, components, _, _) = jp2_plain_header(data)?;
+    let image = decode_jpx(data, width as usize, height as usize, usize::from(components))?;
+    Some((image.width, image.height, image.pixels.len()))
+}
+
 /// Whether a codestream's main header gives a picture of this size placed
 /// at the origin, uses nothing beyond the first part of the standard, has
 /// `components` components, each eight bits, unsigned and not subsampled,
