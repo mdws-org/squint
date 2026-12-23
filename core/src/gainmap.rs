@@ -68,7 +68,7 @@ const GAIN_MAP_NEEDLES: [&[u8]; 5] = [
 /// Unlike the parser in `metadata`, this reports absolute file positions,
 /// because Multi Picture Format offsets are measured against the position of its
 /// own header within the file.
-fn segments(jpeg: &[u8]) -> Vec<(u8, usize, &[u8])> {
+pub(crate) fn segments(jpeg: &[u8]) -> Vec<(u8, usize, &[u8])> {
     let mut out = Vec::new();
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
         return out;
@@ -226,6 +226,7 @@ pub fn descriptive_segments(map: &[u8]) -> Option<Vec<(u8, Vec<u8>)>> {
         if m == 0xE1 && p.starts_with(XMP_TAG) {
             match map_xmp(&p[XMP_TAG.len()..]) {
                 MapXmp::Keep => kept.push((m, p.to_vec())),
+                MapXmp::Rewrite(packet) => kept.push((m, [XMP_TAG, &packet].concat())),
                 MapXmp::Drop => {}
                 MapXmp::Refuse => return None,
             }
@@ -240,11 +241,14 @@ pub fn descriptive_segments(map: &[u8]) -> Option<Vec<(u8, Vec<u8>)>> {
 pub(crate) enum MapXmp {
     /// It holds nothing but rendering parameters.
     Keep,
+    /// It holds rendering parameters and more, and this packet holds the
+    /// parameters alone.
+    Rewrite(Vec<u8>),
     /// It names no rendering parameters, so carries nothing a renderer needs.
     Drop,
-    /// It holds rendering parameters and more: removing it would leave the
-    /// map unreadable while it was reported as kept, and keeping it would
-    /// keep the rest.
+    /// It holds rendering parameters that cannot be told from the rest:
+    /// removing it would leave the map unreadable while it was reported as
+    /// kept, and keeping it would keep the rest.
     Refuse,
 }
 
@@ -252,7 +256,7 @@ pub(crate) fn map_xmp(packet: &[u8]) -> MapXmp {
     if crate::heif::xmp_is_rendering_only(packet) {
         MapXmp::Keep
     } else if crate::heif::RENDERING_NAMESPACES.iter().any(|ns| contains(packet, ns.as_bytes())) {
-        MapXmp::Refuse
+        crate::heif::rendering_only_xmp(packet).map_or(MapXmp::Refuse, MapXmp::Rewrite)
     } else {
         MapXmp::Drop
     }

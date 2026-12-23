@@ -650,9 +650,9 @@ fn is_xmp(content_type: &[u8]) -> bool {
 /// no real camera writes one.
 fn exif_replacement(old: &[u8]) -> Vec<u8> {
     let headroom = apple_headroom(old);
-    let mut block = exif_block(headroom);
+    let mut block = exif_block(headroom, None);
     if block.len() > old.len() {
-        block = exif_block(None);
+        block = exif_block(None, None);
     }
     if block.len() > old.len() {
         return vec![0; old.len()];
@@ -663,9 +663,23 @@ fn exif_replacement(old: &[u8]) -> Vec<u8> {
 
 /// Maker note tags 33 and 48 from an Apple EXIF block, each as the signed
 /// numerator and denominator of its rational.
-type Headroom = [(i32, i32); 2];
+pub(crate) type Headroom = [(i32, i32); 2];
 
-fn exif_block(headroom: Option<Headroom>) -> Vec<u8> {
+/// The EXIF segment Strip writes back into a JPEG whose gain map is applied
+/// by the maker note's two values: those, and the orientation when the
+/// picture is turned.
+pub(crate) fn jpeg_exif_segment(headroom: Headroom, orientation: u16) -> Vec<u8> {
+    exif_block(Some(headroom), (orientation != 1).then_some(orientation))[4..].to_vec()
+}
+
+/// Apple maker note tags 33 and 48 from a JPEG's EXIF segment, if it has both.
+pub(crate) fn jpeg_headroom(exif_segment: &[u8]) -> Option<Headroom> {
+    apple_headroom(&[&6u32.to_be_bytes()[..], exif_segment].concat())
+}
+
+/// An EXIF item holding the maker note's two values and an orientation, each
+/// only when given.
+fn exif_block(headroom: Option<Headroom>, orientation: Option<u16>) -> Vec<u8> {
     let be16 = |n: u16| n.to_be_bytes();
     let be32 = |n: u32| n.to_be_bytes();
     let entry = |tag: u16, kind: u16, count: u32, value: [u8; 4]| {
@@ -677,6 +691,7 @@ fn exif_block(headroom: Option<Headroom>) -> Vec<u8> {
         e
     };
     const ASCII_UNDEFINED: u16 = 7;
+    const SHORT: u16 = 3;
     const LONG: u16 = 4;
     const SRATIONAL: u16 = 10;
 
@@ -703,13 +718,19 @@ fn exif_block(headroom: Option<Headroom>) -> Vec<u8> {
 
     // TIFF offsets count from the byte order mark.
     let ifd0_at = 8u32;
-    let exif_at = ifd0_at + 2 + 12 + 4;
+    let ifd0_entries = if orientation.is_some() { 2 } else { 1 };
+    let exif_at = ifd0_at + 2 + 12 * ifd0_entries + 4;
     let exif_entries = if maker.is_empty() { 1 } else { 2 };
     let maker_at = exif_at + 2 + 12 * exif_entries + 4;
 
     let mut tiff = b"MM\0*".to_vec();
     tiff.extend_from_slice(&be32(ifd0_at));
-    tiff.extend_from_slice(&be16(1));
+    tiff.extend_from_slice(&be16(ifd0_entries as u16));
+    if let Some(turned) = orientation {
+        // A SHORT sits in the first two bytes of the four byte value field.
+        let [high, low] = be16(turned);
+        tiff.extend(entry(0x0112, SHORT, 1, [high, low, 0, 0]));
+    }
     tiff.extend(entry(0x8769, LONG, 1, be32(exif_at)));
     tiff.extend_from_slice(&be32(0));
     tiff.extend_from_slice(&be16(exif_entries as u16));
@@ -792,6 +813,11 @@ const SEGMENTATION_MATTE: &str = "http://ns.apple.com/semanticSegmentationMatte/
 const PIXEL_DATA_INFO: &str = "http://ns.apple.com/pixeldatainfo/1.0/";
 /// Google's Ultra HDR gain map parameters.
 const ULTRA_HDR: &str = "http://ns.adobe.com/hdr-gain-map/1.0/";
+
+/// The system's own description of an ISO 21496-1 gain map, which it writes
+/// beside one and reads back. Not among the namespaces below, because no
+/// file's XMP holds it.
+pub(crate) const TONE_MAP: &str = "http://ns.apple.com/HDRToneMap/1.0/";
 
 /// The namespaces whose properties a gain map or an Apple auxiliary image is
 /// rendered by.
@@ -922,7 +948,8 @@ pub(crate) fn xmp_is_rendering_only(packet: &[u8]) -> bool {
             Some(t) => (t, true),
             None => (tag, false),
         };
-        let Some(name) = tag.split_whitespace().next() else {
+        // A name follows its `<` directly.
+        let Some(name) = tag.split_whitespace().next().filter(|name| tag.starts_with(name)) else {
             return false;
         };
         let Some(attrs) = attributes(&tag[name.len()..]) else {
@@ -987,6 +1014,223 @@ pub(crate) fn xmp_is_rendering_only(packet: &[u8]) -> bool {
         }
     }
     found_property && open.is_empty() && rest.trim().is_empty()
+}
+
+/// The prefix a rewritten packet gives each rendering namespace: the one its
+/// vendor writes.
+fn rendering_prefix(namespace: &str) -> &'static str {
+    match namespace {
+        HDR_GAIN_MAP => "HDRGainMap",
+        SEGMENTATION_MATTE => "semanticSegmentationMatte",
+        PIXEL_DATA_INFO => "apdi",
+        _ => "hdrgm",
+    }
+}
+
+/// A qualified name's namespace and local part.
+fn resolved<'a>(namespaces: &[(&'a str, &'a str)], qualified: &'a str) -> Option<(&'a str, &'a str)> {
+    let (prefix, local) = qualified.split_once(':')?;
+    let namespace = namespaces.iter().find(|(p, _)| *p == prefix)?.1;
+    Some((namespace, local))
+}
+
+/// Where a rewritten packet's tag walk stands.
+enum Inside {
+    /// `x:xmpmeta` or `rdf:RDF`.
+    Wrapper,
+    Description,
+    /// A rendering property, by its index in the properties found.
+    Property(usize),
+    Sequence(usize),
+    /// An item of a property's sequence, and whether its value has been read.
+    Item(usize, bool),
+    /// A property in another namespace, or anything within one.
+    Other,
+}
+
+/// A rendering property found in a packet.
+struct Found<'a> {
+    namespace: &'a str,
+    name: &'a str,
+    /// Written as an attribute of the description, as Ultra HDR does.
+    attribute: bool,
+    /// Its values are the items of a sequence, one for each colour channel.
+    sequence: bool,
+    values: Vec<&'a str>,
+}
+
+/// A packet holding the rendering properties of `packet` and nothing else,
+/// for a packet that holds those and more.
+///
+/// Every byte of the result is written here from a property name
+/// `rendering_property` lists and a value that `fits` it, so nothing else in
+/// the packet can reach it. `None` when the rendering properties cannot all be
+/// carried: one of them is not a property a renderer reads, holds something
+/// other than what it should, or sits anywhere but directly in a description.
+/// A property in any other namespace is left out, with everything inside it,
+/// except that a packet naming the system's tone map namespace is not
+/// rewritten at all.
+pub(crate) fn rendering_only_xmp(packet: &[u8]) -> Option<Vec<u8>> {
+    let end = packet.iter().rposition(|b| *b != 0 && !b.is_ascii_whitespace()).map_or(0, |e| e + 1);
+    let text = std::str::from_utf8(&packet[..end]).ok()?;
+    if text.contains("<!") {
+        return None;
+    }
+    let is_rendering = |ns: &str| RENDERING_NAMESPACES.contains(&ns);
+    let mut namespaces: Vec<(&str, &str)> = Vec::new();
+    let mut open: Vec<(&str, Inside)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
+    let mut rest = text;
+    while let Some(lt) = rest.find('<') {
+        let between = rest[..lt].trim();
+        if !between.is_empty() {
+            match open.last_mut() {
+                Some((_, inside @ (Inside::Property(_) | Inside::Item(_, false)))) => {
+                    let (at, in_item) = match inside {
+                        Inside::Item(at, _) => (*at, true),
+                        Inside::Property(at) => (*at, false),
+                        _ => return None,
+                    };
+                    let property = &mut found[at];
+                    // A value sits in the property or in the items of its
+                    // sequence, never both, and each holds one: a second
+                    // piece of text is a value split by a tag between.
+                    if property.sequence != in_item
+                        || (!in_item && !property.values.is_empty())
+                        || !fits(rendering_property(property.namespace, property.name)?, between)
+                    {
+                        return None;
+                    }
+                    property.values.push(between);
+                    if in_item {
+                        *inside = Inside::Item(at, true);
+                    }
+                }
+                Some((_, Inside::Other)) => {}
+                _ => return None,
+            }
+        }
+        let gt = rest[lt..].find('>')?;
+        let tag = &rest[lt + 1..lt + gt];
+        rest = &rest[lt + gt + 1..];
+
+        if let Some(pi) = tag.strip_prefix('?') {
+            if !is_packet_wrapper(pi) {
+                return None;
+            }
+            continue;
+        }
+        if let Some(closing) = tag.strip_prefix('/') {
+            let (name, inside) = open.pop()?;
+            // An item with no value would move the ones after it up a channel.
+            if name != closing.trim() || matches!(inside, Inside::Item(_, false)) {
+                return None;
+            }
+            continue;
+        }
+        let (tag, self_closing) = match tag.strip_suffix('/') {
+            Some(t) => (t, true),
+            None => (tag, false),
+        };
+        let name = tag.split_whitespace().next().filter(|name| tag.starts_with(name))?;
+        let attrs = attributes(&tag[name.len()..])?;
+        for (key, value) in &attrs {
+            if let Some(prefix) = key.strip_prefix("xmlns:") {
+                // One meaning for each prefix, wherever it is declared, and
+                // no tone map description, which is not carried.
+                if *value == TONE_MAP || namespaces.iter().any(|(p, ns)| *p == prefix && ns != value) {
+                    return None;
+                }
+                namespaces.push((prefix, *value));
+            } else if *key == "xmlns" {
+                return None;
+            }
+        }
+        let (ns, local) = resolved(&namespaces, name)?;
+        let mut plain: Vec<(&str, &str, &str)> = Vec::new();
+        for (key, value) in &attrs {
+            if !key.starts_with("xmlns") {
+                let (ans, alocal) = resolved(&namespaces, key)?;
+                plain.push((ans, alocal, *value));
+            }
+        }
+        let rendering_attribute = plain.iter().any(|(ans, _, _)| is_rendering(ans));
+        let inside = match (open.last().map(|(_, i)| i), ns, local) {
+            (None, XMP_META, "xmpmeta") | (None | Some(Inside::Wrapper), RDF, "RDF") if !rendering_attribute => {
+                Inside::Wrapper
+            }
+            (Some(Inside::Wrapper), RDF, "Description") => {
+                for (ans, alocal, value) in &plain {
+                    if is_rendering(ans) {
+                        if !fits(rendering_property(ans, alocal)?, value) {
+                            return None;
+                        }
+                        found.push(Found {
+                            namespace: ans,
+                            name: alocal,
+                            attribute: true,
+                            sequence: false,
+                            values: vec![value.trim()],
+                        });
+                    }
+                }
+                Inside::Description
+            }
+            (Some(Inside::Description), _, _) if is_rendering(ns) => {
+                rendering_property(ns, local)?;
+                if !plain.is_empty() || self_closing {
+                    return None;
+                }
+                found.push(Found { namespace: ns, name: local, attribute: false, sequence: false, values: Vec::new() });
+                Inside::Property(found.len() - 1)
+            }
+            (Some(Inside::Property(at)), RDF, "Seq") if plain.is_empty() && found[*at].values.is_empty() => {
+                let at = *at;
+                found[at].sequence = true;
+                Inside::Sequence(at)
+            }
+            (Some(Inside::Sequence(at)), RDF, "li") if plain.is_empty() && !self_closing => Inside::Item(*at, false),
+            (Some(Inside::Description | Inside::Other), _, _) if !is_rendering(ns) && !rendering_attribute => {
+                Inside::Other
+            }
+            _ => return None,
+        };
+        if !self_closing {
+            open.push((name, inside));
+        }
+    }
+    if !open.is_empty() || !rest.trim().is_empty() || found.is_empty() {
+        return None;
+    }
+    for (at, property) in found.iter().enumerate() {
+        let twice = found[..at].iter().any(|f| (f.namespace, f.name) == (property.namespace, property.name));
+        if property.values.is_empty() || twice {
+            return None;
+        }
+    }
+
+    let mut out = format!("<x:xmpmeta xmlns:x=\"{XMP_META}\">\n <rdf:RDF xmlns:rdf=\"{RDF}\">\n  <rdf:Description rdf:about=\"\"");
+    for ns in RENDERING_NAMESPACES {
+        if found.iter().any(|f| f.namespace == ns) {
+            out.push_str(&format!("\n    xmlns:{}=\"{ns}\"", rendering_prefix(ns)));
+        }
+    }
+    for f in found.iter().filter(|f| f.attribute) {
+        out.push_str(&format!("\n    {}:{}=\"{}\"", rendering_prefix(f.namespace), f.name, f.values[0]));
+    }
+    out.push_str(">\n");
+    for f in found.iter().filter(|f| !f.attribute) {
+        let tag = format!("{}:{}", rendering_prefix(f.namespace), f.name);
+        let value = if f.sequence {
+            let items: String = f.values.iter().map(|v| format!("<rdf:li>{v}</rdf:li>")).collect();
+            format!("<rdf:Seq>{items}</rdf:Seq>")
+        } else {
+            f.values[0].to_string()
+        };
+        out.push_str(&format!("   <{tag}>{value}</{tag}>\n"));
+    }
+    out.push_str("  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n");
+    xmp_is_rendering_only(out.as_bytes()).then(|| out.into_bytes())
 }
 
 /// A valid XMP packet with nothing in it, padded with spaces to `length`, as
@@ -1630,6 +1874,153 @@ pub(crate) mod tests {
         }
         assert!(!xmp_is_rendering_only(b""));
         assert!(!xmp_is_rendering_only(&[0xFF, 0xFE, 0x3C]));
+        // White space before a tag's name, with letters of more than one byte.
+        assert!(!xmp_is_rendering_only("< \u{e9}\u{e9}>".as_bytes()));
+    }
+
+    /// What Photos writes into the gain map of an edited JPEG: the camera's
+    /// packet with the picture's size and the time of the edit beside it.
+    const EDITED_JPEG_GAIN_MAP_XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 6.0.0">
+   <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about=""
+            xmlns:exif="http://ns.adobe.com/exif/1.0/"
+            xmlns:apdi="http://ns.apple.com/pixeldatainfo/1.0/"
+            xmlns:HDRGainMap="http://ns.apple.com/HDRGainMap/1.0/"
+            xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+         <exif:PixelYDimension>2266</exif:PixelYDimension>
+         <exif:PixelXDimension>4032</exif:PixelXDimension>
+         <apdi:NativeFormat>1278226488</apdi:NativeFormat>
+         <apdi:AuxiliaryImageType>urn:com:apple:photo:2020:aux:hdrgainmap</apdi:AuxiliaryImageType>
+         <apdi:StoredFormat>1278226488</apdi:StoredFormat>
+         <HDRGainMap:HDRGainMapVersion>65536</HDRGainMap:HDRGainMapVersion>
+         <xmp:MetadataDate>2031-02-03T04:05:06-07:00</xmp:MetadataDate>
+      </rdf:Description>
+   </rdf:RDF>
+</x:xmpmeta>"#;
+
+    fn rewritten(packet: &str) -> Option<String> {
+        rendering_only_xmp(packet.as_bytes()).map(|p| String::from_utf8(p).unwrap())
+    }
+
+    /// A packet with rendering parameters and more comes back holding the
+    /// parameters, each with the value it had, and none of the rest.
+    #[test]
+    fn a_rewritten_packet_holds_the_rendering_parameters_and_nothing_else() {
+        let out = rewritten(EDITED_JPEG_GAIN_MAP_XMP).expect("an edited photo's packet is rewritten");
+        assert!(xmp_is_rendering_only(out.as_bytes()), "{out}");
+        for kept in [
+            "<apdi:NativeFormat>1278226488</apdi:NativeFormat>",
+            "<apdi:StoredFormat>1278226488</apdi:StoredFormat>",
+            "<apdi:AuxiliaryImageType>urn:com:apple:photo:2020:aux:hdrgainmap</apdi:AuxiliaryImageType>",
+            "<HDRGainMap:HDRGainMapVersion>65536</HDRGainMap:HDRGainMapVersion>",
+        ] {
+            assert!(out.contains(kept), "lost {kept}: {out}");
+        }
+        for gone in ["exif", "MetadataDate", "2031", "2266", "4032", "XMP Core"] {
+            assert!(!out.contains(gone), "kept {gone}: {out}");
+        }
+
+        // Ultra HDR's attributes and per-channel sequence, with a location
+        // written three ways and a structure nested beside them.
+        let google = ULTRA_HDR_GAIN_MAP_XMP
+            .replace("hdrgm:GainMapMax=\"15.9993\"", "")
+            .replace(
+                "hdrgm:Version=\"1.0\"",
+                "xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" exif:GPSLatitude=\"51,30.4N\" hdrgm:Version=\"1.0\"",
+            )
+            .replace(
+                "/>\n  </rdf:RDF>",
+                "><exif:GPSLongitude>0,7.5W</exif:GPSLongitude>\
+                 <hdrgm:GainMapMax><rdf:Seq><rdf:li>15.9</rdf:li><rdf:li>14.2</rdf:li><rdf:li>13.0</rdf:li></rdf:Seq></hdrgm:GainMapMax>\
+                 <exif:Where><rdf:Description exif:GPSAltitude=\"331\"><exif:Place>home</exif:Place></rdf:Description></exif:Where>\
+                 </rdf:Description>\n  </rdf:RDF>",
+            );
+        assert!(!xmp_is_rendering_only(google.as_bytes()));
+        let out = rewritten(&google).expect("an Ultra HDR packet with a location is rewritten");
+        assert!(xmp_is_rendering_only(out.as_bytes()), "{out}");
+        for kept in [
+            "hdrgm:Version=\"1.0\"",
+            "hdrgm:HDRCapacityMax=\"15.9993\"",
+            "hdrgm:BaseRenditionIsHDR=\"False\"",
+            "<hdrgm:GainMapMax><rdf:Seq><rdf:li>15.9</rdf:li><rdf:li>14.2</rdf:li><rdf:li>13.0</rdf:li></rdf:Seq></hdrgm:GainMapMax>",
+        ] {
+            assert!(out.contains(kept), "lost {kept}: {out}");
+        }
+        for gone in ["exif", "GPS", "51,30", "0,7.5W", "331", "home", "Where"] {
+            assert!(!out.contains(gone), "kept {gone}: {out}");
+        }
+    }
+
+    /// A packet is not rewritten when a rendering parameter cannot be carried
+    /// as it stands, or when the packet is not read with certainty.
+    #[test]
+    fn a_packet_is_not_rewritten_when_its_rendering_parameters_are_in_doubt() {
+        let edited = EDITED_JPEG_GAIN_MAP_XMP;
+        let google = ULTRA_HDR_GAIN_MAP_XMP;
+        let refused = [
+            // A property the renderer does not read, in a rendering namespace.
+            edited.replace("<apdi:NativeFormat>", "<HDRGainMap:Latitude>33.4484</HDRGainMap:Latitude><apdi:NativeFormat>"),
+            google.replace("hdrgm:Gamma=\"1\"", "hdrgm:Gamma=\"1\" hdrgm:DeviceID=\"8675309\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"5\""),
+            // A value that is not what the property holds.
+            edited.replace("65536", "Ben's iPhone"),
+            edited.replace("aux:hdrgainmap<", "aux:hdrgainmap at home<"),
+            // A rendering parameter inside another property, on another
+            // element, given twice, or holding a value and a sequence.
+            edited.replace("<apdi:StoredFormat>1278226488</apdi:StoredFormat>", "<exif:Inner><apdi:StoredFormat>1278226488</apdi:StoredFormat></exif:Inner>"),
+            edited.replace("<exif:PixelYDimension>", "<exif:PixelYDimension apdi:StoredFormat=\"7\">"),
+            edited.replace("<apdi:StoredFormat>", "<apdi:NativeFormat>7</apdi:NativeFormat><apdi:StoredFormat>"),
+            edited.replace("<apdi:StoredFormat>1278226488", "<apdi:StoredFormat>1278226488<rdf:Seq><rdf:li>7</rdf:li></rdf:Seq>"),
+            edited.replace("<apdi:StoredFormat>1278226488", "<apdi:StoredFormat><rdf:Seq><rdf:li>7</rdf:li></rdf:Seq>1278226488"),
+            edited.replace("<apdi:StoredFormat>1278226488</apdi:StoredFormat>", "<apdi:StoredFormat></apdi:StoredFormat>"),
+            // A prefix that means two things, one nobody declared, a default
+            // namespace, single quotes, a comment, a processing instruction,
+            // and a tag left open.
+            edited.replace("<exif:PixelYDimension>", "<exif:PixelYDimension xmlns:apdi=\"http://ns.adobe.com/exif/1.0/\">"),
+            edited.replace("<xmp:MetadataDate>2031-02-03T04:05:06-07:00</xmp:MetadataDate>", "<dc:creator>Ben</dc:creator>"),
+            edited.replace("rdf:about=\"\"", "rdf:about=\"\" xmlns=\"http://ns.adobe.com/exif/1.0/\""),
+            edited.replace("rdf:about=\"\"", "rdf:about=''"),
+            edited.replace("</rdf:RDF>", "<!-- 51.5 N --></rdf:RDF>"),
+            edited.replace("</rdf:RDF>", "<?shot at home?></rdf:RDF>"),
+            edited.replace("</rdf:Description>", ""),
+            // Words outside any property.
+            edited.replace("</rdf:RDF>", "at home</rdf:RDF>"),
+            // A value split in two by the packet wrapper.
+            edited.replace("<apdi:StoredFormat>1278226488", "<apdi:StoredFormat>12<?xpacket end=\"w\"?>78226488"),
+            // The system's tone map description beside the rest.
+            edited.replace("<exif:PixelYDimension>", "<HDRToneMap:Version xmlns:HDRToneMap=\"http://ns.apple.com/HDRToneMap/1.0/\">1</HDRToneMap:Version><exif:PixelYDimension>"),
+            // White space before a tag's name.
+            edited.replace("<exif:PixelYDimension>", "< \u{e9}\u{e9}><exif:PixelYDimension>"),
+        ];
+        for packet in &refused {
+            assert!(!xmp_is_rendering_only(packet.as_bytes()), "the case is rendering-only already: {packet}");
+            assert_eq!(rewritten(packet), None, "rewritten: {packet}");
+        }
+        // A sequence with an item left empty, or split in two, would put a
+        // value in another channel's place.
+        let per_channel = |items: &str| {
+            ULTRA_HDR_GAIN_MAP_XMP.replace("hdrgm:GainMapMax=\"15.9993\"", "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"5\"").replace(
+                "/>\n  </rdf:RDF>",
+                &format!("><hdrgm:GainMapMax><rdf:Seq>{items}</rdf:Seq></hdrgm:GainMapMax></rdf:Description>\n  </rdf:RDF>"),
+            )
+        };
+        assert!(rewritten(&per_channel("<rdf:li>15.9</rdf:li><rdf:li>14.2</rdf:li><rdf:li>13.0</rdf:li>")).is_some());
+        for items in [
+            "<rdf:li>15.9</rdf:li><rdf:li></rdf:li><rdf:li>13.0</rdf:li>",
+            "<rdf:li>15.9</rdf:li><rdf:li> </rdf:li><rdf:li>13.0</rdf:li>",
+            "<rdf:li>15.9</rdf:li><rdf:li>14<?xpacket end=\"w\"?>.2</rdf:li><rdf:li>13.0</rdf:li>",
+            "",
+        ] {
+            assert_eq!(rewritten(&per_channel(items)), None, "rewritten: {items}");
+        }
+        // Nothing to carry.
+        let no_parameters = edited
+            .lines()
+            .filter(|line| !line.contains("<apdi:") && !line.contains("<HDRGainMap:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(rewritten(&no_parameters), None);
+        assert_eq!(rendering_only_xmp(b""), None);
+        assert_eq!(rendering_only_xmp(&[0xFF, 0xFE, 0x3C]), None);
     }
 
     /// The gain maps inside JPEGs, from both vendors, are rendering parameters
@@ -1721,7 +2112,7 @@ pub(crate) mod tests {
         let values = [(41767, 25207), (0, 1)];
         // An Apple-shaped EXIF item to read from: the block this module writes,
         // carrying the two maker note values, is one.
-        let source = exif_block(Some(values));
+        let source = exif_block(Some(values), None);
         assert_eq!(apple_headroom(&source), Some(values));
 
         let mut original = source;
