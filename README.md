@@ -242,16 +242,18 @@ squint <image> [--mode fast|quality|strip] [--target <score>] [--quality <n>] [-
   quality  search for the smallest file scoring at or above the target
   strip    remove metadata, leaving the pixels exactly as they were
 
-  --target         perceptual target, 70 general web, 80 high, 90 visually lossless (default 80)
-  --quality        fixed quality for fast mode (default 75)
-  --probes         maximum encodes during a search (default 6)
-  --png-quality    palette quality floor for PNG, negative for lossless (default 70)
-  --max-dimension  cap the long edge in pixels; never enlarges (default none)
+  --target         perceptual target from 30 to 100: 70 general web, 80 high, 90 visually lossless (default 80)
+  --quality        fixed quality for fast mode, 1 to 100 (default 75)
+  --probes         maximum encodes during a search, 1 or more (default 6)
+  --png-quality    palette quality floor for PNG, 0 to 100, or -1 for lossless (default 70)
+  --max-dimension  cap the long edge in pixels, 16 to 65535; never enlarges (default none)
   --out            write the result to this path
   --format         jpeg (default), avif, or webp; avif and webp are conversions, written beside the original
   --recipe         a named treatment: email, social, or one of your own
   --apply          with --recipe, write the result where the recipe says
   --against        score this image against another instead of encoding
+  --help, -h       print this and exit
+  --version, -V    print the version and exit
 ```
 
 It reads every format the application reads, including a PDF, and reports what it wrote, the score where one was measured, and whether the colour profile and the HDR gain map survived. Without `--out` it writes nothing and reports what it would have done, which is how a result is measured before a file is touched.

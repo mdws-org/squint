@@ -86,20 +86,20 @@ fn write_out(out: &str, data: &[u8], source: &str, read_at: Stamp) {
     }
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: squint <image> [--mode fast|quality] [--target <score>] [--quality <n>] [--probes <n>]
+const USAGE: &str = "usage: squint <image> [--mode fast|quality|strip] [--target <score>] [--quality <n>] [--probes <n>]
 
   fast     encode once at a fixed quality, measure nothing (the default)
   quality  search for the smallest file scoring at or above the target
-
   strip    remove metadata, leaving the pixels exactly as they were
 
-  --target       perceptual target, 70 general web, 80 high, 90 visually lossless (default 80)
-  --quality      fixed quality for fast mode (default 75)
-  --probes       maximum encodes during a search (default 6)
-  --png-quality  palette quality floor for PNG, negative for lossless (default 70)
-  --max-dimension  cap the long edge in pixels; never enlarges (default none)
+  --target       perceptual target from 30 to 100: 70 general web, 80 high,
+                 90 visually lossless (default 80)
+  --quality      fixed quality for fast mode, 1 to 100 (default 75)
+  --probes       maximum encodes during a search, 1 or more (default 6)
+  --png-quality  palette quality floor for PNG, 0 to 100, or -1 for lossless
+                 (default 70)
+  --max-dimension  cap the long edge in pixels, 16 to 65535; never enlarges
+                 (default none)
   --out          write the result to this path
   --format       jpeg (default), avif, or webp. avif and webp are conversions:
                  the result is a different kind of file and goes beside the
@@ -110,8 +110,19 @@ fn usage() -> ! {
                  takes the place of --mode, --format, --max-dimension, --target,
                  --quality and --png-quality
   --apply        with --recipe, write the result where the recipe says
-  --against      score this image against another instead of encoding"
-    );
+  --against      score this image against another instead of encoding
+  --help, -h     print this and exit
+  --version, -V  print the version and exit";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
+    std::process::exit(2)
+}
+
+/// A flag whose value was understood and cannot be used, or that was given
+/// twice: a usage error that says which flag and what it takes.
+fn refuse(message: &str) -> ! {
+    eprintln!("{message}");
     std::process::exit(2)
 }
 
@@ -119,6 +130,14 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         usage();
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("squint {}", env!("CARGO_PKG_VERSION"));
+        return;
     }
     let path = &args[0];
     let mut mode = "fast".to_string();
@@ -136,14 +155,41 @@ fn main() {
     let mut recipe: Option<squint_core::recipe::Recipe> = None;
     let mut apply = false;
 
+    // The ranges are the ones a recipe file is held to (docs/recipes.md), so
+    // a number means the same thing in both places.
+    let mut given: Vec<&str> = Vec::new();
     let mut i = 1;
     while i < args.len() {
         let next = args.get(i + 1);
+        if given.contains(&args[i].as_str()) {
+            refuse(&format!("{} was given twice", args[i]))
+        }
+        given.push(&args[i]);
         match args[i].as_str() {
-            "--mode" => mode = next.unwrap_or_else(|| usage()).clone(),
-            "--target" => target = next.and_then(|v| v.parse().ok()).filter(|t: &f64| t.is_finite()).unwrap_or_else(|| usage()),
-            "--quality" => fixed_quality = next.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
-            "--probes" => probes = next.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+            "--mode" => {
+                mode = next.unwrap_or_else(|| usage()).clone();
+                if !["fast", "quality", "strip"].contains(&mode.as_str()) {
+                    refuse(&format!("--mode takes fast, quality or strip, not {mode}"))
+                }
+            }
+            "--target" => {
+                target = next.and_then(|v| v.parse().ok()).filter(|t: &f64| t.is_finite()).unwrap_or_else(|| usage());
+                if !(30.0..=100.0).contains(&target) {
+                    refuse(&format!("--target takes a number from 30 to 100, not {target}"))
+                }
+            }
+            "--quality" => {
+                fixed_quality = next.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage());
+                if !(1.0..=100.0).contains(&fixed_quality) {
+                    refuse(&format!("--quality takes a number from 1 to 100, not {fixed_quality}"))
+                }
+            }
+            "--probes" => {
+                probes = next.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage());
+                if probes == 0 {
+                    refuse("--probes takes a whole number, 1 or more, not 0")
+                }
+            }
             "--against" => against = Some(next.unwrap_or_else(|| usage()).clone()),
             "--out" => out_path = Some(next.unwrap_or_else(|| usage()).clone()),
             // A recipe stands for the flags it holds. Those flags are refused
@@ -178,16 +224,22 @@ fn main() {
             "--format" => {
                 format = OutputFormat::parse(next.unwrap_or_else(|| usage())).unwrap_or_else(|| usage())
             }
-            // Negative means lossless, matching the C interface. A value that
-            // does not parse is a mistake worth stopping for, not a silent
-            // switch to a different kind of compression.
             "--max-dimension" => {
                 let v: u32 = next.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage());
-                max_dimension = (v > 0).then_some(v);
+                if !(16..=65535).contains(&v) {
+                    refuse(&format!("--max-dimension takes a whole number from 16 to 65535, not {v}"))
+                }
+                max_dimension = Some(v);
             }
+            // -1 means lossless. A value that does not parse is a mistake
+            // worth stopping for, not a silent switch to a different kind of
+            // compression.
             "--png-quality" => {
                 let v: i32 = next.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage());
-                png_min_quality = (v >= 0).then(|| v.min(100) as u8);
+                if !(-1..=100).contains(&v) {
+                    refuse(&format!("--png-quality takes a whole number from -1 to 100, not {v}"))
+                }
+                png_min_quality = u8::try_from(v).ok();
             }
             _ => usage(),
         }
