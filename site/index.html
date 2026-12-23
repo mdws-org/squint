@@ -52,6 +52,7 @@
     <div><dt>Remove Location Data</dt><dd>Takes out the GPS position, the camera and the date, and replaces the file without touching the pixels. <span class="takes">Takes JPEG, PNG, HEIC, AVIF, WebP, TIFF, GIF and PDF.</span></dd></div>
   </dl>
   <figure class="shot media"><img src="media/window-full.webp" width="1800" height="1180" loading="lazy" alt="The Squint window listing ten files after five of the six entries ran: photos 22 to 72 percent smaller, a PDF 96 percent smaller, two AVIF conversions with their scores, an email copy, and one file with its location and camera data removed."><figcaption>The Squint window after five of the six entries ran on ten files.</figcaption></figure>
+  <p>A recipe is a short text file of settings: a mode, a size, a quality target, a format, a suffix for the copy's name. Put it in <code>~/Library/Application Support/Squint/Recipes</code> and the window lists it after the six. Recipes are in the download, not the App Store edition.</p>
 </section>
 <section class="kept" id="kept">
   <h2>What stays and what goes</h2>
@@ -60,8 +61,9 @@
       <h3>Kept</h3>
       <ul>
         <li>The color profile, in every mode. A Display P3 photo stays Display P3.</li>
-        <li>The HDR gain map of an iPhone photo, in Shrink, Shrink to a Quality Target and Remove Location Data. The email and social copies leave it out, and their rows in the window say &ldquo;HDR removed&rdquo;.</li>
+        <li>The HDR gain map of an iPhone photo, in Shrink, Shrink to a Quality Target, Convert to AVIF and Remove Location Data. The email and social copies leave it out, and their rows in the window say &ldquo;HDR removed&rdquo;.</li>
         <li>Which way up the picture goes.</li>
+        <li>The depth of a 16-bit PNG, which is always written losslessly.</li>
         <li>Finder tags and the file's creation date, when a file is replaced.</li>
       </ul>
     </div>
@@ -96,7 +98,7 @@
 <section class="closing" id="get">
   <h2>Get Squint</h2>
   <div class="actions"><a class="button" href="https://github.com/mdws-org/squint/releases/latest">Download for Mac</a><a class="store" href="https://apps.apple.com/us/app/squint-image-optimizer/id6823994534?mt=12">or get it on the Mac App Store</a></div>
-  <p class="fine">Free and open source. Apple silicon, macOS 14 or later. Signed and notarized.<br>With Homebrew: <code>brew install mdws-org/tap/squint</code></p>
+  <p class="fine">Free and open source. Apple silicon, macOS 14 or later. Signed and notarized.<br>With Homebrew: <code>brew install mdws-org/tap/squint</code><br>The command line is also built for Linux and Windows, unsigned, on the <a href="https://github.com/mdws-org/squint/releases/latest">releases page</a>.</p>
   <p>How the two editions differ, results on real files, when it refuses a file, how to check its claims, and privacy are on the <a href="details.html">details page</a>.</p>
 </section>
 </main>

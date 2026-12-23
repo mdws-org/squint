@@ -39,13 +39,14 @@
       </tbody>
     </table>
   </div>
-  <p>The App Sandbox lets an app replace the file it was handed but not write a new one beside it, so the email and social copies and the AVIF conversion are only in the download.</p>
+  <p>The App Sandbox lets an app replace the file it was handed but not write a new one beside it, so the email and social copies and the AVIF conversion are only in the download. So are recipes, which are read from a folder the sandbox does not grant.</p>
 </section>
 <section class="examples" id="examples">
   <h2>On real files</h2>
   <ul class="rows">
     <li>Shrink took a 12-megapixel iPhone JPEG from 1.5 MB to 0.7 MB with its HDR kept.</li>
     <li>Shrink took a 14 MB thirty-page scanned PDF to 3.0 MB with its text still selectable.</li>
+    <li>Shrink took a 16.9 MB thirty-page scan whose pictures are JPEG 2000 to 6.7 MB. Versions before 0.10 left JPEG 2000 pictures as they were.</li>
     <li>Shrink for Email made a 129 KB copy of a 4032 x 3024 photo, so about thirty fit in one email.</li>
     <li>Shrink for Social made a 331 KB copy of a 5712 x 4284 photo. A Nostr client recompresses nothing, so the file you post is the file everyone downloads.</li>
   </ul>
