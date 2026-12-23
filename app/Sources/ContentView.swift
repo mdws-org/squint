@@ -87,7 +87,7 @@ struct ContentView: View {
             }
             .pickerStyle(.menu)
             .labelsHidden()
-            .frame(width: 240)
+            .frame(width: 240, alignment: .leading)
         }
     }
 
