@@ -170,6 +170,7 @@ extern "C" {
 
     fn CGImageMetadataGetTypeID() -> usize;
     fn CGImageMetadataCreateXMPData(metadata: *const c_void, options: CFDictionaryRef) -> CFDataRef;
+    fn CGImageMetadataCreateFromXMPData(data: CFDataRef) -> *const c_void;
     static kCGImageDestinationLossyCompressionQuality: CFStringRef;
     static kCGImageSourceTypeIdentifierHint: CFStringRef;
 
@@ -779,9 +780,13 @@ fn read_gain_map(source: &[u8], turn: u16, fits: Option<(usize, usize)>) -> Resu
 
 /// One kind of gain map, checked and turned for writing, with its final size.
 fn carried(info: Cf<c_void>, turn: u16, fits: Option<(usize, usize)>) -> Result<(Cf<c_void>, (usize, usize)), Error> {
-    if !metadata_is_rendering_only(&info) {
-        return Err(Error::Encode("the gain map's XMP holds more than its rendering parameters".into()));
-    }
+    let info = if metadata_is_rendering_only(&info) {
+        info
+    } else {
+        with_rendering_metadata_only(&info)
+            .filter(metadata_is_rendering_only)
+            .ok_or_else(|| Error::Encode("the gain map's XMP holds more than its rendering parameters".into()))?
+    };
     let unreadable = || Error::Encode("the source's gain map is stored in a layout that cannot be read".into());
     let layout = layout_of(&info).ok_or_else(unreadable)?;
     let turns = (2..=8).contains(&turn);
@@ -799,32 +804,56 @@ fn carried(info: Cf<c_void>, turn: u16, fits: Option<(usize, usize)>) -> Result<
     Ok((info, size))
 }
 
-/// Whether the metadata beside a gain map holds only what applies the map.
-///
-/// The metadata is serialized the way the system will write it and held to
-/// the rule Strip holds a map's XMP to. A description with no metadata passes.
-fn metadata_is_rendering_only(info: &Cf<c_void>) -> bool {
+/// The XMP the system will write for the metadata beside a gain map:
+/// `Ok(None)` when there is no metadata, `Err` when it cannot be read.
+fn metadata_xmp(info: &Cf<c_void>) -> Result<Option<Vec<u8>>, ()> {
     // SAFETY: a framework constant, initialized before any code here runs and
     // never written.
     let key = unsafe { kCGImageAuxiliaryDataInfoMetadata };
     // SAFETY: `info` is a live dictionary and `key` a framework constant.
     let metadata = unsafe { lookup(info.as_ptr() as CFDictionaryRef, key) };
     if metadata.is_null() {
-        return true;
+        return Ok(None);
     }
     // SAFETY: `metadata` is a live CF object borrowed from `info`.
     let metadata_type = unsafe { CFGetTypeID(metadata) };
     // SAFETY: takes no arguments and returns a constant.
     if metadata_type != unsafe { CGImageMetadataGetTypeID() } {
-        return false;
+        return Err(());
     }
     // SAFETY: `metadata` was checked to be a CGImageMetadata; a null options
     // dictionary is allowed.
-    let Some(xmp) = Cf::wrap(unsafe { CGImageMetadataCreateXMPData(metadata, ptr::null()) }) else {
-        return false;
+    let xmp = Cf::wrap(unsafe { CGImageMetadataCreateXMPData(metadata, ptr::null()) }).ok_or(())?;
+    Ok(Some(data_bytes(&xmp)))
+}
+
+/// A copy of a gain map's description whose metadata holds its rendering
+/// parameters and nothing else, for metadata that holds those and more.
+fn with_rendering_metadata_only(info: &Cf<c_void>) -> Option<Cf<c_void>> {
+    let kept = crate::heif::rendering_only_xmp(&metadata_xmp(info).ok()??)?;
+    let data = data_from(&kept)?;
+    // SAFETY: `data` is a live CFData.
+    let metadata = Cf::wrap(unsafe { CGImageMetadataCreateFromXMPData(data.as_ptr() as CFDataRef) })?;
+    // SAFETY: `info` is a live dictionary; a zero capacity lets the copy grow.
+    let copy = Cf::wrap(unsafe { CFDictionaryCreateMutableCopy(ptr::null(), 0, info.as_ptr() as CFDictionaryRef) })?;
+    // SAFETY: `copy` is a mutable dictionary this function owns; it retains
+    // the value, and the key is a framework constant.
+    unsafe {
+        CFDictionarySetValue(copy.as_ptr() as CFDictionaryRef, kCGImageAuxiliaryDataInfoMetadata, metadata.as_ptr())
     };
-    let xmp = data_bytes(&xmp);
-    crate::heif::xmp_is_rendering_only(&xmp) || is_tone_map_only(&xmp)
+    Some(copy)
+}
+
+/// Whether the metadata beside a gain map holds only what applies the map.
+///
+/// The metadata is serialized the way the system will write it and held to
+/// the rule Strip holds a map's XMP to. A description with no metadata passes.
+fn metadata_is_rendering_only(info: &Cf<c_void>) -> bool {
+    match metadata_xmp(info) {
+        Ok(None) => true,
+        Ok(Some(xmp)) => crate::heif::xmp_is_rendering_only(&xmp) || is_tone_map_only(&xmp),
+        Err(()) => false,
+    }
 }
 
 /// Whether a serialized metadata packet is the system's own description of an
