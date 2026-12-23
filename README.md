@@ -14,7 +14,7 @@ Working. JPEG and PNG are read and written in place. HEIC, AVIF, WebP and SVG ar
 
 What runs today: a drag and drop window, six Finder Services entries, in-place replacement that preserves Finder tags, and a command line harness for measurement.
 
-What does not exist yet: a GIF and a TIFF can only have their metadata removed; an SVG is rasterized, never optimized as a drawing; WebP is written from the command line only, and only losslessly, since lossy WebP would mean a C dependency; AVIF is written only on macOS; further recipes beyond the email and social presets; inside a PDF, a fax-coded page, a JPEG 2000 image or a CMYK image is left exactly as it was; an HDR gain map in the copies Shrink for Email and Shrink for Social make, which report it as removed. Balanced mode is built and parked, for the reason given under Modes.
+What does not exist yet: a GIF and a TIFF can only have their metadata removed; an SVG is rasterized, never optimized as a drawing; WebP is written from the command line only, and only losslessly, since lossy WebP would mean a C dependency; AVIF is written only on macOS; inside a PDF, a fax-coded page or a CMYK image is left exactly as it was, and so is a JPEG 2000 image that is not plain (the rule is under Open); an HDR gain map in the copies Shrink for Email and Shrink for Social make, which report it as removed. Balanced mode is built and parked, for the reason given under Modes.
 
 The claims on this page about what is removed and what is kept can be checked with ExifTool; [docs/VERIFY.md](docs/VERIFY.md) shows the commands and what they returned. [SECURITY.md](SECURITY.md) describes what the engine is exposed to, how it is fuzzed, and how to report a defect privately.
 
@@ -291,7 +291,6 @@ Formats are tracked separately for reading and writing. Squint reads anything a 
 - Inside a PDF, a fax-coded page and a CMYK image are left as they were. A JPEG 2000 image is re-encoded as a JPEG when it is plain: eight bits a channel, sRGB or grey, with no palette, alpha or embedded profile inside the JPEG 2000 data, and no colour profile named for it in the PDF. Any other JPEG 2000 image is left as it was. The 150 dpi cap is not a control.
 - Balanced mode, parked for the reason under Modes.
 - A Finder Sync extension, so the presets are a submenu rather than six entries under Services.
-- Further recipes beyond the Email and Social presets.
 
 ## License
 
