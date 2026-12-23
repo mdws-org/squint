@@ -115,6 +115,10 @@ update to cross from an ad-hoc signature to a Developer ID one; Sparkle allows
 that when the EdDSA key is unchanged, and it did. `--prerelease` is now for a
 release that has a specific reason to be held, not the default.
 
+## The Homebrew cask
+
+`mdws-org/homebrew-tap` holds `Casks/squint.rb`, which the site's install line uses. After publishing, set its `version` and `sha256` to the release's and open a pull request there; the `sha256` is the published dmg's, taken by downloading it from the release, not from the build directory. The cask has `auto_updates true`, so an installed copy updates through Sparkle whatever the cask says, but a new `brew install` gets the cask's version.
+
 ## The site
 
 `site/` is served at https://squint.thebenmeadows.com/ by a Cloudflare Pages project that deploys `main` with `site` as its output directory and no build step. The two pages are edited by hand, and they state facts a release can change: the menu entries and the formats each one accepts, the pixel sizes of the email and social copies, what the two editions differ in, and the measurement against ImageOptim.
