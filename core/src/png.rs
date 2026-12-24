@@ -149,6 +149,15 @@ fn chunks(png: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
     None // ran out of file without reaching the end marker
 }
 
+/// Whether a PNG has a palette chunk that is not a whole number of RGB triples.
+///
+/// The PNG specification makes such a chunk an error. png 0.18.1 panics on one
+/// where it should return that error (image-rs/image-png#694), so the file is
+/// refused before the decoder reads it.
+pub(crate) fn has_ragged_palette(png: &[u8]) -> bool {
+    chunks(png).is_some_and(|all| all.iter().any(|(kind, whole)| *kind == b"PLTE" && (whole.len() - 12) % 3 != 0))
+}
+
 /// Chunks that decide how a PNG's colours are read.
 ///
 /// The re-encoder writes none of these, so without carrying them across, a
@@ -554,6 +563,27 @@ mod tests {
     /// chunk holding the orientation and YCbCrPositioning. Made by
     /// `tools/audit-2026-11-06.py make`.
     const EXIFTOOL_ORIENTATION_6: &[u8] = include_bytes!("../tests/fixtures/orientation-6.png");
+
+    /// A 32 by 32 indexed PNG whose `PLTE` chunk is 10 bytes long: three
+    /// colours and one stray byte. Every checksum is right.
+    const PLTE_LENGTH_10: &[u8] = include_bytes!("../tests/fixtures/plte-length-10.png");
+
+    #[test]
+    fn a_palette_that_is_not_whole_colours_is_refused_by_name() {
+        let refused = RgbaImage::decode(PLTE_LENGTH_10).err().expect("the file is refused");
+        assert!(refused.to_string().contains("palette is not a whole number of colours"), "{refused}");
+        let refused = Image::decode(PLTE_LENGTH_10).err().expect("the file is refused");
+        assert!(refused.to_string().contains("palette is not a whole number of colours"), "{refused}");
+    }
+
+    #[test]
+    fn a_decoder_panic_comes_back_as_a_refusal() {
+        // Without its end marker the file does not walk as chunks, so the
+        // palette check passes it and the decoder meets the stray byte.
+        let no_end_marker = &PLTE_LENGTH_10[..PLTE_LENGTH_10.len() - 12];
+        assert!(!has_ragged_palette(no_end_marker), "the palette check must not be what refuses this");
+        assert!(matches!(RgbaImage::decode(no_end_marker), Err(Error::Decode(_))));
+    }
 
     fn exif_chunks(png: &[u8]) -> Vec<Vec<u8>> {
         chunks(png)
