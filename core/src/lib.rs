@@ -310,13 +310,13 @@ impl Image {
     }
 
     /// A borrowed sRGB view of the pixels, as the metric reads them.
-    fn as_pixel_slice(&self) -> Result<fast_ssim2::PixelSlice<'_>, Error> {
-        fast_ssim2::PixelSlice::new(
+    fn as_pixel_slice(&self) -> Result<fast_ssim2::PixelView<'_>, Error> {
+        fast_ssim2::PixelView::new(
             self.pixels.as_flattened(),
             self.width as u32,
             self.height as u32,
             self.width * 3,
-            fast_ssim2::PixelDescriptor::RGB8_SRGB,
+            fast_ssim2::PixelFormat::RGB8_SRGB,
         )
         // Display rather than Debug: the error's Debug form carries the
         // source path of the build machine's crate registry.
