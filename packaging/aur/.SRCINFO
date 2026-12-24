@@ -1,0 +1,21 @@
+pkgbase = squint-cli-bin
+	pkgdesc = Image optimizer that targets perceived quality (command-line tool, prebuilt)
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://github.com/mdws-org/squint
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-or-later
+	depends = glibc
+	depends = gcc-libs
+	provides = squint-cli
+	conflicts = squint-cli
+	conflicts = squint
+	options = !strip
+	options = !debug
+	source_x86_64 = https://github.com/mdws-org/squint/releases/download/v1.0.0/squint-cli-1.0.0-linux-x86_64.tar.gz
+	sha256sums_x86_64 = f6e037ce211bc3e2d111bb776eabf20f4af831a9109ca1833fdd5d9790aef721
+	source_aarch64 = https://github.com/mdws-org/squint/releases/download/v1.0.0/squint-cli-1.0.0-linux-arm64.tar.gz
+	sha256sums_aarch64 = d2bf1aeb50a4ff7729162b8322ff15cd51150cc5933b843a9cdaf176e2eebe9d
+
+pkgname = squint-cli-bin

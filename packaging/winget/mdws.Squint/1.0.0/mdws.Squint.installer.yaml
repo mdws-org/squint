@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+
+PackageIdentifier: mdws.Squint
+PackageVersion: 1.0.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+- RelativeFilePath: squint-cli-1.0.0-windows-x86_64\squint.exe
+  PortableCommandAlias: squint
+Dependencies:
+  PackageDependencies:
+  - PackageIdentifier: Microsoft.VCRedist.2015+.x64
+ReleaseDate: 2026-12-24
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/mdws-org/squint/releases/download/v1.0.0/squint-cli-1.0.0-windows-x86_64.zip
+  InstallerSha256: 948EF87391A90866B852BBE365AE7FF26F2BA210C6763779E6E9650A56239563
+ManifestType: installer
+ManifestVersion: 1.28.0

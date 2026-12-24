@@ -119,6 +119,23 @@ release that has a specific reason to be held, not the default.
 
 `mdws-org/homebrew-tap` holds `Casks/squint.rb`, which the site's install line uses. After publishing, set its `version` and `sha256` to the release's and open a pull request there; the `sha256` is the published dmg's, taken by downloading it from the release, not from the build directory. The cask has `auto_updates true`, so an installed copy updates through Sparkle whatever the cask says, but a new `brew install` gets the cask's version.
 
+## The command-line packages
+
+Publishing a release runs the `cli` workflow, which attaches the Linux and Windows archives, a `.deb` for each Linux architecture and `squint-cli-SHA256SUMS.txt`. Wait for that run to finish and check the release lists all of them; nothing below can be done before the sums are served.
+
+```
+sh packaging/bump.sh <version>
+```
+
+That reads the sums from the release and rewrites the four manifests under `packaging/`. Commit the result in this repository, then carry each one to where it is read:
+
+- **Homebrew:** copy `packaging/homebrew/squint-cli.rb` to `Formula/squint-cli.rb` in `mdws-org/homebrew-tap`, in the same pull request as the cask. The formula is Linux only, and is named `squint-cli` because a formula named `squint` would be chosen over the cask by `brew install mdws-org/tap/squint`.
+- **Scoop:** copy `packaging/scoop/squint.json` to `bucket/squint.json` in `mdws-org/scoop-bucket`.
+- **AUR:** copy `packaging/aur/PKGBUILD` and `packaging/aur/.SRCINFO` into a clone of `ssh://aur@aur.archlinux.org/squint-cli-bin.git` and push. `.SRCINFO` must match `makepkg --printsrcinfo`; `bump.sh` writes both from the same values, and an Arch machine can confirm it.
+- **winget:** copy `packaging/winget/mdws.Squint/<version>/` to `manifests/m/mdws/Squint/<version>/` in a fork of `microsoft/winget-pkgs` and open a pull request there. Their validation installs the package on Windows, which nothing here does.
+
+The `.deb` is built and attached by the workflow, which also installs it and runs the installed binary, so there is nothing to do for it by hand. `tools/build-deb.sh` reads the newest glibc version the binary asks for and writes it into `Depends`, so a newer build image raises the floor in the package without an edit here. When that floor moves, correct the glibc line in the README.
+
 ## The site
 
 `site/` is served at https://squint.thebenmeadows.com/ by a Cloudflare Pages project that deploys `main` with `site` as its output directory and no build step. The two pages are edited by hand, and they state facts a release can change: the menu entries and the formats each one accepts, the pixel sizes of the email and social copies, what the two editions differ in, and the measurement against ImageOptim.
