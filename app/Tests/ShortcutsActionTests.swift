@@ -20,21 +20,52 @@ final class ShortcutsActionTests: XCTestCase {
         try FileManager.default.removeItem(at: directory)
     }
 
-    func testTheActionOffersAllSixTreatmentsUnderTheirFinderNames() {
-        let choices = ShortcutTreatment.choices(recipesIn: nil)
+    /// A treatment added to the full edition's window is one the action has
+    /// to offer too.
+    func testTheActionOffersWhatTheFullEditionsWindowOffers() {
+        let window = WindowChoice.builtIn(store: false)
 
-        XCTAssertEqual(choices.map(\.id), ["shrink", "email", "social", "quality", "avif", "strip"])
-        XCTAssertEqual(choices.map(ShortcutTreatment.title(of:)), [
-            "Shrink", "Shrink for Email", "Shrink for Social",
-            "Shrink to a Quality Target", "Convert to AVIF", "Remove Location Data",
-        ])
+        XCTAssertEqual(window.count, WindowChoice.BuiltIn.allCases.count)
+        XCTAssertEqual(ShortcutTreatment.choices(recipesIn: nil, store: false), window)
+    }
+
+    /// The store edition's window leaves out what writes beside an original.
+    /// The action writes nowhere, so it leaves nothing out.
+    func testTheStoreEditionsActionOffersTheThreeItsWindowLeavesOut() {
+        let window = WindowChoice.builtIn(store: true)
+        let action = ShortcutTreatment.choices(recipesIn: nil, store: true)
+
+        XCTAssertEqual(window, [.shrink, .quality, .strip])
+        XCTAssertEqual(action.filter { !window.contains($0) }, [.email, .social, .avif])
+        XCTAssertEqual(action.count, WindowChoice.BuiltIn.allCases.count)
+    }
+
+    /// The names are the Finder entries', as the application's Info.plist
+    /// registers them, without the application's name in front.
+    func testEachTreatmentGoesByItsFinderEntrysName() throws {
+        let services = try XCTUnwrap(Bundle.main.infoDictionary?["NSServices"] as? [[String: Any]])
+        let entries = services.compactMap { ($0["NSMenuItem"] as? [String: String])?["default"] }
+        XCTAssertEqual(entries.count, 6)
+
+        XCTAssertEqual(
+            ShortcutTreatment.choices(recipesIn: nil, store: false).map { "Squint: " + ShortcutTreatment.title(of: $0) },
+            entries
+        )
+    }
+
+    func testTheStoreEditionOffersNoRecipeEvenWithOneInTheFolder() throws {
+        try Data("name = Thumb\nmode = fast\nquality = 40\nmax-dimension = 32\nsuffix = -thumb\n".utf8)
+            .write(to: directory.appendingPathComponent("thumb.recipe"))
+
+        XCTAssertEqual(ShortcutTreatment.choices(recipesIn: directory, store: false).count, 7)
+        XCTAssertFalse(ShortcutTreatment.choices(recipesIn: directory, store: true).contains { $0.isRecipe })
     }
 
     func testARecipeInTheFolderIsOfferedAfterTheBuiltIns() throws {
         try Data("name = Thumb\nmode = fast\nquality = 40\nmax-dimension = 32\nsuffix = -thumb\n".utf8)
             .write(to: directory.appendingPathComponent("thumb.recipe"))
 
-        let choices = ShortcutTreatment.choices(recipesIn: directory)
+        let choices = ShortcutTreatment.choices(recipesIn: directory, store: false)
 
         XCTAssertEqual(choices.count, 7)
         XCTAssertEqual(choices.last?.id, "recipe:thumb")
@@ -81,12 +112,11 @@ final class ShortcutsActionTests: XCTestCase {
 
     func testAFileTheEngineRefusesIsRefusedByNameWithTheEnginesReason() throws {
         let junk = Data("this is not a picture".utf8)
-        var engineMessage = ""
-        do { _ = try Engine.optimize(junk, mode: .fast) } catch { engineMessage = error.localizedDescription }
-        XCTAssertFalse(engineMessage.isEmpty)
 
         XCTAssertThrowsError(try ShortcutTreatment.run(junk, filename: "notes.jpg", choice: .shrink)) { error in
-            XCTAssertEqual(error.localizedDescription, "notes.jpg: \(engineMessage)")
+            XCTAssertEqual(error.localizedDescription, 
+                "notes.jpg: decode failed: The image format could not be determined; the file was not changed"
+)
             XCTAssertTrue(error is ShortcutTreatment.Refusal)
         }
     }
@@ -121,15 +151,106 @@ final class ShortcutsActionTests: XCTestCase {
 
     func testEveryTreatmentIsListedForShortcutsAndFoundAgainByItsID() async throws {
         let listed = try await TreatmentQuery().suggestedEntities()
-        XCTAssertEqual(Array(listed.map(\.id).prefix(6)), ["shrink", "email", "social", "quality", "avif", "strip"])
+        XCTAssertEqual(Array(listed.map(\.id).prefix(6)), WindowChoice.BuiltIn.allCases.map(\.rawValue))
 
         let found = try await TreatmentQuery().entities(for: ["strip", "recipe:not-there"])
         XCTAssertEqual(found.map(\.title), ["Remove Location Data"])
     }
 
-    /// A square with a gradient and some noise, so there is something to
-    /// compress and something a size cap changes.
+    func testAPDFComesBackAsASmallerPDFUnderItsOwnName() async throws {
+        let document = try pdf(picturing: try picture(side: 1024, noisy: true))
+        var intent = ShrinkImagesIntent()
+        intent.files = [IntentFile(data: document, filename: "scan.pdf", type: .pdf)]
+        intent.treatment = TreatmentEntity(.shrink)
+
+        let files = try await intent.perform().value ?? []
+        let file = try XCTUnwrap(files.first)
+
+        XCTAssertEqual(file.filename, "scan.pdf")
+        XCTAssertTrue(file.data.starts(with: Array("%PDF".utf8)))
+        XCTAssertLessThan(file.data.count, document.count)
+    }
+
+    /// A file on disk, as Shortcuts hands one over from Finder.
+    func testAFileOnDiskIsLeftAsItWasAndNothingIsWrittenBesideIt() async throws {
+        let original = try jpeg(side: 512)
+        let url = directory.appendingPathComponent("photo.jpg")
+        try original.write(to: url)
+        var intent = ShrinkImagesIntent()
+        intent.files = [IntentFile(fileURL: url, filename: "photo.jpg", type: .jpeg)]
+
+        for choice in [WindowChoice.shrink, .email, .avif, .strip] {
+            intent.treatment = TreatmentEntity(choice)
+            let files = try await intent.perform().value ?? []
+            XCTAssertEqual(files.count, 1, choice.id)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["photo.jpg"])
+    }
+
+    func testAHEICIsShrunkToAJPEGNamedAsOne() throws {
+        let heic = try encoded(try picture(side: 512), as: .heic, quality: 0.95)
+
+        let output = try ShortcutTreatment.run(heic, filename: "IMG_0001.HEIC", choice: .shrink)
+
+        XCTAssertEqual(output.filename, "IMG_0001.jpg")
+        XCTAssertTrue(output.data.starts(with: [0xFF, 0xD8]))
+    }
+
+    func testAnAVIFIsShrunkToAJPEGNamedAsOne() throws {
+        let avif = try ShortcutTreatment.run(try jpeg(side: 512), filename: "photo.jpg", choice: .avif).data
+
+        let output = try ShortcutTreatment.run(avif, filename: "photo.avif", choice: .shrink)
+
+        XCTAssertEqual(output.filename, "photo.jpg")
+        XCTAssertTrue(output.data.starts(with: [0xFF, 0xD8]))
+    }
+
+    /// An AVIF already searched to the target has no smaller AVIF.
+    func testAConversionThatWouldBeLargerIsRefusedByName() throws {
+        let avif = try ShortcutTreatment.run(try jpeg(side: 512), filename: "photo.jpg", choice: .avif).data
+
+        XCTAssertThrowsError(try ShortcutTreatment.run(avif, filename: "photo.avif", choice: .avif)) { error in
+            XCTAssertEqual(
+                error.localizedDescription,
+                "photo.avif: an AVIF of this picture would be larger than the original, so none was made"
+            )
+        }
+    }
+
+    /// A one-page PDF holding one picture, as a scanner writes one.
+    private func pdf(picturing image: CGImage) throws -> Data {
+        let data = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let consumer = try XCTUnwrap(CGDataConsumer(data: data))
+        let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &box, nil))
+        context.beginPDFPage(nil)
+        context.draw(image, in: box)
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
+    }
+
     private func jpeg(side: Int, quality: Double = 0.95) throws -> Data {
+        try encoded(try picture(side: side), as: .jpeg, quality: quality)
+    }
+
+    private func encoded(_ image: CGImage, as type: UTType, quality: Double) throws -> Data {
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(
+            destination, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+        )
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return data as Data
+    }
+
+    /// A square with a gradient, so there is something to compress and
+    /// something a size cap changes. With `noisy`, each row also carries
+    /// blocks of a repeatable pseudo-random shade, which a lossless
+    /// compressor cannot fold away.
+    private func picture(side: Int, noisy: Bool = false) throws -> CGImage {
         let context = try XCTUnwrap(CGContext(
             data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -140,16 +261,18 @@ final class ShortcutsActionTests: XCTestCase {
             context.setFillColor(red: shade, green: 0.3, blue: 1 - shade, alpha: 1)
             context.fill(CGRect(x: 0, y: row, width: side, height: 1))
         }
-        let image = try XCTUnwrap(context.makeImage())
-        let data = NSMutableData()
-        let destination = try XCTUnwrap(
-            CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
-        )
-        CGImageDestinationAddImage(
-            destination, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
-        )
-        XCTAssertTrue(CGImageDestinationFinalize(destination))
-        return data as Data
+        if noisy {
+            var state: UInt64 = 0x5DEECE66D
+            for row in stride(from: 0, to: side, by: 4) {
+                for column in stride(from: 0, to: side, by: 4) {
+                    state = state &* 6364136223846793005 &+ 1442695040888963407
+                    let shade = CGFloat((state >> 33) & 0xFF) / 255
+                    context.setFillColor(red: shade, green: shade, blue: 1 - shade, alpha: 1)
+                    context.fill(CGRect(x: column, y: row, width: 4, height: 4))
+                }
+            }
+        }
+        return try XCTUnwrap(context.makeImage())
     }
 
     private func size(of picture: Data) throws -> (width: Int, height: Int) {

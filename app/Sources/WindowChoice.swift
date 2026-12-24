@@ -55,8 +55,11 @@ struct WindowChoice: Identifiable, Hashable {
 
     /// This edition's built-in treatments. The store edition writes only in
     /// place, so the three that write a new file are absent.
-    static var builtIn: [WindowChoice] {
-        Edition.isStore ? [.shrink, .quality, .strip] : BuiltIn.allCases.map { WindowChoice(kind: .builtIn($0)) }
+    static var builtIn: [WindowChoice] { builtIn(store: Edition.isStore) }
+
+    /// The window's built-in treatments in the store edition or the full one.
+    static func builtIn(store: Bool) -> [WindowChoice] {
+        store ? [.shrink, .quality, .strip] : BuiltIn.allCases.map { WindowChoice(kind: .builtIn($0)) }
     }
 
     /// Short enough to sit side by side in the window's picker.

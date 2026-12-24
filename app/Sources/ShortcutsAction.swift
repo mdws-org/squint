@@ -26,12 +26,13 @@ enum ShortcutTreatment {
     /// default. A recipe carries its own.
     static let target = 80.0
 
-    static let builtIn: [WindowChoice] = [.shrink, .email, .social, .quality, .avif, .strip]
+    /// The full edition's window list, offered in both editions.
+    static let builtIn = WindowChoice.builtIn(store: false)
 
     /// Every treatment the action offers: the six built in, then the recipes
     /// in `folder`. The store edition has no recipes folder to read.
-    static func choices(recipesIn folder: URL? = RecipeStore.folder) -> [WindowChoice] {
-        guard !Edition.isStore, let folder else { return builtIn }
+    static func choices(recipesIn folder: URL? = RecipeStore.folder, store: Bool = Edition.isStore) -> [WindowChoice] {
+        guard !store, let folder else { return builtIn }
         return builtIn + RecipeStore.read(folder).choices
     }
 
