@@ -94,8 +94,9 @@ const USAGE: &str = "usage: squint <image> [--mode fast|quality|strip] [--target
 
   --target       perceptual target from 30 to 100: 70 general web, 80 high,
                  90 visually lossless (default 80)
-  --quality      fixed quality for fast mode, 1 to 100 (default 75)
-  --probes       maximum encodes during a search, 1 or more (default 6)
+  --quality      fixed quality, 1 to 100 (default 75); fast mode only
+  --probes       maximum encodes during a search, 1 or more (default 6);
+                 quality mode only, as is --target
   --png-quality  palette quality floor for PNG, 0 to 100, or -1 for lossless
                  (default 70)
   --max-dimension  cap the long edge in pixels, 16 to 65535; never enlarges
@@ -244,6 +245,30 @@ fn main() {
             _ => usage(),
         }
         i += 2;
+    }
+
+    // A flag the mode has no use for is refused, as the same key is in a
+    // recipe file: ignored, it would look as if it had been obeyed. Beside a
+    // recipe only `--probes` is looked at, against the recipe's mode: the
+    // recipe's own keys have been through this, and the flags that stand for
+    // those keys are refused beside it below.
+    {
+        let given_any = |flags: &[&'static str]| {
+            flags.iter().copied().find(|f| given.contains(f) && (recipe.is_none() || *f == "--probes"))
+        };
+        let clash = match mode.as_str() {
+            // `--format jpeg` is the default said aloud, and is let through.
+            "strip" => given_any(&["--target", "--quality", "--probes", "--png-quality", "--max-dimension"])
+                .or((recipe.is_none() && format != OutputFormat::Jpeg).then_some("--format"))
+                .map(|f| format!("{f} cannot be given with --mode strip, which changes no pixels")),
+            "quality" => given_any(&["--quality"])
+                .map(|f| format!("{f} goes with --mode fast; quality mode searches for the quality itself")),
+            _ => given_any(&["--target", "--probes"])
+                .map(|f| format!("{f} goes with --mode quality; fast mode measures nothing")),
+        };
+        if let Some(message) = clash {
+            refuse(&message)
+        }
     }
 
     // Taken before the read, so that a write landing between the two is seen.

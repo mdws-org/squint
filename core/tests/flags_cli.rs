@@ -58,6 +58,73 @@ fn a_value_a_flag_cannot_use_is_refused_by_name() {
     }
 }
 
+/// A flag the chosen mode has no use for, and what standard error must
+/// begin with. The mode is the default, fast, where none is given.
+const NOT_FOR_THIS_MODE: &[(&[&str], &str)] = &[
+    (&["--target", "80"], "--target goes with --mode quality"),
+    (&["--mode", "fast", "--target", "80"], "--target goes with --mode quality"),
+    (&["--target", "80", "--mode", "fast"], "--target goes with --mode quality"),
+    (&["--probes", "4"], "--probes goes with --mode quality"),
+    (&["--mode", "quality", "--quality", "60"], "--quality goes with --mode fast"),
+    (&["--quality", "60", "--mode", "quality"], "--quality goes with --mode fast"),
+    (&["--mode", "strip", "--target", "80"], "--target cannot be given with --mode strip"),
+    (&["--mode", "strip", "--quality", "60"], "--quality cannot be given with --mode strip"),
+    (&["--mode", "strip", "--probes", "4"], "--probes cannot be given with --mode strip"),
+    (&["--mode", "strip", "--png-quality", "40"], "--png-quality cannot be given with --mode strip"),
+    (&["--mode", "strip", "--max-dimension", "2048"], "--max-dimension cannot be given with --mode strip"),
+    (&["--mode", "strip", "--format", "avif"], "--format cannot be given with --mode strip"),
+    (&["--format", "webp", "--mode", "strip"], "--format cannot be given with --mode strip"),
+    (&["--mode", "fast", "--probes", "4"], "--probes goes with --mode quality"),
+    (&["--probes", "4", "--mode", "fast"], "--probes goes with --mode quality"),
+    (&["--target", "80", "--mode", "strip"], "--target cannot be given with --mode strip"),
+    (&["--quality", "60", "--mode", "strip"], "--quality cannot be given with --mode strip"),
+    (&["--probes", "4", "--mode", "strip"], "--probes cannot be given with --mode strip"),
+    (&["--png-quality", "40", "--mode", "strip"], "--png-quality cannot be given with --mode strip"),
+    (&["--max-dimension", "2048", "--mode", "strip"], "--max-dimension cannot be given with --mode strip"),
+    (&["--format", "avif", "--mode", "strip"], "--format cannot be given with --mode strip"),
+    (&["--mode", "strip", "--format", "webp"], "--format cannot be given with --mode strip"),
+    // Both built-in recipes are fast mode.
+    (&["--recipe", "email", "--probes", "4"], "--probes goes with --mode quality"),
+    (&["--probes", "4", "--recipe", "social"], "--probes goes with --mode quality"),
+];
+
+#[test]
+fn a_flag_the_mode_has_no_use_for_is_refused() {
+    for (flags, message) in NOT_FOR_THIS_MODE {
+        let mut args = vec!["no-such-image.jpg"];
+        args.extend_from_slice(flags);
+        let (code, _, stderr) = run(&args);
+        assert_eq!(code, Some(2), "{flags:?}: {stderr}");
+        assert!(stderr.starts_with(message), "{flags:?}: {stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{flags:?}: {stderr}");
+    }
+}
+
+/// Every flag with the mode it belongs to gets as far as the image.
+#[test]
+fn a_flag_with_its_own_mode_is_accepted() {
+    let accepted: &[&[&str]] = &[
+        &["--quality", "60"],
+        &["--mode", "fast", "--quality", "60", "--png-quality", "40", "--max-dimension", "2048", "--format", "avif"],
+        &["--mode", "quality", "--target", "70", "--probes", "4", "--png-quality", "40", "--max-dimension", "2048"],
+        &["--mode", "quality", "--format", "webp"],
+        &["--mode", "strip", "--out", "elsewhere.jpg"],
+        &["--mode", "strip", "--format", "jpeg"],
+        &["--format", "jpeg", "--mode", "strip"],
+        &["--target", "70", "--probes", "4", "--mode", "quality"],
+        &["--out", "elsewhere.jpg", "--mode", "strip"],
+        &["--recipe", "email"],
+        &["--recipe", "social", "--out", "elsewhere.jpg"],
+    ];
+    for flags in accepted {
+        let mut args = vec!["no-such-image.jpg"];
+        args.extend_from_slice(flags);
+        let (code, _, stderr) = run(&args);
+        assert_eq!(code, Some(1), "{flags:?}: {stderr}");
+        assert!(stderr.starts_with("could not read no-such-image.jpg"), "{flags:?}: {stderr}");
+    }
+}
+
 /// The ends of each range are inside it: these get as far as the image,
 /// which is not there.
 #[test]

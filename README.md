@@ -243,8 +243,9 @@ squint <image> [--mode fast|quality|strip] [--target <score>] [--quality <n>] [-
   strip    remove metadata, leaving the pixels exactly as they were
 
   --target         perceptual target from 30 to 100: 70 general web, 80 high, 90 visually lossless (default 80)
-  --quality        fixed quality for fast mode, 1 to 100 (default 75)
-  --probes         maximum encodes during a search, 1 or more (default 6)
+  --quality        fixed quality, 1 to 100 (default 75); fast mode only
+  --probes         maximum encodes during a search, 1 or more (default 6);
+                   quality mode only, as is --target
   --png-quality    palette quality floor for PNG, 0 to 100, or -1 for lossless (default 70)
   --max-dimension  cap the long edge in pixels, 16 to 65535; never enlarges (default none)
   --out            write the result to this path
@@ -256,7 +257,7 @@ squint <image> [--mode fast|quality|strip] [--target <score>] [--quality <n>] [-
   --version, -V    print the version and exit
 ```
 
-It reads every format the application reads, including a PDF, and reports what it wrote, the score where one was measured, and whether the colour profile and the HDR gain map survived. Without `--out` it writes nothing and reports what it would have done, which is how a result is measured before a file is touched.
+It reads every format the application reads, including a PDF, and reports what it wrote, the score where one was measured, and whether the colour profile and the HDR gain map survived. Without `--out` it writes nothing and reports what it would have done, which is how a result is measured before a file is touched. The flags, the exit codes and the recipe format are kept as they are across 1.x; [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) says what is promised and what is not.
 
 A recipe is a treatment with a name: a mode, a format and their numbers, in a text file of `key = value` lines. Shrink for Email and Shrink for Social are the two built in (`--recipe email`, `--recipe social`); one of your own goes in `~/Library/Application Support/Squint/Recipes/` as `<id>.recipe` and is used as `--recipe <id>`; the window lists it in its picker after the built-in treatments. `--recipe` alone measures, and `--apply` writes the result where the recipe says. A file with a mistake in it is not used, and every mistake is reported with its line. The format is in [docs/recipes.md](docs/recipes.md).
 
