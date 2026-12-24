@@ -74,6 +74,18 @@ const NOT_FOR_THIS_MODE: &[(&[&str], &str)] = &[
     (&["--mode", "strip", "--max-dimension", "2048"], "--max-dimension cannot be given with --mode strip"),
     (&["--mode", "strip", "--format", "avif"], "--format cannot be given with --mode strip"),
     (&["--format", "webp", "--mode", "strip"], "--format cannot be given with --mode strip"),
+    (&["--mode", "fast", "--probes", "4"], "--probes goes with --mode quality"),
+    (&["--probes", "4", "--mode", "fast"], "--probes goes with --mode quality"),
+    (&["--target", "80", "--mode", "strip"], "--target cannot be given with --mode strip"),
+    (&["--quality", "60", "--mode", "strip"], "--quality cannot be given with --mode strip"),
+    (&["--probes", "4", "--mode", "strip"], "--probes cannot be given with --mode strip"),
+    (&["--png-quality", "40", "--mode", "strip"], "--png-quality cannot be given with --mode strip"),
+    (&["--max-dimension", "2048", "--mode", "strip"], "--max-dimension cannot be given with --mode strip"),
+    (&["--format", "avif", "--mode", "strip"], "--format cannot be given with --mode strip"),
+    (&["--mode", "strip", "--format", "webp"], "--format cannot be given with --mode strip"),
+    // Both built-in recipes are fast mode.
+    (&["--recipe", "email", "--probes", "4"], "--probes goes with --mode quality"),
+    (&["--probes", "4", "--recipe", "social"], "--probes goes with --mode quality"),
 ];
 
 #[test]
@@ -98,6 +110,11 @@ fn a_flag_with_its_own_mode_is_accepted() {
         &["--mode", "quality", "--format", "webp"],
         &["--mode", "strip", "--out", "elsewhere.jpg"],
         &["--mode", "strip", "--format", "jpeg"],
+        &["--format", "jpeg", "--mode", "strip"],
+        &["--target", "70", "--probes", "4", "--mode", "quality"],
+        &["--out", "elsewhere.jpg", "--mode", "strip"],
+        &["--recipe", "email"],
+        &["--recipe", "social", "--out", "elsewhere.jpg"],
     ];
     for flags in accepted {
         let mut args = vec!["no-such-image.jpg"];

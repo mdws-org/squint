@@ -248,14 +248,18 @@ fn main() {
     }
 
     // A flag the mode has no use for is refused, as the same key is in a
-    // recipe file: ignored, it would look as if it had been obeyed. A recipe
-    // has been through this already, and its flags are refused beside it below.
-    if recipe.is_none() {
-        let given_any = |flags: &[&'static str]| flags.iter().copied().find(|f| given.contains(f));
+    // recipe file: ignored, it would look as if it had been obeyed. Beside a
+    // recipe only `--probes` is looked at, against the recipe's mode: the
+    // recipe's own keys have been through this, and the flags that stand for
+    // those keys are refused beside it below.
+    {
+        let given_any = |flags: &[&'static str]| {
+            flags.iter().copied().find(|f| given.contains(f) && (recipe.is_none() || *f == "--probes"))
+        };
         let clash = match mode.as_str() {
             // `--format jpeg` is the default said aloud, and is let through.
             "strip" => given_any(&["--target", "--quality", "--probes", "--png-quality", "--max-dimension"])
-                .or((format != OutputFormat::Jpeg).then_some("--format"))
+                .or((recipe.is_none() && format != OutputFormat::Jpeg).then_some("--format"))
                 .map(|f| format!("{f} cannot be given with --mode strip, which changes no pixels")),
             "quality" => given_any(&["--quality"])
                 .map(|f| format!("{f} goes with --mode fast; quality mode searches for the quality itself")),
