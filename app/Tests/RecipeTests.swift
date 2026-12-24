@@ -111,6 +111,105 @@ final class RecipeTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), ["photo.jpg", "small.recipe"])
     }
 
+    func testTheStoreEditionUsesOnlyRecipesThatReplaceInPlace() throws {
+        try write("gentle.recipe", "name = Gentle\nmode = fast\nquality = 88\n")
+        try write("searched.recipe", "name = Searched\nmode = quality\ntarget = 72\n")
+        try write("clean.recipe", "name = Clean\nmode = strip\n")
+        try write("copy.recipe", "name = Copy\nmode = fast\nquality = 60\nsuffix = -c\n")
+        try write("web.recipe", "name = Web\nmode = quality\nformat = avif\n")
+        try write("thumb.recipe", "name = Thumb\nmode = fast\nmax-dimension = 64\nsuffix = -t\n")
+
+        let store = RecipeStore.read(directory, inPlaceOnly: true)
+        XCTAssertEqual(store.choices.map(\.label), ["Clean", "Gentle", "Searched"])
+        XCTAssertTrue(store.choices.allSatisfy { $0.preset.writesInPlace })
+        XCTAssertEqual(store.refused.count, 3)
+        XCTAssertTrue(store.refused.allSatisfy { $0.contains("only the full edition") }, "\(store.refused)")
+        XCTAssertEqual(Set(store.refused.map { String($0.prefix { $0 != " " }) }), ["copy.recipe", "web.recipe", "thumb.recipe"])
+
+        let full = RecipeStore.read(directory, inPlaceOnly: false)
+        XCTAssertEqual(full.choices.count, 6)
+        XCTAssertTrue(full.refused.isEmpty)
+    }
+
+    func testImportCopiesAValidRecipeAndReplacesAnEarlierOne() throws {
+        let folder = directory.appendingPathComponent("Recipes", isDirectory: true)
+        try write("gentle.recipe", "name = Gentle\nmode = fast\nquality = 88\n")
+        let source = directory.appendingPathComponent("gentle.recipe")
+
+        XCTAssertEqual(try RecipeStore.importRecipe(source, into: folder, inPlaceOnly: true), "gentle")
+        XCTAssertEqual(RecipeStore.read(folder, inPlaceOnly: true).choices.map(\.preset.fixedQuality), [88])
+
+        try write("gentle.recipe", "name = Gentle\nmode = fast\nquality = 61\n")
+        try RecipeStore.importRecipe(source, into: folder, inPlaceOnly: true)
+        XCTAssertEqual(RecipeStore.read(folder, inPlaceOnly: true).choices.map(\.preset.fixedQuality), [61])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["gentle.recipe"])
+
+        // A copy, not a link to the file that was chosen.
+        try FileManager.default.removeItem(at: source)
+        XCTAssertEqual(RecipeStore.read(folder, inPlaceOnly: true).choices.count, 1)
+    }
+
+    func testImportRefusesWhatTheFolderWouldRefuseAndCopiesNothing() throws {
+        let folder = directory.appendingPathComponent("Recipes", isDirectory: true)
+        try write("broken.recipe", "name = Broken\nmode = fast\nmax-dimention = 9\n")
+        try write("copy.recipe", "name = Copy\nmode = fast\nsuffix = -c\n")
+        try write("email.recipe", "name = Mine\nmode = strip\n")
+        try write("Not An Id.recipe", "name = Odd\nmode = strip\n")
+        try write("notes.txt", "name = Notes\nmode = strip\n")
+        try write("zbig.recipe", "name = Big\nmode = strip\n" + String(repeating: "#", count: 5000))
+
+        let expected = [
+            "broken.recipe": "max-dimention", "copy.recipe": "only the full edition", "email.recipe": "built-in",
+            "Not An Id.recipe": "lower case", "notes.txt": ".recipe", "zbig.recipe": "4096",
+        ]
+        for (name, reason) in expected {
+            XCTAssertThrowsError(
+                try RecipeStore.importRecipe(directory.appendingPathComponent(name), into: folder, inPlaceOnly: true), name
+            ) { error in
+                let message = error.localizedDescription
+                XCTAssertTrue(message.hasPrefix("\(name) was not imported: ") && message.contains(reason), message)
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), "a refused import left something behind")
+
+        // The full edition takes the recipe that writes a copy.
+        XCTAssertEqual(try RecipeStore.importRecipe(directory.appendingPathComponent("copy.recipe"), into: folder, inPlaceOnly: false), "copy")
+    }
+
+    func testImportStopsAtThePickersLimit() throws {
+        let folder = directory.appendingPathComponent("Recipes", isDirectory: true)
+        for number in 1...25 {
+            let name = String(format: "r%02d.recipe", number)
+            try write(name, "name = Recipe \(number)\nmode = strip\n")
+            let file = directory.appendingPathComponent(name)
+            if number <= 24 {
+                try RecipeStore.importRecipe(file, into: folder, inPlaceOnly: true)
+            } else {
+                XCTAssertThrowsError(try RecipeStore.importRecipe(file, into: folder, inPlaceOnly: true)) {
+                    XCTAssertTrue($0.localizedDescription.contains("24"), $0.localizedDescription)
+                }
+            }
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 24)
+        // Replacing one already there is not a twenty-fifth.
+        try RecipeStore.importRecipe(directory.appendingPathComponent("r03.recipe"), into: folder, inPlaceOnly: true)
+    }
+
+    func testRemoveDeletesOnlyTheNamedRecipe() throws {
+        try write("gentle.recipe", "name = Gentle\nmode = fast\nquality = 88\n")
+        try write("clean.recipe", "name = Clean\nmode = strip\n")
+        try write("photo.jpg", "not a recipe")
+
+        try RecipeStore.remove(id: "gentle", from: directory)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), ["clean.recipe", "photo.jpg"])
+
+        // A name that is not a recipe id reaches nothing.
+        try RecipeStore.remove(id: "../clean", from: directory.appendingPathComponent("absent"))
+        try RecipeStore.remove(id: "photo.jpg", from: directory)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), ["clean.recipe", "photo.jpg"])
+        XCTAssertThrowsError(try RecipeStore.remove(id: "gone", from: directory))
+    }
+
     func testAFolderThatIsNotThereHoldsNothing() {
         let (choices, refused) = RecipeStore.read(directory.appendingPathComponent("absent"))
         XCTAssertTrue(choices.isEmpty)

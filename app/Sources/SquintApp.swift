@@ -33,6 +33,7 @@ struct SquintApp: App {
                     .keyboardShortcut("0", modifiers: .command)
                 Divider()
             }
+            RecipeCommands()
             #if !APP_STORE
             CommandGroup(after: .appInfo) {
                 CheckForUpdatesView(updater: updaterController.updater)

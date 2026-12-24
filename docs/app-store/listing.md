@@ -28,6 +28,8 @@ Remove Location Data takes out the GPS position, the camera details and the time
 
 Squint keeps the color profile (a Display P3 photo stays Display P3), the HDR gain map of an iPhone photo, Finder tags and the file's creation date. It works offline: there is no upload, account or analytics code in it.
 
+Your own settings can be saved as a recipe, a short text file with a mode and a quality or a target, imported from the Recipes menu and chosen in the window.
+
 This edition replaces files in place. Copies sized for email and social posts, conversion to AVIF and PNG color reduction are in the full edition, which is free and open source at github.com/mdws-org/squint.
 
 ## Keywords (100 characters at most, comma separated, no words already in the name or subtitle)

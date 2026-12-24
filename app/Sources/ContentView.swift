@@ -158,7 +158,7 @@ struct ContentView: View {
     /// to the other edition.
     private var fullEditionNote: some View {
         HStack(spacing: 4) {
-            Text("Email and social copies, AVIF and lossy PNG are in the free full edition:")
+            Text("Email and social copies, AVIF, lossy PNG and recipes that write a copy are in the free full edition:")
             Link("github.com/mdws-org/squint", destination: Edition.fullEditionURL)
         }
         .font(.callout)

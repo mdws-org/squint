@@ -10,6 +10,10 @@ One file per recipe, named `<id>.recipe`, in Squint's Application Support folder
 - Linux: `$XDG_CONFIG_HOME/squint/recipes/`, or `~/.config/squint/recipes/`
 - Windows: `%APPDATA%\Squint\Recipes\`
 
+The Mac App Store edition keeps its recipes at the same path inside its sandbox container, `~/Library/Containers/net.mdws.squint.appstore/Data/Library/Application Support/Squint/Recipes/`. The Recipes menu reaches it in either edition: Import Recipe copies a chosen file in after checking it, Show Recipes Folder opens the folder in Finder, and Remove Recipe deletes one. A file that fails a check is not copied, and the reason is shown.
+
+The App Store edition uses only a recipe that replaces the file in place, which is one with no `suffix` and `format = jpeg`. The App Sandbox lets it replace a file it was handed and not write a new one beside it, so a recipe with a `suffix` or `format = avif` is refused there with that reason. That edition also writes every PNG losslessly, whatever `png-quality` says.
+
 The id is the file's name without `.recipe`: 1 to 32 characters from `a-z`, `0-9` and `-`, starting with a letter or digit. `squint photo.jpg --recipe <id>` uses it, and the window lists it after the built-in treatments (the first 24, by file name; only plain files are read, not links). `--recipe` also takes a path to a file, which is any argument containing a `/` or ending in `.recipe`. A file named `email.recipe` or `social.recipe` does not replace the built-in of that name; the built-in wins and the file is reported as shadowed.
 
 ## The file
