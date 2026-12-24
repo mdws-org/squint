@@ -2137,14 +2137,18 @@ pub(crate) mod tests {
         (source, start..start + packet.len())
     }
 
-    /// What Photos leaves beside the gain map of an edited HEIC: the camera's
-    /// rendering properties with the time of the edit, and here a place and a
-    /// name planted beside them.
+    /// A gain map's XMP as an editor might leave it: the camera's rendering
+    /// properties, and beside them dates, the editing program, the document's
+    /// identifiers, a place and a name.
     fn edited_heic_gain_map_xmp() -> String {
         IPHONE_GAIN_MAP_XMP.replace(
             "</rdf:Description>",
             "<xmp:MetadataDate xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">2031-02-03T04:05:06-07:00</xmp:MetadataDate>\
              <exif:GPSLatitude xmlns:exif=\"http://ns.adobe.com/exif/1.0/\">51,30.4N</exif:GPSLatitude>\
+             <xmp:CreateDate xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">2030-11-12T13:14:15-07:00</xmp:CreateDate>\
+             <xmp:CreatorTool xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">PLANTED-TOOL 9.9</xmp:CreatorTool>\
+             <xmpMM:DocumentID xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\">xmp.did:0123456789abcdef</xmpMM:DocumentID>\
+             <xmpMM:InstanceID xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\">xmp.iid:fedcba9876543210</xmpMM:InstanceID>\
              <dc:creator xmlns:dc=\"http://purl.org/dc/elements/1.1/\">PLANTED-OWNER</dc:creator></rdf:Description>",
         )
     }
@@ -2168,7 +2172,10 @@ pub(crate) mod tests {
         for (property, value) in rendering_values(IPHONE_GAIN_MAP_XMP) {
             assert!(kept.contains(&format!("<{property}>{value}</{property}>")), "lost {property}: {kept}");
         }
-        for gone in ["MetadataDate", "2031", "GPS", "51,30", "creator", "PLANTED", "exif", "XMP Core"] {
+        for gone in [
+            "MetadataDate", "2031", "CreateDate", "2030", "CreatorTool", "PLANTED", "DocumentID", "xmp.did", "0123456789abcdef",
+            "InstanceID", "xmp.iid", "fedcba9876543210", "xmpMM", "GPS", "51,30", "creator", "exif", "XMP Core",
+        ] {
             assert!(!kept.contains(gone), "kept {gone}: {kept}");
         }
 
@@ -2195,6 +2202,18 @@ pub(crate) mod tests {
         found
     }
 
+    /// An item that was emptied: still `length` bytes, a packet wrapper around
+    /// an `x:xmpmeta` element with nothing inside, and spaces between.
+    fn assert_emptied(item: &[u8], length: usize) {
+        assert_eq!(item.len(), length);
+        let text = std::str::from_utf8(item).expect("UTF-8");
+        let body = text
+            .strip_prefix("<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>")
+            .and_then(|rest| rest.strip_suffix("<?xpacket end=\"w\"?>"))
+            .unwrap_or_else(|| panic!("no packet wrapper: {text}"));
+        assert_eq!(body.trim_end_matches(' '), "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>", "not emptied: {text}");
+    }
+
     /// XMP with no rendering property in it, or with one that cannot be told
     /// from the rest, becomes an empty packet as it always did.
     #[test]
@@ -2202,12 +2221,12 @@ pub(crate) mod tests {
         let located = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
             <rdf:Description rdf:about=\"\" xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" exif:GPSLatitude=\"51,30.4N\"/></rdf:RDF></x:xmpmeta>"
             .to_string();
-        let doubtful = edited_heic_gain_map_xmp().replace("3.500636", "Ben's iPhone");
+        let doubtful = edited_heic_gain_map_xmp().replace("3.500636", "Field Camera");
         assert_ne!(doubtful, edited_heic_gain_map_xmp(), "the camera's packet no longer holds that headroom");
         for packet in [located, doubtful] {
             let (source, at) = heif_with_xmp(packet.as_bytes());
             let (out, _) = strip_heif(&source).expect("a well formed heif");
-            assert_eq!(out[at], empty_xmp(packet.len())[..], "not emptied: {packet}");
+            assert_emptied(&out[at], packet.len());
         }
     }
 
@@ -2229,7 +2248,7 @@ pub(crate) mod tests {
         assert!(rendering_xmp_in_place(terse.as_bytes()).is_none());
         let (source, at) = heif_with_xmp(terse.as_bytes());
         let (out, _) = strip_heif(&source).expect("a well formed heif");
-        assert_eq!(out[at], empty_xmp(terse.len())[..]);
+        assert_emptied(&out[at], terse.len());
     }
 
     #[test]
