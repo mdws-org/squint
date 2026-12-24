@@ -91,6 +91,19 @@ Files are replaced in place. Keep copies until you trust it.
 
 Note that an already-open Get Info window will keep showing camera and location data after a file is processed. Finder caches that panel and does not re-read the file. Close the window and open it again.
 
+### From Shortcuts
+
+Squint adds one action to the Shortcuts app, **Shrink Images**. It takes pictures and PDFs, applies one treatment, and passes the results to the next action. The treatment is chosen in the action: the six above and, in the edition on the releases page, each recipe in the Recipes folder.
+
+The action works on copies. The files it is given are not replaced and nothing is written beside them, so the next action decides where the results go, for example **Save File**. Because nothing is written to the original's folder, the Mac App Store edition offers all six treatments here, including the three its window leaves out.
+
+- A result keeps the name it would have in Finder: `name-email.jpg`, `name.avif`, or the original name for the treatments that replace in place.
+- Shrink and Shrink to a Quality Target accept HEIC, AVIF and WebP here and return a JPEG, since no original is at risk of being overwritten.
+- A file that is already as small as it will go, or has nothing to remove, is passed on unchanged.
+- A file the engine refuses stops the shortcut with the file's name and the reason. So does an AVIF that would be larger than the original.
+- Shrink to a Quality Target and Convert to AVIF search to a score of 80. A recipe uses its own target.
+- Files are processed one at a time.
+
 ## Modes
 
 **Fast** is the default. It encodes once at a fixed quality and evaluates no metric, which matches ImageOptim's speed.

@@ -1,5 +1,4 @@
 import Foundation
-import UniformTypeIdentifiers
 
 /// Runs jobs with a concurrency limit chosen from what the machine can hold.
 ///
@@ -177,19 +176,7 @@ final class JobQueue: ObservableObject {
                 if isIsobmff && preset.writesInPlace && preset.mode != .strip {
                     return .failed(besideOnly)
                 }
-                // Strip is told the file's type so a camera raw can be checked
-                // to still open once stripped.
-                let result = preset.mode == .strip
-                    ? try Engine.strip(input, typeHint: UTType(filenameExtension: url.pathExtension)?.identifier)
-                    : try Engine.optimize(
-                        input,
-                        mode: preset.mode,
-                        format: preset.format,
-                        target: target,
-                        fixedQuality: preset.fixedQuality,
-                        pngMinQuality: preset.pngMinQuality,
-                        maxDimension: preset.maxDimension
-                    )
+                let result = try preset.run(input, pathExtension: url.pathExtension, target: target)
                 let destination = preset.destination(for: url, outputExtension: result.outputExtension)
                 // Compared without regard to case, because the volume very
                 // likely does not regard it either: `Photo.AVIF` converted to
