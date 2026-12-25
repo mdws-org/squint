@@ -93,7 +93,7 @@ Note that an already-open Get Info window will keep showing camera and location 
 
 ### From Shortcuts
 
-Squint adds one action to the Shortcuts app, **Shrink Images**. It takes pictures and PDFs, applies one treatment, and passes the results to the next action. The treatment is chosen in the action: the six above and, in the edition on the releases page, each recipe in the Recipes folder.
+Squint adds one action to the Shortcuts app, **Shrink Images**. It takes pictures and PDFs, applies one treatment, and passes the results to the next action. The treatment is chosen in the action: the six above and each recipe the window lists. In the Mac App Store edition those are the recipes that replace a file in place.
 
 The action works on copies. The files it is given are not replaced and nothing is written beside them, so the next action decides where the results go, for example **Save File**. Because nothing is written to the original's folder, the Mac App Store edition offers all six treatments here, including the three its window leaves out.
 

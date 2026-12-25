@@ -53,12 +53,17 @@ final class ShortcutsActionTests: XCTestCase {
         )
     }
 
-    func testTheStoreEditionOffersNoRecipeEvenWithOneInTheFolder() throws {
+    func testTheStoreEditionOffersOnlyTheRecipesThatReplaceAFileInPlace() throws {
         try Data("name = Thumb\nmode = fast\nquality = 40\nmax-dimension = 32\nsuffix = -thumb\n".utf8)
             .write(to: directory.appendingPathComponent("thumb.recipe"))
+        try Data("name = Small\nmode = fast\nquality = 40\n".utf8)
+            .write(to: directory.appendingPathComponent("small.recipe"))
 
-        XCTAssertEqual(ShortcutTreatment.choices(recipesIn: directory, store: false).count, 7)
-        XCTAssertFalse(ShortcutTreatment.choices(recipesIn: directory, store: true).contains { $0.isRecipe })
+        let full = ShortcutTreatment.choices(recipesIn: directory, store: false).filter(\.isRecipe).map(\.id)
+        let store = ShortcutTreatment.choices(recipesIn: directory, store: true).filter(\.isRecipe).map(\.id)
+
+        XCTAssertEqual(full.sorted(), ["recipe:small", "recipe:thumb"])
+        XCTAssertEqual(store, ["recipe:small"])
     }
 
     func testARecipeInTheFolderIsOfferedAfterTheBuiltIns() throws {

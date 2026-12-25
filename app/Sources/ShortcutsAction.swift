@@ -30,10 +30,11 @@ enum ShortcutTreatment {
     static let builtIn = WindowChoice.builtIn(store: false)
 
     /// Every treatment the action offers: the six built in, then the recipes
-    /// in `folder`. The store edition has no recipes folder to read.
+    /// in `folder` that the edition's window lists. The store edition's are
+    /// the ones that replace a file in place.
     static func choices(recipesIn folder: URL? = RecipeStore.folder, store: Bool = Edition.isStore) -> [WindowChoice] {
-        guard !store, let folder else { return builtIn }
-        return builtIn + RecipeStore.read(folder).choices
+        guard let folder else { return builtIn }
+        return builtIn + RecipeStore.read(folder, inPlaceOnly: store).choices
     }
 
     /// The name a treatment goes by in Shortcuts: the Finder entry's, without
