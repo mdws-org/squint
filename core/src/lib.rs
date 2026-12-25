@@ -2272,14 +2272,14 @@ mod tests {
     /// and attaches the map once, to the encode it chose. That is sound for
     /// AVIF because the system writes the same picture with a map as without
     /// one, which this holds it to: the file written keeps the map, scores
-    /// what the run reports, and meets the target. The qualities and scores
-    /// expected were recorded from the search as it ran before a JPEG's probes
-    /// carried the map, on macOS 27.3.
+    /// what the run reports, and meets the target. No quality or score is
+    /// pinned, because the system's AVIF encoder differs between macOS
+    /// versions.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_quality_search_to_avif_on_an_hdr_jpeg_scores_the_file_it_writes() {
         let reference = Source::open(HDR_JPEG, None).expect("the fixture opens").image;
-        for (target, recorded_quality, recorded_score) in [(72.0, 79.0, 73.769), (80.0, 85.0, 80.089)] {
+        for target in [72.0, 80.0] {
             let out = optimize_as(HDR_JPEG, OutputFormat::Avif, Mode::Quality, target, 75.0, None, 6, None)
                 .unwrap_or_else(|e| panic!("target {target}: {e}"));
             assert_eq!(out.hdr, Hdr::Preserved);
@@ -2291,10 +2291,6 @@ mod tests {
             let reported = out.score.expect("a quality search reports a score");
             assert!((measured - reported).abs() < 1e-6, "target {target}: reported {reported}, the file scores {measured}");
             assert!(measured >= target, "target {target}: the file scores {measured}");
-
-            let quality = out.quality.expect("a quality search reports a quality");
-            assert!((quality - recorded_quality).abs() < 0.01, "target {target}: quality {quality}");
-            assert!((reported - recorded_score).abs() < 0.05, "target {target}: score {reported}");
         }
     }
 
