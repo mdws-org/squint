@@ -117,13 +117,21 @@ fn decode_limited(bytes: &[u8]) -> Result<image::DynamicImage, Error> {
         return Err(Error::TooLarge { width: width as usize, height: height as usize });
     }
 
+    if png::has_ragged_palette(bytes) {
+        return Err(Error::Decode("the PNG's palette is not a whole number of colours".into()));
+    }
+
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| Error::Decode(e.to_string()))?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     reader.limits(limits);
-    reader.decode().map_err(|e| Error::Decode(e.to_string()))
+    // A decoder that panics on a malformed file has refused it; the caller
+    // gets an error like any other refusal.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.decode()))
+        .map_err(|_| Error::Decode("the decoder stopped on a malformed file".into()))?
+        .map_err(|e| Error::Decode(e.to_string()))
 }
 
 #[derive(Debug)]
