@@ -15,6 +15,17 @@ It found a real defect during development: a first implementation of Strip mode
 copied everything from the start-of-scan marker to the end of the file, and XMP
 survived, because Apple writes trailing data past the end-of-image marker.
 
+## HDR comparison
+
+`hdrcmp.swift` compares two files as the system shows them on an HDR display. It decodes each to HDR through Image I/O, turns it upright by its orientation tag, draws it 256 pixels on the long side into a float buffer, and prints each file's headroom and peak, the mean difference, and the mean difference among samples brighter than white.
+
+```
+swiftc -O tools/hdrcmp.swift -o hdrcmp
+./hdrcmp original.heic processed.heic
+```
+
+It also prints the difference against the second file mirrored left to right. That control should be large: a figure near the real one means the picture is symmetric, or the comparison is not looking at the picture. All eight orientations are turned, the four mirrored ones included, so a stripped file whose tag was kept or applied compares equal to its original either way. Checked against Image I/O's own upright thumbnail of one picture written with each tag: the difference is at most 0.0006 for all eight, with the control between 0.084 and 0.097.
+
 ## Corpus tools
 
 Three scripts generate malformed inputs and run them through every engine mode. CI runs them on synthetic seeds; a pre-release run uses real photographs kept outside the repository.

@@ -91,6 +91,19 @@ Files are replaced in place. Keep copies until you trust it.
 
 Note that an already-open Get Info window will keep showing camera and location data after a file is processed. Finder caches that panel and does not re-read the file. Close the window and open it again.
 
+### From Shortcuts
+
+Squint adds one action to the Shortcuts app, **Shrink Images**. It takes pictures and PDFs, applies one treatment, and passes the results to the next action. The treatment is chosen in the action: the six above and, in the edition on the releases page, each recipe in the Recipes folder.
+
+The action works on copies. The files it is given are not replaced and nothing is written beside them, so the next action decides where the results go, for example **Save File**. Because nothing is written to the original's folder, the Mac App Store edition offers all six treatments here, including the three its window leaves out.
+
+- A result keeps the name it would have in Finder: `name-email.jpg`, `name.avif`, or the original name for the treatments that replace in place.
+- Shrink and Shrink to a Quality Target accept HEIC, AVIF and WebP here and return a JPEG, since no original is at risk of being overwritten.
+- A file that is already as small as it will go, or has nothing to remove, is passed on unchanged.
+- A file the engine refuses stops the shortcut with the file's name and the reason. So does an AVIF that would be larger than the original.
+- Shrink to a Quality Target and Convert to AVIF search to a score of 80. A recipe uses its own target.
+- Files are processed one at a time.
+
 ## Modes
 
 **Fast** is the default. It encodes once at a fixed quality and evaluates no metric, which matches ImageOptim's speed.
@@ -137,9 +150,13 @@ One trap is worth naming. A tag's declared size cannot be trusted to stay inside
 
 A camera raw is a TIFF as well, and what names the camera is also what tells a raw developer how to read the sensor: the Make, the Model and the maker note decide which decoder applies. Stripped of them, the pixels are intact and nothing develops them. 0.9.6 stripped one sample of each of 325 camera models other than DNGs; of the 318 whose originals LibRaw could read, it read the same sensor data back from 56 copies, different data from 153, and nothing from 109. A stripped raw is now opened again before it is written. On macOS it is opened as the kind of raw its extension names, and when the original opened and the copy does not, the file is left as it was and the message says why. A raw that macOS does not open as a raw cannot be checked that way, and neither can any raw on Linux, so a file recognised as a camera raw, by a page of sensor samples or a maker's signature, is refused there unless it is a DNG. DNG puts everything a developer needs in tags of its own, and those files strip as before: all 143 that LibRaw could read came back with the same sensor data. Converting a raw to DNG gives a file Strip can clean.
 
+An iPhone's ProRAW is a DNG, and Strip takes the maker note and every XMP packet out of it, the ones beside its semantic mattes included. Apple's maker note holds identifiers for the photograph and the burst it belongs to beside the two headroom values, and a DNG is developed from its own tags, so nothing in it is carried. The mattes keep their pixels and the DNG tags that name them. On three ProRAW files, the original and the stripped copy decoded to HDR through Image I/O with the same headroom and peak, and a mean difference of at most 0.0016.
+
 Two more things sit outside the tags. Samsung's phones append a trailer after a DNG that no directory names, holding the capture time to the millisecond and the mobile network's country code; it is overwritten whole, and a trailer that cannot be read leaves the file refused. Kodak's DCS cameras keep a directory of their own with the capture time, a GPS string and the original file name; it goes whole, like the Exif directory.
 
 A HEIC is a tree of boxes rather than a stream of segments, and its EXIF and XMP sit in the same blob as the coded picture, addressed by absolute offsets. Cutting them out would move every byte after them and invalidate every one of those offsets, so their contents are overwritten where they lie instead. The file keeps a few kilobytes of dead space and loses what it was asked to lose. XMP or QuickTime metadata held in boxes inside the file's `meta` (`xml `, `bxml`, `keys`, `ilst`, `udta`) becomes `free` boxes of the same size, and the name each item carries in `iinf`, which a writer can fill with a file name, is cleared. Measured on a 4032x3024 photograph: 3,417 bytes destroyed across two items, the colour profile and HDR headroom intact, and the picture byte-identical everywhere else.
+
+An XMP item is judged by what it holds. One holding only the properties an auxiliary image is rendered by, which is what an iPhone writes beside a gain map or a segmentation matte, is left as it is. One holding those and more, as a gain map's does after an edit in Photos, is written again in the same space from the rendering properties alone, each with the number it had. Any other XMP item becomes an empty packet, and so does one whose rendering properties cannot be told from the rest or whose rewrite would not fit in the item.
 
 ImageIO looks like it should do this and does not. `CGImageDestinationCopyImageSource`, asked to exclude GPS and XMP, works on a JPEG and on a HEIC returns success having changed nothing — the GPS, EXIF and maker note all survive a copy that reports itself as having excluded them. That is why this is done by hand.
 
@@ -268,6 +285,15 @@ The same harness is built for Linux (x86-64 and arm64) and Windows (x86-64) and 
 ```
 sha256sum -c squint-cli-SHA256SUMS.txt --ignore-missing
 ```
+
+There is also a package for the systems below. Each installs the same binary as the archive, as `squint`. The `.deb` is attached to releases after 1.0.0:
+
+| System | Command |
+|---|---|
+| Debian 12 or later, Ubuntu 22.04 or later | download `squint-cli_<version>_amd64.deb` or `_arm64.deb` from the release, then `sudo apt install ./squint-cli_<version>_amd64.deb` |
+| Linux with Homebrew | `brew install mdws-org/tap/squint-cli` |
+
+The Linux binary is linked against glibc 2.35, so it does not run on Debian 11, RHEL 9 or anything older. The Windows binary needs the Visual C++ runtime. On a Mac, `brew install mdws-org/tap/squint` installs the application, and `squint-cli` is not offered there.
 
 These builds are not signed. Windows SmartScreen will say so the first time the program runs, and nothing but the sum ties the file to this repository. They are command-line only: there is no window and nothing in a file manager's menu.
 

@@ -1,0 +1,32 @@
+{
+    "version": "1.0.0",
+    "description": "Image optimizer that targets perceived quality (command-line tool)",
+    "homepage": "https://github.com/mdws-org/squint",
+    "license": "GPL-3.0-or-later",
+    "notes": "This build is not signed. It handles JPEG, PNG, WebP, GIF, TIFF, SVG and PDF. A HEIC or an AVIF can have its metadata stripped; decoding or writing one needs the Mac application.",
+    "suggest": {
+        "vcredist": "extras/vcredist2022"
+    },
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/mdws-org/squint/releases/download/v1.0.0/squint-cli-1.0.0-windows-x86_64.zip",
+            "hash": "948ef87391a90866b852bbe365ae7ff26f2ba210c6763779e6e9650a56239563",
+            "extract_dir": "squint-cli-1.0.0-windows-x86_64"
+        }
+    },
+    "bin": "squint.exe",
+    "checkver": {
+        "github": "https://github.com/mdws-org/squint"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/mdws-org/squint/releases/download/v$version/squint-cli-$version-windows-x86_64.zip",
+                "extract_dir": "squint-cli-$version-windows-x86_64"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/squint-cli-SHA256SUMS.txt"
+        }
+    }
+}

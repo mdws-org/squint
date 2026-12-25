@@ -24,7 +24,7 @@ final class RecipeStore: ObservableObject {
 
     /// `~/Library/Application Support/Squint/Recipes`, the folder
     /// `squint --recipe <id>` reads.
-    static var folder: URL? {
+    nonisolated static var folder: URL? {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
             .appendingPathComponent("Squint", isDirectory: true)
             .appendingPathComponent("Recipes", isDirectory: true)

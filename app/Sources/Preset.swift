@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 /// A named destination: everything the engine needs to know, decided in advance.
 ///
@@ -78,6 +79,27 @@ struct Preset {
     /// The engine's built-in `social` recipe, as `email` is.
     static let social = Engine.builtInRecipe(SQUINT_RECIPE_SOCIAL).map(Preset.init(recipe:))
         ?? Preset(mode: .fast, maxDimension: 1440, suffix: "-social", format: .jpeg)
+
+    /// The engine's result for one file's bytes under this preset.
+    ///
+    /// The one place a preset becomes an engine call, so the queue and the
+    /// Shortcuts action cannot come to treat the same file differently.
+    /// Strip is told the file's type, as macOS gives it for the extension, so
+    /// a camera raw can be checked to still open once stripped.
+    func run(_ input: Data, pathExtension: String, target: Double) throws -> Engine.Result {
+        if mode == .strip {
+            return try Engine.strip(input, typeHint: UTType(filenameExtension: pathExtension)?.identifier)
+        }
+        return try Engine.optimize(
+            input,
+            mode: mode,
+            format: format,
+            target: target,
+            fixedQuality: fixedQuality,
+            pngMinQuality: pngMinQuality,
+            maxDimension: maxDimension
+        )
+    }
 
     /// Where this preset's output goes for a given input.
     ///
