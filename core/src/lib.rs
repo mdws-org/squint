@@ -630,12 +630,29 @@ pub fn search_as(
     original_bytes: SizeToBeat,
     icc: Option<&[u8]>,
 ) -> Result<SearchResult, Error> {
+    search_files(format, reference, target, max_probes, original_bytes, |q| format.encode(reference, q, icc))
+}
+
+/// The search behind `search_as`, over files `encode` writes at a quality.
+///
+/// Each file is read back as `format` and scored against `reference`, and its
+/// whole length is the size that counts. So a caller whose encode carries
+/// more than the picture, a gain map beside it, is searched on the file it
+/// will hand back and not on a stand-in for it.
+fn search_files(
+    format: OutputFormat,
+    reference: &Image,
+    target: f64,
+    max_probes: usize,
+    original_bytes: SizeToBeat,
+    mut encode: impl FnMut(f32) -> Result<Vec<u8>, Error>,
+) -> Result<SearchResult, Error> {
     if reference.shorter_side() < MIN_PERCEPTUAL_DIM {
         return Err(Error::TooSmall { shorter_side: reference.shorter_side() });
     }
 
     let (probes, best) = find_quality(format.predict_quality(target), target, max_probes, |q| {
-        let data = format.encode(reference, q, icc)?;
+        let data = encode(q)?;
         let decoded = format.decode_back(&data)?;
         Ok((score(reference, &decoded)?, data.len(), data))
     })?;
@@ -1378,9 +1395,14 @@ struct HdrSource<'a> {
 /// The system encoder writes the whole file and copies the map across from the
 /// source, as `imageio::encode_jpeg_with_gain_map` explains. The map is laid out
 /// the way the source's pixels were, so a JPEG is turned back to that layout
-/// and the orientation is written as a tag rather than applied. The search runs on
-/// the picture without the map, which does not change it, and the map is
-/// attached once to the encode that was chosen.
+/// and the orientation is written as a tag rather than applied.
+///
+/// A JPEG is searched with the map attached to every probe, because the system
+/// writes a different picture beside a map than it writes alone
+/// (`imageio::encode_jpeg_with`), and the probe chosen is the file returned.
+/// An AVIF is searched without the map and has it attached once, to the encode
+/// chosen: there the picture beside the map was measured identical, sample for
+/// sample, to the one written alone.
 #[cfg(target_os = "macos")]
 #[expect(clippy::too_many_arguments, reason = "the search settings optimize_as received, passed through unchanged")]
 fn hdr_kept(
@@ -1406,14 +1428,35 @@ fn hdr_kept(
         Image { pixels, width, height }
     };
 
+    let kept = |data, quality, score, probes| Optimized {
+        data,
+        probes,
+        score,
+        quality: Some(quality),
+        hdr: Hdr::Preserved,
+        quantized: false,
+        original_bytes: source.bytes.len(),
+        converted_from: None,
+        attachments: 0,
+        scripts: 0,
+        quality_fallback: false,
+    };
+
     let (quality, score, probes) = match mode {
-        Mode::Quality => {
-            // The ceiling is JPEG's; AVIF was measured past it.
-            if !avif && target > JPEG_SCORE_CEILING {
+        Mode::Quality if !avif => {
+            if target > JPEG_SCORE_CEILING {
                 return Err(Error::Unreachable { best_score: JPEG_SCORE_CEILING });
             }
-            let searched = if avif { OutputFormat::Avif } else { OutputFormat::JpegSystem };
-            let r = search_as(searched, &laid, target, max_probes, size_to_beat, icc)?;
+            let map = imageio::gain_map_for_jpeg(source.bytes)?;
+            let orientation = source.orientation.max(1);
+            let r = search_files(OutputFormat::JpegSystem, &laid, target, max_probes, size_to_beat, |q| {
+                imageio::encode_jpeg_with(&laid, q, icc, orientation, &map)
+            })?;
+            return Ok(kept(r.data, r.chosen.quality, Some(r.chosen.score), r.probes));
+        }
+        Mode::Quality => {
+            // No ceiling is applied: AVIF was measured past JPEG's.
+            let r = search_as(OutputFormat::Avif, &laid, target, max_probes, size_to_beat, icc)?;
             (r.chosen.quality, Some(r.chosen.score), r.probes)
         }
         // AVIF is written by the system encoder with or without a map, so the
@@ -1435,19 +1478,7 @@ fn hdr_kept(
             return Err(Error::NoSmallerResult { best_bytes: data.len(), original_bytes: limit });
         }
     }
-    Ok(Optimized {
-        data,
-        probes,
-        score,
-        quality: Some(quality),
-        hdr: Hdr::Preserved,
-        quantized: false,
-        original_bytes: source.bytes.len(),
-        converted_from: None,
-        attachments: 0,
-        scripts: 0,
-        quality_fallback: false,
-    })
+    Ok(kept(data, quality, score, probes))
 }
 
 #[cfg(test)]
@@ -2211,6 +2242,64 @@ mod tests {
 
     fn holds(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// A 640x480 picture drawn from arithmetic, written by Image I/O as a
+    /// JPEG with a gain map (`tools/make-hdr-fixture.swift`).
+    #[cfg(target_os = "macos")]
+    const HDR_JPEG: &[u8] = include_bytes!("../tests/fixtures/hdr-gain-map.jpg");
+
+    /// The score a quality search reports for a photograph that keeps its gain
+    /// map is the score of the file it wrote, which meets the target, and the
+    /// size it reports is that file's. The system writes a different picture
+    /// beside a map than it writes alone, so a search that measured the
+    /// picture alone reported a score the file did not have.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_quality_search_on_an_hdr_jpeg_measures_the_file_it_writes() {
+        let reference = Source::open(HDR_JPEG, None).expect("the fixture opens").image;
+        for target in [72.0, 80.0, 88.0] {
+            let out = optimize(HDR_JPEG, Mode::Quality, target, 75.0, None, 6, None)
+                .unwrap_or_else(|e| panic!("target {target}: {e}"));
+            assert_eq!(out.hdr, Hdr::Preserved);
+            assert!(gainmap::extract(&out.data).is_some_and(|found| found.has_gain_map), "the map is gone");
+            assert!(out.data.len() < HDR_JPEG.len());
+
+            let written = Image::decode(&out.data).expect("the result decodes");
+            let measured = score(&reference, &written).expect("the result scores");
+            let reported = out.score.expect("a quality search reports a score");
+            assert!((measured - reported).abs() < 1e-6, "target {target}: reported {reported}, the file scores {measured}");
+            assert!(measured >= target, "target {target}: the file scores {measured}");
+
+            let chosen = out.probes.iter().find(|p| Some(p.quality) == out.quality).expect("the chosen probe is listed");
+            assert_eq!(chosen.bytes, out.data.len(), "the chosen probe is not the file returned");
+        }
+    }
+
+    /// A quality search to AVIF still measures the picture without its map
+    /// and attaches the map once, to the encode it chose. That is sound for
+    /// AVIF because the system writes the same picture with a map as without
+    /// one, which this holds it to: the file written keeps the map, scores
+    /// what the run reports, and meets the target. No quality or score is
+    /// pinned, because the system's AVIF encoder differs between macOS
+    /// versions.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_quality_search_to_avif_on_an_hdr_jpeg_scores_the_file_it_writes() {
+        let reference = Source::open(HDR_JPEG, None).expect("the fixture opens").image;
+        for target in [72.0, 80.0] {
+            let out = optimize_as(HDR_JPEG, OutputFormat::Avif, Mode::Quality, target, 75.0, None, 6, None)
+                .unwrap_or_else(|e| panic!("target {target}: {e}"));
+            assert_eq!(out.hdr, Hdr::Preserved);
+
+            let decoded = Source::open(&out.data, None).expect("the result decodes");
+            assert!(decoded.has_gain_map, "the map is gone");
+            let written = decoded.image;
+            let measured = score(&reference, &written).expect("the result scores");
+            let reported = out.score.expect("a quality search reports a score");
+            assert!((measured - reported).abs() < 1e-6, "target {target}: reported {reported}, the file scores {measured}");
+            assert!(measured >= target, "target {target}: the file scores {measured}");
+        }
     }
 
     #[test]

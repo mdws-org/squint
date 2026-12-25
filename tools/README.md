@@ -46,6 +46,15 @@ Exit codes: 0 clean, 1 dangerous runs, 2 the harness itself failed (no executabl
 
 Verified by substitution: a stand-in engine that writes a black JPEG for every input scores 199 dangerous runs on a 61-file corpus, every control included.
 
+## HDR fixture
+
+`make-hdr-fixture.swift` writes `core/tests/fixtures/hdr-gain-map.jpg`, the 640x480 JPEG with a gain map that the engine's quality-search test reads. The picture is drawn from arithmetic (ramps, a grid, a bright ellipse lifted to four times white, fixed noise), so it is nobody's photograph. It needs macOS 15 or later, and a different system version may write different bytes.
+
+```
+swiftc -O tools/make-hdr-fixture.swift -o make-hdr-fixture
+./make-hdr-fixture core/tests/fixtures/hdr-gain-map.jpg
+```
+
 ## Audit repro files
 
 `audit-2026-11-06.py` writes one repro file per finding of the 2026-11-06 audit (`docs/audits/2026-11-06.md`) and judges an engine's output on them with tools other than squint: `exiftool -a -G1 -u`, Image I/O through `imageio-probe.swift`, and a byte scan with every Flate stream of a PDF inflated.
