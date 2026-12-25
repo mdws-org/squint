@@ -22,6 +22,8 @@ final class RecipeTests: XCTestCase {
         try await waitForRunToEnd()
         JobQueue.shared.clear()
         try FileManager.default.removeItem(at: directory)
+        // Back to this edition's own folder, for whichever test runs next.
+        await RecipeStore.shared.reload()
     }
 
     func testEmailAndSocialAreTheEnginesRecipeFiles() throws {
@@ -29,15 +31,16 @@ final class RecipeTests: XCTestCase {
         XCTAssertEqual(email.name, "Email")
         XCTAssertEqual(email.maxDimension, 2048)
         XCTAssertEqual(email.suffix, "-email")
+        XCTAssertEqual(email.mode, .fast)
+        // The window's sentence is written in Swift and the recipe's in the
+        // engine's file: the two must say the same thing.
         XCTAssertEqual(email.summary, WindowChoice.email.summary)
-        XCTAssertEqual(Preset.email.maxDimension, 2048)
-        XCTAssertEqual(Preset.email.suffix, "-email")
-        XCTAssertEqual(Preset.email.mode, .fast)
 
         let social = try XCTUnwrap(Engine.builtInRecipe(SQUINT_RECIPE_SOCIAL))
+        XCTAssertEqual(social.name, "Social")
+        XCTAssertEqual(social.maxDimension, 1440)
+        XCTAssertEqual(social.suffix, "-social")
         XCTAssertEqual(social.summary, WindowChoice.social.summary)
-        XCTAssertEqual(Preset.social.maxDimension, 1440)
-        XCTAssertEqual(Preset.social.suffix, "-social")
         XCTAssertNil(Engine.builtInRecipe(2))
     }
 
@@ -118,17 +121,49 @@ final class RecipeTests: XCTestCase {
         try write("copy.recipe", "name = Copy\nmode = fast\nquality = 60\nsuffix = -c\n")
         try write("web.recipe", "name = Web\nmode = quality\nformat = avif\n")
         try write("thumb.recipe", "name = Thumb\nmode = fast\nmax-dimension = 64\nsuffix = -t\n")
+        // `format = jpeg` said aloud is the same recipe as `format` left out,
+        // and a PNG setting does not make a recipe write a copy.
+        try write("plain.recipe", "name = Plain\nmode = fast\nformat = jpeg\nquality = 70\n")
+        try write("flat.recipe", "name = Flat\nmode = fast\npng-quality = 40\n")
 
         let store = RecipeStore.read(directory, inPlaceOnly: true)
-        XCTAssertEqual(store.choices.map(\.label), ["Clean", "Gentle", "Searched"])
-        XCTAssertTrue(store.choices.allSatisfy { $0.preset.writesInPlace })
+        XCTAssertEqual(store.choices.map(\.label), ["Clean", "Flat", "Gentle", "Plain", "Searched"])
+        XCTAssertEqual(store.choices.first { $0.label == "Flat" }?.preset.pngMinQuality, 40)
         XCTAssertEqual(store.refused.count, 3)
         XCTAssertTrue(store.refused.allSatisfy { $0.contains("only the full edition") }, "\(store.refused)")
         XCTAssertEqual(Set(store.refused.map { String($0.prefix { $0 != " " }) }), ["copy.recipe", "web.recipe", "thumb.recipe"])
 
         let full = RecipeStore.read(directory, inPlaceOnly: false)
-        XCTAssertEqual(full.choices.count, 6)
+        XCTAssertEqual(full.choices.map(\.label), ["Clean", "Copy", "Flat", "Gentle", "Plain", "Searched", "Thumb", "Web"])
         XCTAssertTrue(full.refused.isEmpty)
+    }
+
+    func testTheStoreEditionsWindowListsTheInPlaceRecipesInItsFolder() async throws {
+        try write("gentle.recipe", "name = Gentle\nmode = fast\nquality = 88\n")
+        try write("copy.recipe", "name = Copy\nmode = fast\nquality = 60\nsuffix = -c\n")
+
+        await RecipeStore.shared.reload(from: directory, inPlaceOnly: true)
+        XCTAssertEqual(RecipeStore.shared.choices.map(\.label), ["Gentle"])
+        XCTAssertEqual(RecipeStore.shared.refused.count, 1)
+        XCTAssertTrue(RecipeStore.shared.refused.first?.hasPrefix("copy.recipe was not used: ") == true)
+
+        await RecipeStore.shared.reload(from: directory, inPlaceOnly: false)
+        XCTAssertEqual(RecipeStore.shared.choices.map(\.label), ["Copy", "Gentle"])
+        XCTAssertTrue(RecipeStore.shared.refused.isEmpty)
+    }
+
+    func testEmailAndSocialAreOfferedOnlyOutsideTheStoreEdition() throws {
+        // A file cannot bring either name into the store edition's picker.
+        try write("email.recipe", "name = Email\nmode = fast\nquality = 80\n")
+        try write("social.recipe", "name = Social\nmode = fast\nquality = 80\n")
+        try write("gentle.recipe", "name = Gentle\nmode = fast\nquality = 88\n")
+
+        let store = WindowChoice.builtIn(store: true) + RecipeStore.read(directory, inPlaceOnly: true).choices
+        XCTAssertEqual(store.map(\.id), ["shrink", "quality", "strip", "recipe:gentle"])
+        XCTAssertEqual(store.map(\.label), ["Shrink", "Quality", "Strip", "Gentle"])
+
+        let full = WindowChoice.builtIn(store: false) + RecipeStore.read(directory, inPlaceOnly: false).choices
+        XCTAssertEqual(full.map(\.id), ["shrink", "email", "social", "quality", "avif", "strip", "recipe:gentle"])
     }
 
     func testImportCopiesAValidRecipeAndReplacesAnEarlierOne() throws {
@@ -176,6 +211,27 @@ final class RecipeTests: XCTestCase {
         XCTAssertEqual(try RecipeStore.importRecipe(directory.appendingPathComponent("copy.recipe"), into: folder, inPlaceOnly: false), "copy")
     }
 
+    func testARefusedImportLeavesAFolderThatIsThereAsItWas() throws {
+        let folder = directory.appendingPathComponent("Recipes", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let kept = Data("name = Gentle\nmode = fast\nquality = 88\n".utf8)
+        try kept.write(to: folder.appendingPathComponent("gentle.recipe"))
+        try Data("a note".utf8).write(to: folder.appendingPathComponent("notes.txt"))
+
+        // One of the same name as a recipe already there, and one new name.
+        try write("gentle.recipe", "name = Gentle\nmode = fast\nqualty = 61\n")
+        try write("copy.recipe", "name = Copy\nmode = fast\nsuffix = -c\n")
+        for name in ["gentle.recipe", "copy.recipe"] {
+            XCTAssertThrowsError(
+                try RecipeStore.importRecipe(directory.appendingPathComponent(name), into: folder, inPlaceOnly: true), name
+            )
+        }
+
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), ["gentle.recipe", "notes.txt"])
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("gentle.recipe")), kept)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("notes.txt")), Data("a note".utf8))
+    }
+
     func testImportStopsAtThePickersLimit() throws {
         let folder = directory.appendingPathComponent("Recipes", isDirectory: true)
         for number in 1...25 {
@@ -207,7 +263,24 @@ final class RecipeTests: XCTestCase {
         try RecipeStore.remove(id: "../clean", from: directory.appendingPathComponent("absent"))
         try RecipeStore.remove(id: "photo.jpg", from: directory)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), ["clean.recipe", "photo.jpg"])
-        XCTAssertThrowsError(try RecipeStore.remove(id: "gone", from: directory))
+    }
+
+    func testRemovingARecipeThatIsAlreadyGoneIsNotAnError() throws {
+        try write("clean.recipe", "name = Clean\nmode = strip\n")
+
+        XCTAssertNoThrow(try RecipeStore.remove(id: "gone", from: directory))
+        XCTAssertNoThrow(try RecipeStore.remove(id: "gone", from: directory.appendingPathComponent("absent")))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["clean.recipe"])
+    }
+
+    func testARecipeThatCannotBeDeletedIsAnError() throws {
+        try write("clean.recipe", "name = Clean\nmode = strip\n")
+        // A folder that may not be written to: the file is there and stays.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path) }
+
+        XCTAssertThrowsError(try RecipeStore.remove(id: "clean", from: directory))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["clean.recipe"])
     }
 
     func testAFolderThatIsNotThereHoldsNothing() {

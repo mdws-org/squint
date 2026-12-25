@@ -5,7 +5,10 @@ import Foundation
 ///
 /// The store edition's folder is the same path inside its sandbox container.
 /// The sandbox grants the file it was handed and not the folder around it, so
-/// that edition uses only the recipes that replace a file in place.
+/// that edition uses only the recipes that replace a file in place: no
+/// `suffix`, and `format` left out or `jpeg`. `jpeg` is the format's default
+/// and means every file stays the kind it was, a PNG a PNG and a PDF a PDF,
+/// so a recipe with `png-quality` is one of them.
 ///
 /// Read again each time the application comes forward, so that a file saved in
 /// an editor is in the picker by the time the window is looked at.
@@ -28,7 +31,7 @@ final class RecipeStore: ObservableObject {
 
     /// `~/Library/Application Support/Squint/Recipes`, the folder
     /// `squint --recipe <id>` reads.
-    static var folder: URL? {
+    nonisolated static var folder: URL? {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
             .appendingPathComponent("Squint", isDirectory: true)
             .appendingPathComponent("Recipes", isDirectory: true)
@@ -38,9 +41,14 @@ final class RecipeStore: ObservableObject {
 
     /// Read the folder again, off the main thread: a folder on a slow volume
     /// must not hold the window.
-    func reload() async {
-        guard let folder = Self.folder else { return }
-        let read = await Task.detached(priority: .userInitiated) { Self.read(folder) }.value
+    ///
+    /// The folder and the edition's rule are parameters so that the store
+    /// edition's reading can be run from the full edition's tests.
+    func reload(from folder: URL? = RecipeStore.folder, inPlaceOnly: Bool = Edition.isStore) async {
+        guard let folder else { return }
+        let read = await Task.detached(priority: .userInitiated) {
+            Self.read(folder, inPlaceOnly: inPlaceOnly)
+        }.value
         (choices, refused) = read
     }
 
@@ -121,9 +129,18 @@ final class RecipeStore: ObservableObject {
 
     /// Remove a recipe's file from the folder. Only a name that is a recipe
     /// id is acted on, so nothing outside the folder can be named.
+    ///
+    /// Having nothing to remove is not an error: the menu lists what the
+    /// folder held when it was last read, and a recipe deleted in Finder
+    /// since then is already as gone as was asked. A file that is there and
+    /// cannot be deleted is an error.
     nonisolated static func remove(id: String, from folder: URL) throws {
         guard isRecipeIDForRemoval(id) else { return }
-        try FileManager.default.removeItem(at: folder.appendingPathComponent(id + ".recipe"))
+        do {
+            try FileManager.default.removeItem(at: folder.appendingPathComponent(id + ".recipe"))
+        } catch CocoaError.fileNoSuchFile {
+            return
+        }
     }
 
     private nonisolated static func isRecipeIDForRemoval(_ id: String) -> Bool {
