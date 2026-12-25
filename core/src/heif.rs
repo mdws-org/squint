@@ -401,8 +401,9 @@ pub fn is_complete(bytes: &[u8]) -> bool {
 ///   8.00 of headroom before and 3.48 after they were removed.
 /// - A `mime` item holding XMP is kept unchanged when every property in it is
 ///   one an Apple auxiliary image renders by (the HDR gain map's version and
-///   headroom, a segmentation matte's version) and is replaced with an empty
-///   packet otherwise.
+///   headroom, a segmentation matte's version). One holding those and more,
+///   as a gain map's does after an edit in Photos, is written again from the
+///   rendering properties alone. Any other becomes an empty packet.
 /// - Any other `mime` item is zeroed, as before.
 ///
 /// A metadata item this cannot locate in place, or whose bytes overlap the
@@ -466,7 +467,7 @@ pub fn strip_heif(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                 if xmp_is_rendering_only(&old) {
                     continue;
                 }
-                empty_xmp(old.len())
+                rendering_xmp_in_place(&old).unwrap_or_else(|| empty_xmp(old.len()))
             }
             _ => vec![0; old.len()],
         };
@@ -1231,6 +1232,21 @@ pub(crate) fn rendering_only_xmp(packet: &[u8]) -> Option<Vec<u8>> {
     }
     out.push_str("  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n");
     xmp_is_rendering_only(out.as_bytes()).then(|| out.into_bytes())
+}
+
+/// The rendering properties of `packet` as a packet of the same length, for an
+/// item that is overwritten where it lies.
+///
+/// `None` when `rendering_only_xmp` will not rewrite the packet, which
+/// includes a packet with no rendering property in it, or when the rewrite is
+/// longer than the item.
+fn rendering_xmp_in_place(packet: &[u8]) -> Option<Vec<u8>> {
+    let mut out = rendering_only_xmp(packet)?;
+    if out.len() > packet.len() {
+        return None;
+    }
+    out.resize(packet.len(), b' ');
+    Some(out)
 }
 
 /// A valid XMP packet with nothing in it, padded with spaces to `length`, as
@@ -2093,6 +2109,146 @@ pub(crate) mod tests {
         for packet in &refused {
             assert!(!xmp_is_rendering_only(packet.as_bytes()), "kept: {packet}");
         }
+    }
+
+    /// `heif_with_exif` with its second item turned into an XMP item holding
+    /// `packet`, and where that packet lies.
+    fn heif_with_xmp(packet: &[u8]) -> (Vec<u8>, std::ops::Range<usize>) {
+        let (heif, exif) = heif_with_exif();
+        assert!(packet.len() >= exif.len(), "the helper only grows the item");
+        let (meta_at, _) = meta_of(&heif);
+        let iinf = find(&heif, b"iinf").expect("an item list");
+        let first = iinf.at + 14;
+        let size = u32::from_be_bytes([heif[first], heif[first + 1], heif[first + 2], heif[first + 3]]) as usize;
+        let second = first + size;
+        let mut source = heif;
+        source[second + 16..second + 20].copy_from_slice(b"mime");
+        let strings = b"\0application/rdf+xml\0";
+        let source = inserted(&source, second + size, strings, &[meta_at, iinf.at, second]);
+
+        let start = exif.start + strings.len();
+        let grown = packet.len() - exif.len();
+        let (_, mdat) = boxes(&source, 0..source.len()).into_iter().find(|(k, _)| *k == b"mdat").expect("mdat");
+        let mut source = inserted(&source, start + exif.len(), &vec![0; grown], &[mdat.at]);
+        source[start..start + packet.len()].copy_from_slice(packet);
+        let iloc = find(&source, b"iloc").expect("an index");
+        let length = iloc.at + 16 + 16 + 12;
+        source[length..length + 4].copy_from_slice(&be32(packet.len() as u32));
+        (source, start..start + packet.len())
+    }
+
+    /// A gain map's XMP as an editor might leave it: the camera's rendering
+    /// properties, and beside them dates, the editing program, the document's
+    /// identifiers, a place and a name.
+    fn edited_heic_gain_map_xmp() -> String {
+        IPHONE_GAIN_MAP_XMP.replace(
+            "</rdf:Description>",
+            "<xmp:MetadataDate xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">2031-02-03T04:05:06-07:00</xmp:MetadataDate>\
+             <exif:GPSLatitude xmlns:exif=\"http://ns.adobe.com/exif/1.0/\">51,30.4N</exif:GPSLatitude>\
+             <xmp:CreateDate xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">2030-11-12T13:14:15-07:00</xmp:CreateDate>\
+             <xmp:CreatorTool xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">PLANTED-TOOL 9.9</xmp:CreatorTool>\
+             <xmpMM:DocumentID xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\">xmp.did:0123456789abcdef</xmpMM:DocumentID>\
+             <xmpMM:InstanceID xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\">xmp.iid:fedcba9876543210</xmpMM:InstanceID>\
+             <dc:creator xmlns:dc=\"http://purl.org/dc/elements/1.1/\">PLANTED-OWNER</dc:creator></rdf:Description>",
+        )
+    }
+
+    /// An XMP item holding rendering properties and more keeps the properties,
+    /// each with its value, loses the rest, and nothing else in the file moves
+    /// or changes.
+    #[test]
+    fn a_heic_items_mixed_xmp_keeps_its_rendering_properties_and_nothing_else() {
+        let packet = edited_heic_gain_map_xmp();
+        assert!(!xmp_is_rendering_only(packet.as_bytes()), "the packet must hold more than rendering properties");
+        let (source, at) = heif_with_xmp(packet.as_bytes());
+        let (out, wiped) = strip_heif(&source).expect("a well formed heif");
+
+        assert_eq!(out.len(), source.len());
+        assert_eq!(out[..at.start], source[..at.start], "bytes before the item changed");
+        assert_eq!(out[at.end..], source[at.end..], "bytes after the item changed");
+        assert_eq!(wiped, packet.len());
+        let kept = std::str::from_utf8(&out[at]).expect("UTF-8");
+        assert!(xmp_is_rendering_only(kept.as_bytes()), "{kept}");
+        for (property, value) in rendering_values(IPHONE_GAIN_MAP_XMP) {
+            assert!(kept.contains(&format!("<{property}>{value}</{property}>")), "lost {property}: {kept}");
+        }
+        for gone in [
+            "MetadataDate", "2031", "CreateDate", "2030", "CreatorTool", "PLANTED", "DocumentID", "xmp.did", "0123456789abcdef",
+            "InstanceID", "xmp.iid", "fedcba9876543210", "xmpMM", "GPS", "51,30", "creator", "exif", "XMP Core",
+        ] {
+            assert!(!kept.contains(gone), "kept {gone}: {kept}");
+        }
+
+        let (twice, again) = strip_heif(&out).expect("still well formed");
+        assert_eq!(twice, out, "a second strip changed the file");
+        assert_eq!(again, 0);
+    }
+
+    /// Each rendering property written as an element in `packet`, with its
+    /// value, read by its tag rather than through the code under test.
+    fn rendering_values(packet: &str) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for prefix in ["HDRGainMap:", "apdi:"] {
+            let mut rest = packet;
+            while let Some(at) = rest.find(&format!("<{prefix}")) {
+                let tag_end = at + rest[at..].find('>').expect("a closed tag");
+                let name = &rest[at + 1..tag_end];
+                let value_end = tag_end + rest[tag_end..].find("</").expect("a closing tag");
+                found.push((name.to_string(), rest[tag_end + 1..value_end].to_string()));
+                rest = &rest[value_end..];
+            }
+        }
+        assert!(!found.is_empty(), "the camera's packet names no rendering property");
+        found
+    }
+
+    /// An item that was emptied: still `length` bytes, a packet wrapper around
+    /// an `x:xmpmeta` element with nothing inside, and spaces between.
+    fn assert_emptied(item: &[u8], length: usize) {
+        assert_eq!(item.len(), length);
+        let text = std::str::from_utf8(item).expect("UTF-8");
+        let body = text
+            .strip_prefix("<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>")
+            .and_then(|rest| rest.strip_suffix("<?xpacket end=\"w\"?>"))
+            .unwrap_or_else(|| panic!("no packet wrapper: {text}"));
+        assert_eq!(body.trim_end_matches(' '), "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>", "not emptied: {text}");
+    }
+
+    /// XMP with no rendering property in it, or with one that cannot be told
+    /// from the rest, becomes an empty packet as it always did.
+    #[test]
+    fn a_heic_items_xmp_is_emptied_when_there_is_nothing_certain_to_keep() {
+        let located = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description rdf:about=\"\" xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" exif:GPSLatitude=\"51,30.4N\"/></rdf:RDF></x:xmpmeta>"
+            .to_string();
+        let doubtful = edited_heic_gain_map_xmp().replace("3.500636", "Field Camera");
+        assert_ne!(doubtful, edited_heic_gain_map_xmp(), "the camera's packet no longer holds that headroom");
+        for packet in [located, doubtful] {
+            let (source, at) = heif_with_xmp(packet.as_bytes());
+            let (out, _) = strip_heif(&source).expect("a well formed heif");
+            assert_emptied(&out[at], packet.len());
+        }
+    }
+
+    /// The rewrite fills the item exactly, and a rewrite that would not fit
+    /// is not made.
+    #[test]
+    fn a_rewritten_packet_is_the_length_of_its_item_or_is_not_written() {
+        let packet = edited_heic_gain_map_xmp();
+        let fitted = rendering_xmp_in_place(packet.as_bytes()).expect("a mixed packet is rewritten");
+        assert_eq!(fitted.len(), packet.len());
+
+        // Terse prefixes and attribute form: the rewrite spells the namespace
+        // prefix out and comes out longer than this.
+        let terse = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description rdf:about=\"\" xmlns:a=\"http://ns.apple.com/HDRGainMap/1.0/\" a:HDRGainMapVersion=\"65536\" \
+            xmlns:d=\"http://purl.org/dc/elements/1.1/\" d:t=\"x\"/></rdf:RDF></x:xmpmeta>";
+        let rewrite = rendering_only_xmp(terse.as_bytes()).expect("the terse packet is rewritten");
+        assert!(rewrite.len() > terse.len(), "the terse packet is no longer shorter than its rewrite");
+        assert!(rendering_xmp_in_place(terse.as_bytes()).is_none());
+        let (source, at) = heif_with_xmp(terse.as_bytes());
+        let (out, _) = strip_heif(&source).expect("a well formed heif");
+        assert_emptied(&out[at], terse.len());
     }
 
     #[test]

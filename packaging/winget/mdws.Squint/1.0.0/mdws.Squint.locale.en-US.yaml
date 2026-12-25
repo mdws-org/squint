@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
+
+PackageIdentifier: mdws.Squint
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: mdws
+PublisherUrl: https://github.com/mdws-org
+PublisherSupportUrl: https://github.com/mdws-org/squint/issues
+Author: Benjamin Meadows
+PackageName: Squint
+PackageUrl: https://github.com/mdws-org/squint
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/mdws-org/squint/blob/v1.0.0/LICENSE
+ShortDescription: Image optimizer that targets perceived quality (command-line tool)
+Description: |-
+  Squint shrinks JPEG and PNG files to a perceived-quality target, removes
+  metadata without touching pixels, and converts WebP, SVG, GIF and TIFF. This
+  is the command-line tool. It is not signed. A HEIC or an AVIF can have its
+  metadata stripped; decoding or writing one, and carrying an HDR gain map
+  through a re-encode, need the Mac application.
+Moniker: squint
+Tags:
+- cli
+- image-compression
+- image-optimization
+- jpeg
+- png
+ReleaseNotesUrl: https://github.com/mdws-org/squint/releases/tag/v1.0.0
+ManifestType: defaultLocale
+ManifestVersion: 1.28.0

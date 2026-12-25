@@ -1,0 +1,25 @@
+# Maintainer: Benjamin Meadows <https://github.com/mdws-org/squint/issues>
+pkgname=squint-cli-bin
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Image optimizer that targets perceived quality (command-line tool, prebuilt)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/mdws-org/squint"
+license=('GPL-3.0-or-later')
+depends=('glibc' 'gcc-libs')
+# The binary is the release's, byte for byte: not stripped again, and no debug
+# package split from it.
+options=('!strip' '!debug')
+provides=('squint-cli')
+conflicts=('squint-cli' 'squint')
+source_x86_64=("$url/releases/download/v$pkgver/squint-cli-$pkgver-linux-x86_64.tar.gz")
+source_aarch64=("$url/releases/download/v$pkgver/squint-cli-$pkgver-linux-arm64.tar.gz")
+sha256sums_x86_64=('f6e037ce211bc3e2d111bb776eabf20f4af831a9109ca1833fdd5d9790aef721')
+sha256sums_aarch64=('d2bf1aeb50a4ff7729162b8322ff15cd51150cc5933b843a9cdaf176e2eebe9d')
+
+package() {
+  local dir="squint-cli-$pkgver-linux-x86_64"
+  [ "$CARCH" = aarch64 ] && dir="squint-cli-$pkgver-linux-arm64"
+  install -Dm755 "$dir/squint" "$pkgdir/usr/bin/squint"
+  install -Dm644 "$dir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
