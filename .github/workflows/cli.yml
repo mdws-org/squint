@@ -9,11 +9,12 @@ name: cli
 #
 # A pull request that touches the engine builds and tests all three, so a
 # change that breaks one is seen before a release. Publishing a release
-# attaches the archives and their SHA-256 sums to it.
+# attaches the archives, a .deb for each Linux architecture, and their SHA-256
+# sums to it.
 
 on:
   pull_request:
-    paths: ["core/**", ".github/workflows/cli.yml"]
+    paths: ["core/**", "tools/build-deb.sh", ".github/workflows/cli.yml"]
   release:
     types: [published]
   workflow_dispatch:
@@ -86,6 +87,19 @@ jobs:
           fi
           (cd dist && sha256sum "$archive" > "$archive.sha256")
           cat "dist/$archive.sha256"
+      # A .deb around the same binary that was just run, for Debian and
+      # Ubuntu. It is installed here and the installed copy is run, so a
+      # package that does not install is seen before a release.
+      - name: package a .deb
+        if: runner.os == 'Linux'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
+          arch=$(dpkg --print-architecture)
+          deb=$(sh tools/build-deb.sh "squint-cli-$version-${{ matrix.name }}/squint" "$version" "$arch" dist)
+          sudo dpkg -i "$deb"
+          test "$(/usr/bin/squint --version)" = "squint $version"
+          (cd dist && sha256sum "$(basename "$deb")" > "$(basename "$deb").sha256")
+          cat "$deb.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: squint-cli-${{ matrix.name }}
