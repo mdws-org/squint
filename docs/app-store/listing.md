@@ -30,6 +30,22 @@ Squint keeps the color profile (a Display P3 photo stays Display P3), the HDR ga
 
 This edition replaces files in place. Copies sized for email and social posts, conversion to AVIF and PNG color reduction are in the full edition, which is free and open source at github.com/mdws-org/squint.
 
+## What's New (4,000 characters at most)
+
+Written for each version submitted, and covering every change since the version on sale, which can be several releases of the full edition back. The text below went in with 0.10.0, when the store had 0.9.9.
+
+Remove Location Data now keeps the HDR of an iPhone JPEG. Earlier versions kept the gain map and said so, but the photo was shown without HDR afterwards. A copy already stripped by an earlier version cannot get its HDR back.
+
+HDR photos edited or exported in Photos are no longer refused.
+
+A password-protected PDF is now refused. Earlier versions could replace one with an empty file: check any password-protected PDF you ran Shrink on.
+
+A 16-bit PNG stays 16-bit and is always written losslessly.
+
+Shrink and Shrink to a Quality Target now re-encode plain JPEG 2000 pictures inside a PDF, which earlier versions left as they were.
+
+Shrink to a Quality Target no longer stops on a near miss and keeps a far larger file than the target needed.
+
 ## Keywords (100 characters at most, comma separated, no words already in the name or subtitle)
 
 compress,jpeg,png,heic,pdf,exif,metadata,gps,privacy,reduce,file size,strip,hdr,color profile

@@ -196,6 +196,20 @@ security find-identity -v "$KC"
 
 Both identities must appear as valid. If either does not, import the Apple intermediate named in the certificate's issuer (`openssl x509 -in <cert> -inform der -noout -issuer`) from https://www.apple.com/certificateauthority/ into the same keychain.
 
+### Submitting the build
+
+The App Store Connect API key on svk has the Developer role. It validates and uploads a package and reads the app's records; creating or editing a version with it is answered `403`. Everything after the upload is done by a person signed in at https://appstoreconnect.apple.com/ in a browser:
+
+1. On the app's page, add a macOS version with the new version number.
+2. Paste the What's New text from `docs/app-store/listing.md`, and check the Marketing URL against the same file.
+3. Under Build, choose Add Build and pick the uploaded build. It is offered once Apple has finished processing the upload, which takes some minutes.
+4. Check that the release option is "Manually release this version", then Save.
+5. Add for Review, then Submit for Review.
+
+The version then reads `WAITING_FOR_REVIEW` in `GET /v1/apps/<app id>/appStoreVersions`, which the key can read. Approval does not put it on sale: because the release is manual, someone presses Release This Version on the version's page after Apple's approval email arrives.
+
+Write the What's New text into `docs/app-store/listing.md` in the same change as the version bump, so the text submitted is the text in the repository.
+
 ## Keys
 
 The EdDSA key that signs updates lives in 1Password, in the Fleet vault, as
