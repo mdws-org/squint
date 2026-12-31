@@ -28,6 +28,9 @@ Reports are acknowledged within seven days. A fix ships as a release with the re
 - Fuzzing of every parser with libFuzzer on every change to the engine and weekly for longer (`.github/workflows/fuzz.yml`, targets in `core/fuzz/`).
 - The malformed-JPEG corpus in `tools/`, which fuzzes segment lengths and truncation and reports any run where a malformed input produced an output.
 - The claims about what is removed and what is kept can be checked by anyone with `exiftool`; `docs/VERIFY.md` shows how and what to expect.
+- The OpenSSF Scorecard checks weekly and on every push to main (`.github/workflows/scorecard.yml`), with results on the Security tab.
+- CodeQL code scanning, turned on in the repository settings.
+- Dependabot update pull requests for the two Cargo lockfiles and the pinned actions, seven days after each release (`.github/dependabot.yml`).
 
 ## What has not been done
 
