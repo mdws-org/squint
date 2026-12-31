@@ -1,5 +1,7 @@
 # Squint
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/mdws-org/squint/badge)](https://scorecard.dev/viewer/?uri=github.com/mdws-org/squint)
+
 A macOS image optimizer that compresses to a perceptual target instead of a fixed quality number.
 
 Site: https://squint.thebenmeadows.com/
