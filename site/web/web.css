@@ -1,6 +1,9 @@
 /* The browser page. Everything else comes from /site.css. */
 
 .web main > .tool { row-gap: 2rem; padding-block-start: 2.5rem; }
+/* The page shows and hides parts with the hidden attribute; the display rules below would otherwise override it. */
+[hidden] { display: none !important; }
+
 .job { display: grid; gap: 1.75rem; }
 
 .drop {

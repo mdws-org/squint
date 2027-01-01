@@ -1,7 +1,8 @@
 // axe on the browser page, empty and after a finished job with a written file
 // and a refused one, at a desktop and a phone width.
 // usage: node a11y.mjs <repo root> [--browsers chromium,firefox,webkit]
-// Exit status 0 only when axe reports no violation.
+// Exit status 0 only when axe reports no violation and the empty page shows
+// no results.
 import path from 'node:path';
 import { chromium, firefox, webkit } from 'playwright';
 import { AxeBuilder } from '@axe-core/playwright';
@@ -19,7 +20,8 @@ let violations = 0;
 for (const name of browsers) {
   const browser = await engines[name].launch(name === 'chromium' ? { args: ['--no-sandbox'] } : {});
   for (const viewport of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) {
-    const page = await browser.newPage({ viewport });
+    const context = await browser.newContext({ viewport });
+    const page = await context.newPage();
     page.setDefaultTimeout(5 * 60 * 1000);
     await page.goto(`${base}/web/`);
     await page.waitForFunction(() => document.documentElement.dataset.engine === 'ready');
@@ -31,6 +33,10 @@ for (const name of browsers) {
     }]);
     for (const [state, act] of states) {
       if (act) await act();
+      // Before any job, the results and the zip button are hidden.
+      if (!act) for (const id of ['#results', '#zip']) {
+        if (await page.locator(id).isVisible()) { violations += 1; console.log(`${name} ${viewport.width}x${viewport.height}: ${id} is visible before any job`); }
+      }
       const r = await new AxeBuilder({ page }).analyze();
       violations += r.violations.length;
       console.log(JSON.stringify({
@@ -39,7 +45,7 @@ for (const name of browsers) {
         violations: r.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.map((n) => n.target.join(' ')) })),
       }));
     }
-    await page.close();
+    await context.close();
   }
   await browser.close();
 }
