@@ -67,3 +67,10 @@ export function serve(siteDir, { port = 0, transform = null } = {}) {
   });
   return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(server)));
 }
+
+// node web/tests/serve.mjs [port]: serve site/ with its _headers on 127.0.0.1.
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const siteDir = new URL('../../site', import.meta.url).pathname;
+  const server = await serve(siteDir, { port: Number(process.argv[2] ?? 8790) });
+  console.log(`http://127.0.0.1:${server.address().port}/web/`);
+}
