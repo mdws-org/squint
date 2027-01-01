@@ -27,11 +27,11 @@
     <div class="drop" id="drop">
       <input type="file" id="files" multiple accept=".jpg,.jpeg,.png,.webp,.gif,.svg,.pdf,.tif,.tiff,image/jpeg,image/png,image/webp,image/gif,image/svg+xml,application/pdf,image/tiff">
       <label for="files"><span class="drop-action">Choose files</span> or drop them here</label>
-      <p class="fine">JPEG, PNG, WebP, GIF, SVG, PDF and TIFF. The originals are never changed: every result is a download. Nothing is uploaded: the page makes no network request while it works.</p>
+      <p class="fine">Nothing is uploaded, and the originals are never changed.</p>
     </div>
     <ul class="queue rows" id="queue" aria-label="Chosen files" hidden></ul>
     <fieldset class="modes">
-      <legend>Mode</legend>
+      <legend class="visually-hidden">Mode</legend>
       <label><input type="radio" name="mode" value="fast" checked><span><strong>Fast</strong><span class="takes">Encodes once at quality 75. WebP and SVG become JPEG.</span></span></label>
       <label><input type="radio" name="mode" value="quality"><span><strong>Quality</strong><span class="takes">Searches for the smallest file that still scores 80, the high setting. Slower.</span></span></label>
       <label><input type="radio" name="mode" value="strip"><span><strong>Strip</strong><span class="takes">Removes location, camera and date. Pixels are untouched.</span></span></label>
@@ -42,11 +42,11 @@
     </div>
   </form>
   <div class="results" id="results" hidden>
-    <h2 id="results-heading">Results</h2>
-    <ul class="rows" id="rows" aria-labelledby="results-heading"></ul>
+    <h2 id="results-heading" class="visually-hidden">Results</h2>
     <p><button type="button" class="button" id="zip" hidden>Download all as a zip</button></p>
+    <ul class="rows" id="rows" aria-labelledby="results-heading"></ul>
   </div>
-  <p class="fine limits" id="limits">Quality searches pictures up to <span data-limit="quality">17.0</span> megapixels here, and a PNG can have its colors reduced up to <span data-limit="png">134.2</span> megapixels. Larger files are refused rather than done another way: the <a href="https://github.com/mdws-org/squint/releases/latest">Mac app and the squint command line</a> take them. HEIC and AVIF are not handled in the browser.</p>
+  <p class="fine limits" id="limits">Quality takes pictures up to <span data-limit="quality">17</span> megapixels here and PNG color reduction up to <span data-limit="png">134</span>; the <a href="https://github.com/mdws-org/squint/releases/latest">Mac app and the squint command line</a> take larger files.</p>
 </section>
 </main>
 <footer class="colophon"><p>GPL-3.0-or-later. &copy; 2026 <a href="https://thebenmeadows.com/">Benjamin Meadows</a>.</p></footer>

@@ -77,8 +77,8 @@ async function showLimits() {
   });
   w.terminate();
   const quality = Math.min(limits.qualityCap, QUALITY_CAP);
-  document.querySelector('[data-limit="quality"]').textContent = (quality / 1e6).toFixed(1);
-  document.querySelector('[data-limit="png"]').textContent = (limits.pngCap / 1e6).toFixed(1);
+  document.querySelector('[data-limit="quality"]').textContent = Math.floor(quality / 1e6);
+  document.querySelector('[data-limit="png"]').textContent = Math.floor(limits.pngCap / 1e6);
 }
 
 function setFiles(list) {
@@ -90,6 +90,8 @@ function setFiles(list) {
     return li;
   }));
   queueList.hidden = files.length === 0;
+  drop.classList.toggle('has-files', files.length > 0);
+  startButton.classList.remove('quiet');
   startButton.disabled = files.length === 0;
   statusLine.textContent = files.length === 0 ? 'Choose files to begin.'
     : `${files.length} ${files.length === 1 ? 'file' : 'files'} chosen.`;
@@ -111,28 +113,29 @@ function row(file, r, name) {
   li.dataset.name = file.name;
   li.dataset.ms = Math.round(r.ms ?? 0);
   if (r.memory) li.dataset.memory = r.memory;
-  const title = document.createElement('span');
-  title.className = 'row-name';
-  title.textContent = file.name;
   const detail = document.createElement('span');
   detail.className = 'row-detail';
-  li.append(title, detail);
   if (r.ok) {
     li.dataset.state = 'done';
     const saved = 1 - r.data.byteLength / file.size;
     let text = `${size(file.size)} to ${size(r.data.byteLength)}`;
-    if (r.convertedFrom) text += `, as JPEG`;
+    if (r.convertedFrom) text = `${file.name}, ${text}, as JPEG`;
     else if (saved > 0) text += `, ${Math.round(saved * 100)}% smaller`;
     if (r.score !== null) text += `, score ${r.score.toFixed(1)}`;
-    detail.textContent = `${text}. ${(r.ms / 1000).toFixed(1)} s.`;
+    detail.textContent = `${text}.`;
     const a = document.createElement('a');
+    a.className = 'row-name';
     a.href = URL.createObjectURL(new Blob([r.data], { type: 'application/octet-stream' }));
     a.download = name;
-    a.textContent = `Download ${name}`;
-    li.append(a);
+    a.textContent = name;
+    li.append(a, detail);
   } else {
     li.dataset.state = 'refused';
+    const title = document.createElement('span');
+    title.className = 'row-name';
+    title.textContent = file.name;
     detail.textContent = r.error;
+    li.append(title, detail);
   }
   return li;
 }
@@ -150,6 +153,7 @@ form.addEventListener('submit', async (event) => {
   rows.replaceChildren();
   outputs = [];
   zipButton.hidden = true;
+  queueList.hidden = true;
   results.hidden = false;
   const taken = new Set();
   let done = 0;
@@ -170,8 +174,9 @@ form.addEventListener('submit', async (event) => {
       rows.append(row(file, r, name));
     }
     const refused = batch.length - done;
-    statusLine.textContent = `Finished: ${done} written${refused ? `, ${refused} refused or left as they were` : ''}.`;
+    statusLine.textContent = `Finished: ${done} done${refused ? `, ${refused} skipped` : ''}.`;
     zipButton.hidden = outputs.length === 0;
+    startButton.classList.toggle('quiet', outputs.length > 0);
   } catch (e) {
     statusLine.textContent = `Something went wrong: ${e.message}`;
   } finally {
