@@ -1,0 +1,9 @@
+{
+  "name": "squint-web-tests",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "playwright": "1.66.1"
+  }
+}
