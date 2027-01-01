@@ -41,6 +41,10 @@ export CARGO_TARGET_DIR="$target_dir"
 # mozjpeg-sys writes a build time into libjpeg's version string, from this
 # when it is set and from the clock when it is not.
 export SOURCE_DATE_EPOCH=0
+# whereat (through zenpixels) writes the first of these it finds into its error
+# links, and falls back to the crate version. CI sets GITHUB_SHA to a commit
+# that differs on every run.
+unset GIT_COMMIT GITHUB_SHA CI_COMMIT_SHA
 
 (cd "$web" && cargo build --locked --release --target wasm32-unknown-unknown)
 
