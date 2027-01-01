@@ -1,0 +1,42 @@
+/* The browser page. Everything else comes from /site.css. */
+
+.web main > .tool { row-gap: 2rem; padding-block-start: 2.5rem; }
+.job { display: grid; gap: 1.75rem; }
+
+.drop {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 0.5rem;
+  padding: 2.75rem 1.5rem;
+  border: 1px dashed var(--ink-soft);
+  border-radius: var(--radius);
+  text-align: center;
+}
+.drop.over { border-style: solid; border-color: var(--accent); }
+.drop input { position: absolute; inline-size: 1px; block-size: 1px; opacity: 0; }
+.drop label { font-size: var(--lede); cursor: pointer; }
+.drop-action { color: var(--accent); font-weight: 600; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+.drop:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.queue li { font-size: var(--small); color: var(--ink); padding-block: 0.625rem; }
+
+.modes { display: grid; gap: 0.75rem; margin: 0; padding: 0; border: 0; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.modes legend { margin-block-end: 0.75rem; padding: 0; color: var(--accent); font-weight: 600; }
+.modes label { display: flex; align-items: start; gap: 0.75rem; padding: 1rem; border: 1px solid var(--rule); border-radius: var(--radius); cursor: pointer; }
+.modes label:has(:checked) { border-color: var(--accent); }
+.modes label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+.modes input { margin: 0.35rem 0 0; accent-color: var(--accent); }
+.modes strong { color: var(--accent); font-weight: 600; }
+
+.go { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem 1.5rem; }
+.button:disabled { border-color: var(--rule); background: var(--rule); color: var(--ink); cursor: default; }
+
+.results { display: grid; gap: 1.25rem; }
+.results h2 { text-align: start; }
+.results .rows li { display: grid; gap: 0.25rem; }
+.row-name { color: var(--accent); font-weight: 600; }
+.row-detail { color: var(--ink); font-size: var(--small); }
+.results .rows a { justify-self: start; }
+
+.limits { padding-block-start: 0.5rem; }

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<title>Squint - in the browser</title>
+<meta name="description" content="Shrink JPEG, PNG and PDF files, or take the location out of a photo, with Squint's engine running in this browser page.">
+<link rel="canonical" href="https://squint.thebenmeadows.com/web/">
+<link rel="icon" href="/media/icon.svg" type="image/svg+xml">
+<link rel="preload" href="/media/publicsans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/site.css">
+<link rel="stylesheet" href="/web/web.css">
+<script type="module" src="/web/app.js"></script>
+</head>
+<body class="details web">
+<header class="top"><a class="wordmark" href="/">Squint</a><nav aria-label="Site"><a href="/details">Details</a><a href="https://github.com/mdws-org/squint">Source</a></nav></header>
+<main>
+<section class="hero">
+  <h1>Squint in the browser</h1>
+  <p class="lede">The engine from the Mac app, running on this page. Shrink JPEG, PNG and PDF files, turn WebP and SVG into JPEG, or take the location and camera data out.</p>
+</section>
+<section class="tool" aria-labelledby="tool-heading">
+  <h2 id="tool-heading" class="visually-hidden">Optimize files</h2>
+  <form id="job" class="job">
+    <div class="drop" id="drop">
+      <input type="file" id="files" multiple accept=".jpg,.jpeg,.png,.webp,.gif,.svg,.pdf,.tif,.tiff,image/jpeg,image/png,image/webp,image/gif,image/svg+xml,application/pdf,image/tiff">
+      <label for="files"><span class="drop-action">Choose files</span> or drop them here</label>
+      <p class="fine">JPEG, PNG, WebP, GIF, SVG, PDF and TIFF. The originals are never changed: every result is a download. Nothing is uploaded: the page makes no network request while it works.</p>
+    </div>
+    <ul class="queue rows" id="queue" aria-label="Chosen files" hidden></ul>
+    <fieldset class="modes">
+      <legend>Mode</legend>
+      <label><input type="radio" name="mode" value="fast" checked><span><strong>Fast</strong><span class="takes">Encodes once at quality 75. WebP and SVG become JPEG.</span></span></label>
+      <label><input type="radio" name="mode" value="quality"><span><strong>Quality</strong><span class="takes">Searches for the smallest file that still scores 80, the high setting. Slower.</span></span></label>
+      <label><input type="radio" name="mode" value="strip"><span><strong>Strip</strong><span class="takes">Removes location, camera and date. Pixels are untouched.</span></span></label>
+    </fieldset>
+    <div class="go">
+      <button type="submit" class="button" id="start" disabled>Optimize</button>
+      <p class="fine" id="status" role="status" aria-live="polite">Choose files to begin.</p>
+    </div>
+  </form>
+  <div class="results" id="results" hidden>
+    <h2 id="results-heading">Results</h2>
+    <ul class="rows" id="rows" aria-labelledby="results-heading"></ul>
+    <p><button type="button" class="button" id="zip" hidden>Download all as a zip</button></p>
+  </div>
+  <p class="fine limits" id="limits">Quality searches pictures up to <span data-limit="quality">17.0</span> megapixels here, and a PNG can have its colors reduced up to <span data-limit="png">134.2</span> megapixels. Larger files are refused rather than done another way: the <a href="https://github.com/mdws-org/squint/releases/latest">Mac app and the squint command line</a> take them. HEIC and AVIF are not handled in the browser.</p>
+</section>
+</main>
+<footer class="colophon"><p>GPL-3.0-or-later. &copy; 2026 <a href="https://thebenmeadows.com/">Benjamin Meadows</a>.</p></footer>
+</body>
+</html>
