@@ -48,6 +48,7 @@ pub const MAX_PIXELS: usize = 250_000_000;
 pub const QUALITY_BYTES_PER_PIXEL: u64 = 300;
 
 /// Physical memory assumed when the machine cannot be asked.
+#[cfg(not(target_arch = "wasm32"))]
 const FALLBACK_MEMORY: u64 = 8 << 30;
 
 /// The most pixels a quality search will take on: the count whose search fits
@@ -59,9 +60,20 @@ const FALLBACK_MEMORY: u64 = 8 << 30;
 /// ask for over 60 GB. Half of memory keeps a 12 megapixel phone photograph
 /// searchable on an 8 GB Mac (about 14 megapixels there, 28 on 16 GB, 57 on
 /// 32 GB).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn max_quality_pixels() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| quality_pixels_for_memory(physical_memory().unwrap_or(FALLBACK_MEMORY)))
+}
+
+/// In a browser the budget is the module's own address space, 4 GiB on
+/// wasm32, rather than the machine's memory. Peak wasm memory of a quality
+/// search measured in Chromium and Firefox was at most 126 bytes a pixel (a
+/// 3.8 megapixel PNG; a 12 megapixel JPEG took 117), and half of 4 GiB at that
+/// rate is 17.0 megapixels.
+#[cfg(target_arch = "wasm32")]
+pub fn max_quality_pixels() -> usize {
+    17_000_000
 }
 
 /// The quality-search pixel budget for a machine with `memory` bytes.
@@ -91,7 +103,7 @@ fn physical_memory() -> Option<u64> {
     (rc == 0 && len == std::mem::size_of::<u64>() && value > 0).then_some(value)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
 fn physical_memory() -> Option<u64> {
     None
 }

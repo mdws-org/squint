@@ -1,0 +1,134 @@
+name: web
+
+# The browser build of the engine, served at /web/ by the site.
+#
+# build: compiles web/ (squint-core through wasm-bindgen) for
+# wasm32-unknown-unknown with wasi-sdk's clang for mozjpeg's C code
+# (web/ci-build.sh pins wasi-sdk by version and checksum), checks
+# that web/Cargo.lock holds the engine's crates at core/Cargo.lock's versions,
+# and uploads the module as the squint-web-pkg artifact. Cloudflare Pages
+# serves the files committed in site/web/pkg, so the committed job is what
+# makes the module on the site the one this workflow builds. When it fails,
+# commit the two files of that run's artifact to site/web/pkg.
+#
+# committed: requires that module to be byte for byte the one in
+# site/web/pkg.
+#
+# native: builds the native command line from the same commit and checks
+# web/tests/golden.json's expectations against it.
+#
+# golden: runs every case through the page in Chromium, Firefox and WebKit
+# with the module built here and compares the bytes.
+#
+# site.yml deploys main only after this workflow has passed on main.
+
+on:
+  pull_request:
+    paths: ["core/**", "web/**", "site/**", ".github/workflows/web.yml"]
+  push:
+    branches: [main]
+    paths: ["core/**", "web/**", "site/**", ".github/workflows/web.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build the module
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The module's bytes depend on the compiler and on the paths it builds at,
+    # so the build runs in a pinned image, where a container job checks out to
+    # /__w/squint/squint. web/ci-build.sh says how to run the same build locally.
+    container:
+      image: rust:1.101.0-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: check the lock against core
+        run: python3 web/check-lock.py
+      - name: build
+        run: web/ci-build.sh "$GITHUB_WORKSPACE/built-pkg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: squint-web-pkg
+          path: built-pkg
+          if-no-files-found: error
+
+  committed:
+    name: site/web/pkg is the module built here
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: squint-web-pkg
+          path: ${{ runner.temp }}/pkg
+      - name: compare
+        run: |
+          status=0
+          for f in squint_web_bg.wasm squint_web.js; do
+            if ! cmp --silent "$RUNNER_TEMP/pkg/$f" "site/web/pkg/$f"; then
+              echo "::error file=site/web/pkg/$f::site/web/pkg/$f is not the module this workflow built. Commit the two files of this run's squint-web-pkg artifact to site/web/pkg."
+              status=1
+            fi
+          done
+          exit $status
+
+  native:
+    name: expectations from the native command line
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.101.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core -> target
+          key: web-native
+      - name: build
+        run: cargo build --locked --release --bin squint
+        working-directory: core
+      - name: check web/tests/golden.json against it
+        run: python3 web/tests/native-expect.py core/target/release/squint . --check
+
+  golden:
+    name: golden files (Chromium, Firefox, WebKit)
+    needs: [build, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
+      options: --ipc=host
+    env:
+      # Firefox refuses to start as root with another user's HOME.
+      HOME: /root
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: squint-web-pkg
+          path: site/web/pkg
+      - name: install the test dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: web/tests
+      - name: golden files in three browsers
+        run: node web/tests/golden.mjs . --json golden-results.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: golden-results
+          path: golden-results.json
+          if-no-files-found: ignore

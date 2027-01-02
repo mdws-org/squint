@@ -1,9 +1,13 @@
 name: site
 
+# A push to main that touches site/ runs web.yml first, which checks that the
+# browser module committed in site/web/pkg is the one CI builds and that it
+# writes the native command line's bytes. This deploys once that has passed.
 on:
-  push:
+  workflow_run:
+    workflows: [web]
+    types: [completed]
     branches: [main]
-    paths: ["site/**"]
   workflow_dispatch:
 
 # The job reads nothing from the repository: Cloudflare Pages builds from its own
@@ -17,6 +21,7 @@ concurrency:
 jobs:
   deploy:
     name: ask Pages to deploy main
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     steps:
       # PAGES_DEPLOY_HOOK is a Pages deploy hook for the squint-thebenmeadows

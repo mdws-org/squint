@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="240" viewBox="0 0 360 240">
+  <metadata>Squint golden test drawing</metadata>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b4f8a"/><stop offset="1" stop-color="#9fd3ff"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fff6c2"/><stop offset="1" stop-color="#ffb000"/>
+    </radialGradient>
+  </defs>
+  <rect width="360" height="240" fill="url(#sky)"/>
+  <circle cx="270" cy="70" r="38" fill="url(#sun)"/>
+  <path d="M0 190 Q90 120 180 180 T360 170 V240 H0 Z" fill="#2f6b3a"/>
+  <path d="M0 210 Q120 170 240 215 T360 205 V240 H0 Z" fill="#1f4a28" opacity="0.9"/>
+  <g stroke="#0b2410" stroke-width="3" fill="none">
+    <path d="M60 200 l0 -40 M60 170 l-12 -10 M60 178 l12 -12"/>
+    <path d="M300 205 l0 -34 M300 180 l-10 -9 M300 186 l10 -10"/>
+  </g>
+</svg>

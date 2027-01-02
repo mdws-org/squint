@@ -1,0 +1,261 @@
+{
+  "about": "Golden cases for the browser build. Each input is run in the browser page and its output compared byte for byte with what the native squint command line, built from the same commit, wrote for the same input and mode. expect is filled once by native-expect.sh from that command line and never from a browser; a browser that writes anything else fails the case, and the format it belongs to is then disabled in web/src/lib.rs rather than the expectation changed. normalize pdf-id zeroes the trailer /ID before hashing, because Strip and the rewrite give a PDF a fresh random /ID. refused cases are limits of the browser page itself, with no native counterpart: they name the text the refusal must contain.",
+  "cases": [
+    {
+      "input": "web/tests/inputs/photo.jpg",
+      "format": "jpeg",
+      "mode": "fast",
+      "expect": {
+        "bytes": 22907,
+        "sha256": "4cbbad1f192e5fc28651196fcfb034bfebb6090cafa42fd747fa00e784f65b40"
+      }
+    },
+    {
+      "input": "web/tests/inputs/photo.jpg",
+      "format": "jpeg",
+      "mode": "quality",
+      "expect": {
+        "bytes": 27195,
+        "sha256": "286d59f67893936606d021e145e4972310381193ba00085b402a1273ce8388db"
+      }
+    },
+    {
+      "input": "web/tests/inputs/photo.jpg",
+      "format": "jpeg",
+      "mode": "strip",
+      "expect": {
+        "bytes": 45277,
+        "sha256": "b9d6c41dc0af1a5bd97997b559a8cbf0c0047ca332c6e4b2461f6f65b000995c"
+      }
+    },
+    {
+      "input": "web/tests/inputs/water.png",
+      "format": "png",
+      "mode": "fast",
+      "expect": {
+        "bytes": 27025,
+        "sha256": "09e504a07cccf4b62db55121fb5c7b48eed222a1fddadb2a00776dfb839dfbe4"
+      }
+    },
+    {
+      "input": "web/tests/inputs/water.png",
+      "format": "png",
+      "mode": "quality",
+      "expect": {
+        "bytes": 23652,
+        "sha256": "9b0273d3ebd2f03df708fc55476e61c8054b58b378b8a5438d48cbb268f14bc4"
+      }
+    },
+    {
+      "input": "web/tests/inputs/water.png",
+      "format": "png",
+      "mode": "strip",
+      "expect": {
+        "bytes": 60743,
+        "sha256": "24f0083a01d01bb21f1c65713da1a8ab47fe79cddfe018a1019f91b316618acf"
+      }
+    },
+    {
+      "input": "web/tests/inputs/screen.png",
+      "format": "png",
+      "mode": "quality",
+      "expect": {
+        "bytes": 6866,
+        "sha256": "93fd9aca7f77b40b7ceabbb0509283d119c3d67c64e61581ae6afe4e6c03c2bb"
+      }
+    },
+    {
+      "input": "core/tests/fixtures/orientation-6.png",
+      "format": "png",
+      "mode": "fast",
+      "expect": {
+        "bytes": 86,
+        "sha256": "d84b79ceb6a6407890d745270ff9100163360936935859e4f6b6147b1a224ca1"
+      }
+    },
+    {
+      "input": "core/tests/fixtures/orientation-6.png",
+      "format": "png",
+      "mode": "strip",
+      "expect": {
+        "bytes": 516,
+        "sha256": "226d93332d3314ef297b09aa05d0658f4496f8a0f2150b0acd2312faf1d089e6"
+      }
+    },
+    {
+      "input": "web/tests/inputs/photo.webp",
+      "format": "webp",
+      "mode": "fast",
+      "expect": {
+        "bytes": 11518,
+        "sha256": "022fb297df852c7e3db8353a69c3dbaaba2991ed02ae96c5e8f9910caefe9d05"
+      }
+    },
+    {
+      "input": "web/tests/inputs/photo.webp",
+      "format": "webp",
+      "mode": "quality",
+      "expect": {
+        "bytes": 12535,
+        "sha256": "1f2ec2785c4032d343136f6db27a5b1d54d6cba6d2ec1775e8a8a36354f72cbb"
+      }
+    },
+    {
+      "input": "web/tests/inputs/photo.webp",
+      "format": "webp",
+      "mode": "strip",
+      "expect": {
+        "bytes": 10838,
+        "sha256": "1ef66d016a11982a05d21c65e744eb4fddc8cf6e73354bcc460cf4542f84ce02"
+      }
+    },
+    {
+      "input": "core/tests/fixtures/orientation-6.webp",
+      "format": "webp",
+      "mode": "fast",
+      "expect": {
+        "bytes": 352,
+        "sha256": "748c48dd53bf32b05dcf1841c1a687e2ff583ab553d4d8717a136f5c7b20ae66"
+      }
+    },
+    {
+      "input": "core/tests/fixtures/orientation-6.webp",
+      "format": "webp",
+      "mode": "strip",
+      "expect": {
+        "bytes": 214,
+        "sha256": "5ea5687d72a486a5e585e793386c6f5fb4682c3dbab3aa5186bf08d6636312f4"
+      }
+    },
+    {
+      "input": "web/tests/inputs/comment.gif",
+      "format": "gif",
+      "mode": "strip",
+      "expect": {
+        "bytes": 4520,
+        "sha256": "5d2c0d8ed69c6542511f9496be4cc7cbca84fb8ca128c5b32ccdf8b50e4b1f5e"
+      }
+    },
+    {
+      "input": "web/tests/inputs/comment.gif",
+      "format": "gif",
+      "mode": "fast",
+      "expect": {
+        "error": "GIF can have its location and camera data removed, but squint cannot re-encode it yet; the file was not changed"
+      }
+    },
+    {
+      "input": "web/tests/inputs/drawing.svg",
+      "format": "svg",
+      "mode": "fast",
+      "expect": {
+        "bytes": 3793,
+        "sha256": "6655de8668bc2ecfc0e0ac9c7e48f596457d8e4295c596ad672aa6ce9ebc535a"
+      }
+    },
+    {
+      "input": "web/tests/inputs/drawing.svg",
+      "format": "svg",
+      "mode": "quality",
+      "expect": {
+        "bytes": 4367,
+        "sha256": "78d92f6c176066a5e3346e491140b1485a1dc1f8c05ce291bf6a040d08c72d8e"
+      }
+    },
+    {
+      "input": "web/tests/inputs/drawing.svg",
+      "format": "svg",
+      "mode": "strip",
+      "expect": {
+        "error": "decode failed: not a JPEG or PNG; the file was not changed"
+      }
+    },
+    {
+      "input": "web/tests/inputs/scan.pdf",
+      "format": "pdf",
+      "mode": "strip",
+      "normalize": "pdf-id",
+      "expect": {
+        "bytes": 62859,
+        "sha256": "55fe2e62d5cedfd9429a84ed9081eafe9f7122624662f62a3a4248c63a200206"
+      }
+    },
+    {
+      "input": "web/tests/inputs/scan.pdf",
+      "format": "pdf",
+      "mode": "fast",
+      "normalize": "pdf-id",
+      "expect": {
+        "bytes": 22992,
+        "sha256": "6132c37d305f152767f89b1aeed0162901c68ad9fb078fbe8a965aeffabca731"
+      }
+    },
+    {
+      "input": "web/tests/inputs/scan.pdf",
+      "format": "pdf",
+      "mode": "quality",
+      "normalize": "pdf-id",
+      "expect": {
+        "bytes": 28790,
+        "sha256": "629f1ee0f18ef363e2481956679c17c43457ca13a9e2b3ed6f3ed2de97c0f63c"
+      }
+    },
+    {
+      "input": "web/tests/inputs/tagged.tif",
+      "format": "tiff",
+      "mode": "strip",
+      "expect": {
+        "bytes": 40138,
+        "sha256": "cd4b2a85053e876759c334b827b0ecfef509f63466b4336319edda3d4e193ca5"
+      }
+    },
+    {
+      "input": "web/tests/inputs/tagged.tif",
+      "format": "tiff",
+      "mode": "fast",
+      "expect": {
+        "error": "TIFF can have its location and camera data removed, but squint cannot re-encode it yet; the file was not changed"
+      }
+    },
+    {
+      "input": "web/tests/inputs/truncated.png",
+      "format": "png",
+      "mode": "fast",
+      "expect": {
+        "error": "decode failed: unexpected end of file; the file was not changed"
+      }
+    },
+    {
+      "input": "web/tests/inputs/garbage.jpg",
+      "format": "jpeg",
+      "mode": "fast",
+      "expect": {
+        "error": "decode failed: Format error decoding Jpeg: I/O errors Not enough bytes, expected 1 but found 0\n; the file was not changed"
+      }
+    },
+    {
+      "input": "web/tests/inputs/text.svg",
+      "format": "svg",
+      "mode": "fast",
+      "refused": "SVG has text"
+    },
+    {
+      "input": "web/tests/inputs/header.heic",
+      "format": "heif",
+      "mode": "strip",
+      "refused": "HEIC and AVIF files are not handled in the browser"
+    },
+    {
+      "input": "web/tests/inputs/huge-header.png",
+      "format": "png",
+      "mode": "fast",
+      "refused": "This PNG is 144.0 megapixels. The browser can reduce the colors of a PNG up to 134.2 megapixels."
+    },
+    {
+      "input": "web/tests/inputs/huge-header.jpg",
+      "format": "jpeg",
+      "mode": "quality",
+      "refused": "This picture is 18.0 megapixels. In the browser, Quality searches pictures up to 17.0 megapixels"
+    }
+  ]
+}

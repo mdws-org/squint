@@ -1,0 +1,49 @@
+/* The browser page. Everything else comes from /site.css. */
+
+.web main > .tool { row-gap: 2rem; padding-block-start: 2.5rem; }
+/* The page shows and hides parts with the hidden attribute; the display rules below would otherwise override it. */
+[hidden] { display: none !important; }
+
+.job { display: grid; gap: 1.75rem; }
+
+.drop {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 0.5rem;
+  padding: 2.75rem 1.5rem;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  text-align: center;
+}
+.drop.has-files { padding-block: 1.25rem; }
+.drop.has-files .fine { display: none; }
+.drop.over { border-style: solid; border-color: var(--accent); }
+.drop input { position: absolute; inline-size: 1px; block-size: 1px; opacity: 0; }
+.drop label { font-size: var(--lede); cursor: pointer; text-wrap: balance; }
+.drop-action { color: var(--accent); font-weight: 600; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+.drop:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.queue li { font-size: var(--small); color: var(--ink); padding-block: 0.625rem; }
+
+.modes { display: grid; gap: 0.75rem; margin: 0; padding: 0; border: 0; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.modes label { position: relative; display: block; padding: 0.75rem 1rem; border: 1px solid transparent; border-radius: var(--radius); cursor: pointer; }
+.modes label:has(:checked) { border-color: var(--accent); }
+.modes label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+.modes input { position: absolute; inline-size: 1px; block-size: 1px; opacity: 0; }
+.modes label > span { display: grid; gap: 0.25rem; }
+.modes strong { color: var(--accent); font-weight: 600; }
+
+.go { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem 1.5rem; }
+.web .button { font-family: inherit; }
+.button:disabled { background: transparent; color: var(--accent); opacity: 0.35; cursor: default; }
+.button.quiet { background: transparent; color: var(--accent); }
+
+.results { display: grid; gap: 1.25rem; }
+.results h2 { text-align: start; }
+.results .rows li { display: grid; gap: 0.25rem; }
+.row-name { color: var(--accent); font-weight: 600; }
+.row-detail { color: var(--ink); font-size: var(--small); }
+.results .rows a { justify-self: start; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+
+.limits { padding-block-start: 0.5rem; }

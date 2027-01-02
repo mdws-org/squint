@@ -68,3 +68,7 @@ design/icon-slit-variations.html
 # Rust build output
 core/target/
 __pycache__/
+
+# Browser build output and test dependencies
+web/target/
+web/tests/node_modules/
